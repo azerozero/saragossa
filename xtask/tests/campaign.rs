@@ -22,11 +22,11 @@ fn fixture() -> TempDir {
         r#"#!/bin/sh
 real=$(PATH="${PATH#*:}" command -v python3)
 case "$3" in
-    "$WORKSPACE/tools/gpulock.py"|"$WORKSPACE/tools/bench_gate.py")
+    "$WORKSPACE/tools/gpulock.py"|"$WORKSPACE/tools/bench_gate.py"|"$WORKSPACE/tools/metal_trace_record.py")
         name=${3##*/}
         shift 3
         exec "$real" -I -B "./tools/$name" "$@" ;;
-    */gpulock.py|*/bench_gate.py) exit 98 ;;
+    */gpulock.py|*/bench_gate.py|*/metal_trace_record.py) exit 98 ;;
     *) exec "$real" "$@" ;;
 esac
 "#,
@@ -53,13 +53,29 @@ cmd = sys.argv[sys.argv.index('--') + 1:]
 assert cmd[-1] == '__locked' and len(cmd) == 2, cmd
 assert 'CARGO_BUILD_JOBS' not in os.environ
 assert int(os.environ['XTASK_HARNESS_PID']) == os.getppid()
-if os.path.exists('late-signal'):
+def main(*, after_child):
+    import subprocess
+    from pathlib import Path
+    result = subprocess.run(cmd, start_new_session=True)
+    after_child()
+    if Path("target-pid").exists():
+        try:
+            os.killpg(int(Path("target-pid").read_text()), 0)
+        except (ProcessLookupError, PermissionError):
+            pass
+        else:
+            raise AssertionError("target still running at lock release")
+    Path("released").touch()
+    return result.returncode
+
+if __name__ == "__main__" and os.path.exists('late-signal'):
     import signal, subprocess
     subprocess.run(cmd, start_new_session=True, check=True)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     os.kill(os.getppid(), signal.SIGHUP)
     sys.exit(0)
-os.execvp(cmd[0], cmd)
+if __name__ == "__main__":
+    os.execvp(cmd[0], cmd)
 "#,
     );
     script(
@@ -71,6 +87,12 @@ assert os.environ['GPU_LOCK_HELD'] == 'fake'
 from pathlib import Path
 if Path('veto').exists(): sys.exit(3)
 phase = sys.argv[1]
+if phase == 'slot':
+    if Path('deny-start').exists(): sys.exit(3)
+    Path('started').touch()
+    print('XTASK_READY', flush=True)
+    if sys.stdin.readline() == 'end\n':
+        Path('closed').touch()
 if phase == 'rest' and Path('no-ac').exists():
     print('XTASK_GATE_FAULT {"phase":"rest","error":"sensor_error"}')
     print('XTASK_GATE_FAULT {"phase":"rest","on_ac":false}')
@@ -992,5 +1014,262 @@ fn interruption_reaches_the_probe_group_and_records_the_signal() {
             .unwrap()
             .status
             .success());
+    }
+}
+
+fn metal_cli(dir: &Path) -> Command {
+    metal_cli_with_tokens(dir, "2")
+}
+
+fn metal_cli_with_tokens(dir: &Path, tokens: &str) -> Command {
+    // Let the real recording helper import the fixture's gpulock module.
+    fs::write(
+        dir.join("tools/metal_trace_record.py"),
+        include_str!("../../tools/metal_trace_record.py"),
+    )
+    .unwrap();
+    script(
+        dir,
+        "saragossa",
+        r#"
+import os, signal, sys, time
+from pathlib import Path
+assert os.environ["GPU_LOCK_HELD"] == "fake"
+assert os.getpgrp() == os.getpid()
+if Path("detach").exists():
+    def stopped(*_):
+        if not Path("released").exists():
+            Path("stopped-under-lock").touch()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stopped)
+    Path("target-pid").write_text(str(os.getpid()))
+    time.sleep(15)
+"#,
+    );
+    script(
+        dir,
+        "xcrun",
+        "import os, sys\nassert sys.argv[1] == 'xctrace'\nos.execvp('xctrace', sys.argv[1:])",
+    );
+    script(dir, "xctrace", include_str!("xctrace.py"));
+    script(
+        dir,
+        "xcode-select",
+        r#"
+from pathlib import Path
+import plistlib
+p = Path("Applications/Instruments.app/Contents/Packages/GPU.instrdst/Contents/Templates/Metal System Trace.tracetemplate")
+p.parent.mkdir(parents=True, exist_ok=True)
+uid = plistlib.UID
+p.write_bytes(plistlib.dumps({"$top":{"templateRunCommand":uid(0)}, "$objects":[
+    {"_recordingControlState":uid(1)}, {"state":uid(2),"switchAttributes":uid(2)},
+    {"NS.keys":[uid(3)],"NS.objects":[uid(4)]}, "shaderprofiler", False]}, fmt=plistlib.FMT_BINARY))
+print(Path.cwd() / 'Developer')
+"#,
+    );
+    fs::create_dir(dir.join("model")).unwrap();
+    fs::write(dir.join("model/config.json"), "{}").unwrap();
+    let mut cmd = command(dir);
+    cmd.env("SARAGOSSA_QWEN4EXP_DIR", "model")
+        .env("SARAGOSSA_TRACE_GPU_SECTIONS", "inherited")
+        .args([
+            "profile",
+            "--metal",
+            "--bin",
+            "./saragossa",
+            "--len",
+            "4",
+            "--ids",
+            "p4.ids",
+            "--tokens",
+            tokens,
+            "--out",
+            "run",
+            "--owner",
+            "tester",
+            "--prio",
+            "25",
+        ]);
+    cmd
+}
+
+#[test]
+fn metal_registers_target_inside_gate_and_exports_decode_only() {
+    for (mode, flags, expected) in [
+        ("", vec![], "encoder ms/step"),
+        (
+            "1",
+            vec!["--sections", "--shader-timeline"],
+            "sampled ms/step",
+        ),
+        (
+            "dispatch",
+            vec!["--dispatch", "--untraced-ms", "1.5"],
+            "= +0.500000 ms/step",
+        ),
+        (
+            "dispatch",
+            vec!["--dispatch", "--abba", "abba.json", "--abba-arm", "B"],
+            "= +0.250000 ms/step",
+        ),
+    ] {
+        let temp = fixture();
+        let dir = temp.path();
+        if flags.contains(&"--abba") {
+            let abba = serde_json::json!({
+                "status":"passed","options":{"tests":["probe::moe_decode_ar_abba"]},
+                "cells":{"4":{"takes":[{"position":{"arm":"B","warm":false},
+                    "dispatch":{"tokens":128}, "decode_ns":160000000}]},"8":{}},
+                "summary":{"4":{"b":{"median_ns":160000000}}}
+            });
+            fs::write(dir.join("abba.json"), abba.to_string()).unwrap();
+        }
+        let output = metal_cli(dir)
+            .args(&flags)
+            .env("FAKE_MODE", mode)
+            .env(
+                "FAKE_SHADER",
+                if flags.contains(&"--shader-timeline") {
+                    "1"
+                } else {
+                    ""
+                },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(read(dir, "tickets").trim(), "run --owner tester --prio 25");
+        assert!(dir.join("closed").exists());
+        assert!(dir.join("released").exists());
+        assert!(read(dir, "run/top.txt").contains(expected));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+        let doc: Value = serde_json::from_str(&read(dir, "run/decode.json")).unwrap();
+        let steps: Vec<_> = doc["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["ph"] == "X" && e["pid"] == 3)
+            .map(|e| e["args"]["decode_step"].as_u64().unwrap())
+            .collect();
+        assert_eq!(steps, [0, 1]);
+    }
+}
+
+#[test]
+fn metal_reaps_detached_target_after_recorder_exit_or_watchdog_kill() {
+    for (scenario, cause) in [
+        ("early-stop", None),
+        ("failure", Some("xctrace record failed")),
+        ("hang", Some("xctrace timed out after 2s")),
+    ] {
+        let temp = fixture();
+        let dir = temp.path();
+        fs::write(dir.join("detach"), "").unwrap();
+        fs::write(dir.join(scenario), "").unwrap();
+        let mut cmd = metal_cli(dir);
+        if scenario == "hang" {
+            cmd.args(["--timeout-secs", "2"]);
+        }
+        let output = cmd.env("FAKE_MODE", "").output().unwrap();
+        let log = read(dir, "run/job-1.log");
+        assert_eq!(output.status.success(), cause.is_none(), "{log}");
+        if let Some(cause) = cause {
+            assert!(log.contains(cause), "{log}");
+        }
+        assert!(dir.join("stopped-under-lock").exists(), "{log}");
+        assert!(dir.join("released").exists(), "{log}");
+        assert_eq!(dir.join("run/results.json").exists(), cause.is_none());
+    }
+}
+
+#[test]
+fn metal_rejects_oversized_dispatch_tables_before_admission() {
+    for tokens in ["256".to_owned(), usize::MAX.to_string()] {
+        let temp = fixture();
+        let dir = temp.path();
+        let output = metal_cli_with_tokens(dir, &tokens)
+            .arg("--dispatch")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("encoder row limit"));
+        assert!(!dir.join("tickets").exists());
+    }
+    for (mode, tokens) in [("--dispatch", "255"), ("--sections", "256")] {
+        let temp = fixture();
+        let dir = temp.path();
+        fs::write(dir.join("deny-start"), "").unwrap();
+        let output = metal_cli_with_tokens(dir, tokens)
+            .arg(mode)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(dir.join("tickets").exists());
+        assert!(!dir.join("recorded").exists());
+    }
+}
+
+#[test]
+fn metal_fails_closed_and_can_repeat_export_without_a_second_gpu_ticket() {
+    for fail in [
+        "deny-start",
+        "bad-record",
+        "unregistered",
+        "bad-export",
+        "short",
+        "no-counters",
+    ] {
+        let temp = fixture();
+        let dir = temp.path();
+        fs::write(dir.join(fail), "").unwrap();
+        let output = metal_cli(dir)
+            .arg("--dispatch")
+            .env("FAKE_MODE", "dispatch")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{fail}");
+        assert!(!dir.join("run/results.json").exists());
+        assert_eq!(dir.join("recorded").exists(), fail != "deny-start");
+        if fail == "unregistered" {
+            assert!(read(dir, "run/job-1.log").contains("before the target registered"));
+        }
+        if fail == "bad-export" {
+            fs::remove_file(dir.join(fail)).unwrap();
+            let output = command(dir)
+                .args(["resume", "run/partial.json"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(read(dir, "tickets").lines().count(), 1);
+            assert!(read(dir, "run/top.txt").contains("exact kernel sum"));
+        }
+    }
+}
+
+#[test]
+fn metal_rejects_conflicting_options_and_bad_prompts_before_admission() {
+    for args in [
+        vec!["--sections", "--dispatch"],
+        vec!["--mode", "1"],
+        vec!["--top", "0"],
+        vec!["--untraced-ms", "2"],
+        vec![],
+    ] {
+        let temp = fixture();
+        let dir = temp.path();
+        let mut cmd = metal_cli(dir);
+        if args.is_empty() {
+            fs::write(dir.join("p4.ids"), "1, 2").unwrap();
+        }
+        assert!(!cmd.args(args).output().unwrap().status.success());
+        assert!(!dir.join("tickets").exists());
     }
 }

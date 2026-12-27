@@ -382,7 +382,7 @@ impl<'a> Decode<'a> {
         scratch: &Scratch,
         rows: usize,
     ) -> Result<()> {
-        enc.set_compute_pipeline_state(&p.select);
+        enc.bind_pipeline(&p.select)?;
         enc.set_buffer(0, Some(self.input), 0);
         enc.set_buffer(1, Some(&scratch.logits), 0);
         bind_routed(&enc, 2, &self.weights.stacked.gate);
@@ -413,7 +413,7 @@ impl<'a> Decode<'a> {
         scratch: &Scratch,
         rows: usize,
     ) -> Result<()> {
-        enc.set_compute_pipeline_state(&p.down[rows - 1]);
+        enc.bind_pipeline(&p.down[rows - 1])?;
         enc.set_buffer(0, Some(&scratch.hidden), 0);
         enc.set_buffer(1, Some(&scratch.shared_hidden), 0);
         bind_routed(&enc, 2, &self.weights.stacked.down);

@@ -2,6 +2,7 @@
 #[path = "../../src/test_support/abba.rs"]
 mod abba;
 mod cli;
+mod metal;
 mod process;
 mod progress;
 mod runner;
@@ -85,6 +86,7 @@ fn schedule(o: &Options) -> Result<Vec<Job>> {
                         n,
                         prompt: hash.cloned(),
                         mode,
+                        metal: o.metal.clone(),
                         artifact: None,
                         timeout_secs: o.timeout_secs,
                         expected_first: None,
@@ -173,6 +175,12 @@ fn campaign(o: &Options, log: &mut File, resume: bool) -> Result<()> {
         }
     }
     process::check()?;
+    if let Some(metal) = &o.metal {
+        let job = progress.accepted.first().context("missing Metal job")?;
+        let length = o.lengths.first().context("missing Metal prompt length")?;
+        let table = metal.convert(&o.out, &job.stem, *length)?;
+        report(log, table.trim_end())?;
+    }
     let mut summaries = BTreeMap::new();
     for (&n, cell) in &cells {
         ensure!(cell.blocks.len() == o.blocks, "incomplete cell");

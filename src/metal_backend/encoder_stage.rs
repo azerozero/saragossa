@@ -29,7 +29,7 @@ pub(crate) fn at_encoder_stage<'a, E: StageEncoder<'a>>(
         return Ok(encoder);
     }
     match hook {
-        Some(hook) => hook(label).map(E::from),
+        Some(hook) => hook(label).map(|next| encoder.replace(next)),
         None => Ok(encoder),
     }
 }

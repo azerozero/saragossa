@@ -341,7 +341,7 @@ fn hc_combine_norm_and_local_mix_match_reference_bits() -> Result<()> {
             let queue = executor.device().new_command_queue();
             let command = queue.new_command_buffer();
             let encoder = command.new_compute_command_encoder();
-            encode_hc_combine_rows_contig(&kernels, encoder, &old, dims, rows, &h, &f, &old_out);
+            encode_hc_combine_rows_contig(&kernels, encoder, &old, dims, rows, &h, &f, &old_out)?;
             encode_hc_combine_norm_rows(
                 &kernels,
                 encoder,

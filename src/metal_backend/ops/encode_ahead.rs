@@ -81,16 +81,22 @@ impl SectionPool {
         self.0.lock().unwrap().iter().flatten().count()
     }
 
-    pub(crate) fn acquire(&self, new: impl FnOnce() -> Option<Box<KernelTiming>>) -> SectionLease {
+    pub(crate) fn acquire(
+        &self,
+        new: impl FnOnce() -> Result<Option<Box<KernelTiming>>>,
+    ) -> Result<SectionLease> {
         let spare = self
             .0
             .lock()
             .ok()
             .and_then(|mut slots| slots.iter_mut().find_map(Option::take));
-        SectionLease {
-            timer: spare.or_else(new),
+        Ok(SectionLease {
+            timer: match spare {
+                Some(timer) => Some(timer),
+                None => new()?,
+            },
             pool: Some(self.clone()),
-        }
+        })
     }
 }
 

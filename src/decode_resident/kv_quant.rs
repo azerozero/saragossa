@@ -682,7 +682,7 @@ impl QuantTensor {
             0,
         ];
         to_u32(threads, "quantification KV threads")?;
-        encoder.set_compute_pipeline_state(&self.quantize);
+        encoder.bind_pipeline(&self.quantize)?;
         encoder.set_buffer(0, Some(input), input_offset);
         encoder.set_buffer(1, Some(payload.buffer()), payload_offset);
         encoder.set_buffer(2, Some(self.scales.buffer()), scales_offset);

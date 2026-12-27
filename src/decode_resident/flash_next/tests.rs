@@ -240,7 +240,7 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
             None,
         )?;
         if with_inject {
-            encode_hc_combine(&kernels, encoder, &scratch, dims, &h_buf, &f_buf, &out_buf);
+            encode_hc_combine(&kernels, encoder, &scratch, dims, &h_buf, &f_buf, &out_buf)?;
         }
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
@@ -2582,7 +2582,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
         Ok(())
     };
     time("grouped norm (1+w)", &|e| {
-        super::ple::encode_rms_norm_1p(&kernels, e, &h, &norm, &scratch.normed, dims);
+        super::ple::encode_rms_norm_1p(&kernels, e, &h, &norm, &scratch.normed, dims)?;
         Ok(())
     })?;
     time("Down u8 standard qmv (fallback)", &|e| {
@@ -2640,7 +2640,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
         )
     })?;
     time("combine", &|e| {
-        encode_hc_combine(&kernels, e, &scratch, dims, &h, &x, &out);
+        encode_hc_combine(&kernels, e, &scratch, dims, &h, &x, &out)?;
         Ok(())
     })?;
     Ok(())
@@ -3008,7 +3008,7 @@ fn flash_next_index_topk_decode_b_matches_oracle() -> Result<()> {
                 count,
                 keep,
                 variant,
-            );
+            )?;
         }
         guard.end();
         commit_and_wait(command_buffer)?;
@@ -7317,6 +7317,7 @@ fn qwen4_gpu_sections_identity_synthetic() -> DiagResult {
         module_path!(),
         "qwen4_gpu_sections_identity_synthetic",
         false,
+        "1",
     )
 }
 
@@ -7327,6 +7328,29 @@ fn qwen4_gpu_sections_mtp_identity_synthetic() -> DiagResult {
         module_path!(),
         "qwen4_gpu_sections_mtp_identity_synthetic",
         true,
+        "1",
+    )
+}
+
+#[test]
+#[ignore = "Metal per-dispatch counters on synthetic Flash-Next weights"]
+fn qwen4_gpu_sections_dispatch_identity_synthetic() -> DiagResult {
+    gpu_sections::identity(
+        module_path!(),
+        "qwen4_gpu_sections_dispatch_identity_synthetic",
+        false,
+        "dispatch",
+    )
+}
+
+#[test]
+#[ignore = "Metal draft and verification per-dispatch counters on synthetic Flash-Next weights"]
+fn qwen4_gpu_sections_dispatch_mtp_identity_synthetic() -> DiagResult {
+    gpu_sections::identity(
+        module_path!(),
+        "qwen4_gpu_sections_dispatch_mtp_identity_synthetic",
+        true,
+        "dispatch",
     )
 }
 

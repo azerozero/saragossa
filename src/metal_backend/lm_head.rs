@@ -1112,7 +1112,7 @@ impl MetalExecutor {
             checked_u32(*groups, "argmax fast groups")?,
         ];
         encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
-        encoder.set_compute_pipeline_state(&self.affine_argmax_qmv_fast_u4_gs64_f32);
+        encoder.bind_pipeline(&self.affine_argmax_qmv_fast_u4_gs64_f32)?;
         encoder.set_buffer(0, Some(input_buffer), input_offset);
         encoder.set_buffer(1, Some(packed), *packed_offset);
         encoder.set_buffer(2, Some(scales), *scales_offset);
@@ -1326,7 +1326,7 @@ impl MetalExecutor {
         let count = checked_u32(count, "argmax count")?;
         let partial_count = checked_u32(partial_count, "argmax partial_count")?;
 
-        encoder.set_compute_pipeline_state(&self.argmax_blocks_f32);
+        encoder.bind_pipeline(&self.argmax_blocks_f32)?;
         encoder.set_buffer(0, Some(logits_buffer), logits_offset);
         encoder.set_buffer(1, Some(partial_values), 0);
         encoder.set_buffer(2, Some(partial_indices), 0);
@@ -1368,7 +1368,7 @@ impl MetalExecutor {
         partial_count: usize,
     ) -> Result<()> {
         let partial_count = checked_u32(partial_count, "argmax partial_count")?;
-        encoder.set_compute_pipeline_state(&self.argmax_finalize_f32);
+        encoder.bind_pipeline(&self.argmax_finalize_f32)?;
         encoder.set_buffer(0, Some(partial_values), 0);
         encoder.set_buffer(1, Some(partial_indices), 0);
         encoder.set_buffer(2, Some(output_index), output_offset);

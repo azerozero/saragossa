@@ -25,6 +25,7 @@ const GPU: &str = "Metal GPUStartTime";
 const EDGE_TOLERANCE_NS: f64 = 85.0;
 
 pub(crate) struct GpuSection {
+    pub(crate) kernel: Option<String>,
     pub(crate) name: &'static str,
     pub(crate) layer: Option<usize>,
     pub(crate) launches: u64,
@@ -207,7 +208,8 @@ impl Writer {
         }
         let mut bytes = Vec::new();
         let mut first = None;
-        let mut measured = Vec::new();
+        let mut measured: Vec<GpuSection> = Vec::new();
+        let mut dispatches = Vec::new();
         // Reservations are independent of the number of results returned by
         // Metal. An empty readback must still produce a failed summary.
         let expected = reserved.checked_add(dropped).ok_or_else(|| {
@@ -253,6 +255,30 @@ impl Writer {
                 section.end = base + limit;
             }
             let ns = section.end - section.start;
+            if let Some(kernel) = section.kernel.take() {
+                let name = section.name;
+                let layer = section.layer;
+                // A section is the envelope of its launches. Only the children
+                // consume samples, including when a section contains one kernel.
+                if let Some(group) = measured
+                    .last_mut()
+                    .filter(|previous| (previous.name, previous.layer) == (name, layer))
+                {
+                    group.start = group.start.min(section.start);
+                    group.end = group.end.max(section.end);
+                    group.launches += 1;
+                } else {
+                    measured.push(section);
+                }
+                args["section"] = json!(name);
+                args["section_index"] = json!(measured.len() - 1);
+                args["dispatch_index"] = json!(index);
+                dispatches.push(json!({
+                    "ph":"X", "pid":2, "tid":tid, "name":kernel, "cat":"GPU dispatch",
+                    "ts":ts + offset as f64 / 1e3, "dur":ns as f64 / 1e3, "args":args
+                }));
+                continue;
+            }
             if !bytes.is_empty() {
                 bytes.push(b',');
             }
@@ -266,7 +292,35 @@ impl Writer {
             )?;
             measured.push(section);
         }
-        let emitted = measured.len();
+        let split = mode == "dispatch";
+        let emitted = if split {
+            dispatches.len()
+        } else {
+            measured.len()
+        };
+        if split {
+            let mut children = dispatches.into_iter();
+            for (index, group) in measured.iter().enumerate() {
+                if !bytes.is_empty() {
+                    bytes.push(b',');
+                }
+                let mut args = group.paths.args(group.layer, group.launches, mode);
+                args["section_index"] = json!(index);
+                let base = first.ok_or_else(|| io::Error::other("missing dispatch origin"))?;
+                serde_json::to_writer(
+                    &mut bytes,
+                    &json!({
+                        "ph":"X", "pid":2, "tid":tid, "name":group.name, "cat":"GPU section",
+                        "ts":ts + (group.start - base) as f64 / 1e3,
+                        "dur":(group.end - group.start) as f64 / 1e3, "args":args
+                    }),
+                )?;
+                for child in children.by_ref().take(group.launches as usize) {
+                    bytes.push(b',');
+                    serde_json::to_writer(&mut bytes, &child)?;
+                }
+            }
+        }
         let accounted = emitted + invalid + clipped + dropped + unresolved;
         if expected != accounted || sections.next().is_some() {
             return Err(io::Error::new(
@@ -282,7 +336,7 @@ impl Writer {
             .collect();
         // Missing samples can hide real work. Only label gaps in a complete
         // buffer, and never turn the inferred complement into sample pairs.
-        let complete = emitted == expected && emitted > 0;
+        let complete = !split && emitted == expected && emitted > 0;
         let untracked = complete.then(|| (duration - coverage.all.union_ns as f64 / 1e3).max(0.0));
         if complete {
             let base = first.ok_or_else(|| {
@@ -332,6 +386,10 @@ impl Writer {
             "invalid":invalid, "clipped":clipped, "outside_buffer":clipped,
             "dropped":dropped, "unresolved":unresolved
         });
+        if split {
+            args["sections"] = json!(measured.len());
+            args.as_object_mut().map(|map| map.remove("untracked_ms"));
+        }
         if let Some(cause) = cause {
             args["cause"] = json!(cause);
         }
@@ -521,7 +579,9 @@ pub(crate) mod flash {
                 });
                 return;
             }
-            let mode = if timing.uses_dispatch_boundary() {
+            let mode = if timing.per_dispatch() {
+                "dispatch"
+            } else if timing.uses_dispatch_boundary() {
                 "dispatch_boundary"
             } else {
                 "stage_boundary"
@@ -655,6 +715,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_dispatches_nest_and_account_for_failed_pairs() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.json");
+        let mut writer = Writer::create(&path)?;
+        let pair = |name, layer, kernel: &str, start| {
+            Some(GpuSection {
+                name,
+                layer: Some(layer),
+                launches: 1,
+                kernel: Some(kernel.into()),
+                start,
+                end: start + 500,
+                paths: paths::Paths::default(),
+            })
+        };
+        writer.command("AR step", 1.0, 1.001, true)?;
+        writer.gpu_sections(
+            "AR step",
+            (1.0, 1.001),
+            "dispatch",
+            5,
+            0,
+            [
+                pair("HC", 0, "down", 100),
+                pair("HC", 0, "mix", 1100),
+                None,
+                pair("HC", 1, "combine", 2100),
+            ]
+            .into_iter(),
+        )?;
+        let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let events = trace["traceEvents"].as_array().unwrap();
+        let slices: Vec<_> = events.iter().filter(|e| e["ph"] == "X").collect();
+        assert_eq!(slices.len(), 6);
+        assert!(slices.iter().all(|e| e["tid"] == slices[0]["tid"]));
+        assert_eq!(slices[1]["args"]["launches"], 2);
+        assert_eq!(slices[1]["dur"], 1.5);
+        assert_eq!(slices[2]["name"], "down");
+        assert_eq!(slices[3]["args"]["section"], "HC");
+        assert_eq!(slices[4]["args"]["layer"], 1);
+        assert_eq!(slices[5]["args"]["dispatch_index"], 3);
+        assert_eq!(slices[5]["args"]["section_index"], 1);
+        let args = &events.last().unwrap()["args"];
+        assert_eq!(args["sections"], 2);
+        assert_eq!(args["emitted"], 3);
+        assert_eq!(args["invalid"], 1);
+        assert_eq!(args["unresolved"], 1);
+        assert!(args.get("untracked_ms").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn sections_nest_on_the_parent_lane_and_sum_by_kind() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("trace.json");
@@ -662,6 +774,7 @@ mod tests {
         writer.gpu("prefill chunk", 9.0, 9.5)?;
         writer.gpu("AR step", 10.0, 10.001)?;
         let pair = |name, layer, launches, start, end| GpuSection {
+            kernel: None,
             name,
             layer,
             launches,
@@ -724,6 +837,7 @@ mod tests {
         let mut writer = Writer::create(&path)?;
         let pair = |start, end| {
             Some(GpuSection {
+                kernel: None,
                 name: "HC",
                 layer: None,
                 launches: 1,
@@ -808,6 +922,7 @@ mod tests {
         let mut writer = Writer::create(&path)?;
         let pair = |name, start, end| {
             Some(GpuSection {
+                kernel: None,
                 name,
                 layer: None,
                 launches: 1,
@@ -862,6 +977,7 @@ mod tests {
         writer.command("AR step", 1.0, 1.001, true)?;
         let pair = |name, start, end| {
             Some(GpuSection {
+                kernel: None,
                 name,
                 layer: Some(15),
                 launches: 1,
@@ -958,6 +1074,7 @@ mod tests {
         let mut writer = Writer::create(&path)?;
         writer.command("AR step", 1.0, 1.01, true)?;
         let second = GpuSection {
+            kernel: None,
             name: "HC",
             layer: None,
             paths: paths::Paths::default(),
@@ -1030,7 +1147,11 @@ mod tests {
     fn section_switch_requires_a_decode_sink() -> io::Result<()> {
         const CHILD: &str = "SARAGOSSA_TEST_SECTION_SWITCH";
         if let Some(value) = std::env::var_os(CHILD) {
-            let enabled = value == "1";
+            let enabled = value == "1" || value == "dispatch";
+            assert_eq!(
+                crate::runtime_flags::trace_gpu_dispatch(),
+                value == "dispatch"
+            );
             let trace = flash::Tracing::configured(
                 crate::runtime_flags::chrome_trace_path(),
                 false,
@@ -1043,7 +1164,7 @@ mod tests {
             return Ok(());
         }
         let dir = tempfile::tempdir()?;
-        for value in ["0", "1"] {
+        for value in ["0", "1", "dispatch", "unknown"] {
             let path = dir.path().join(value);
             let status = std::process::Command::new(std::env::current_exe()?)
                 .args([
@@ -1056,7 +1177,11 @@ mod tests {
                 .env("SARAGOSSA_TRACE_GPU_SECTIONS_DEBUG", "1")
                 .env(
                     "SARAGOSSA_RUST_DECODE_PROFILE",
-                    if value == "1" { "0" } else { "1" },
+                    if matches!(value, "1" | "dispatch") {
+                        "0"
+                    } else {
+                        "1"
+                    },
                 )
                 .status()?;
             assert!(status.success());

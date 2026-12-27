@@ -524,7 +524,7 @@ pub(crate) fn encode_norm_rope(
 ) -> Result<()> {
     let position = u32::try_from(position)
         .map_err(|_| InferError::Dimension("RoPE position outside u32".to_string()))?;
-    encoder.set_compute_pipeline_state(&kernels.norm_rope);
+    encoder.bind_pipeline(&kernels.norm_rope)?;
     encoder.set_buffer(0, Some(input), 0);
     encoder.set_buffer(1, Some(gains), 0);
     encoder.set_buffer(2, Some(freqs), 0);
@@ -577,7 +577,7 @@ fn encode_index_key(
     post_dispatch_barrier(&encoder);
     if position % idx.compress == idx.compress - 1 {
         let block = position / idx.compress;
-        encoder.set_compute_pipeline_state(&kernels.index_pool);
+        encoder.bind_pipeline(&kernels.index_pool)?;
         encoder.set_buffer(0, Some(&state.raw), 0);
         encoder.set_buffer(1, Some(&weights.k_norm), 0);
         encoder.set_buffer(2, Some(freqs), 0);
@@ -662,7 +662,7 @@ fn encode_indexer<'a>(
         index_q_position,
         dims.eps,
     )?;
-    encoder.set_compute_pipeline_state(&kernels.index_scores);
+    encoder.bind_pipeline(&kernels.index_scores)?;
     encoder.set_buffer(0, Some(&scratch.q), 0);
     encoder.set_buffer(1, Some(&state.pooled), 0);
     encoder.set_buffer(2, Some(&scratch.scores), 0);
@@ -693,7 +693,7 @@ fn encode_indexer<'a>(
             complete,
             idx.keep,
             topk,
-        );
+        )?;
         // Oracles: forced selection instead of the top-k (mutation).
         #[cfg(test)]
         if let Some(blocks) = forced {
@@ -710,7 +710,7 @@ fn encode_indexer<'a>(
                 (blocks.len() * std::mem::size_of::<u32>()) as u64,
                 metal::MTLResourceOptions::StorageModeShared,
             );
-            encoder.set_compute_pipeline_state(&kernels.copy_u32);
+            encoder.bind_pipeline(&kernels.copy_u32)?;
             encoder.set_buffer(0, Some(&forced_buffer), 0);
             encoder.set_buffer(1, Some(&scratch.selected), 0);
             set_value(&encoder, 2, &[idx.keep as u32, 0]);
@@ -796,7 +796,7 @@ impl<'a> SelectedKv<'a> {
         let kv_dim = kv.kv_dim();
         let (keys, values) = kv.dense_f32_buffers()?;
         let (gathered_keys, gathered_values) = gathered.dense_f32_buffers()?;
-        encoder.set_compute_pipeline_state(&kernels.gather_kv);
+        encoder.bind_pipeline(&kernels.gather_kv)?;
         encoder.set_buffer(0, Some(keys), 0);
         encoder.set_buffer(1, Some(values), 0);
         encoder.set_buffer(2, Some(selected), 0);

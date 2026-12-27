@@ -153,7 +153,7 @@ impl<'a> RowRmsNorm<'a> {
         require_rows::<f32>(gain, 1, d, "row norm gain")?;
         require_rows::<f32>(aux, 1, plan.aux_len, "row norm auxiliary")?;
         require_rows::<f32>(output, rows, plan.width, "row norm output")?;
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         for (index, buffer) in [input, gain, aux, output].into_iter().enumerate() {
             encoder.set_buffer(index as u64, Some(buffer), 0);
         }
@@ -2069,7 +2069,7 @@ impl MetalExecutor {
         } else {
             MTLSize::new(grid_rows, grid_heads, 1)
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(q_in), 0);
         encoder.set_buffer(1, Some(k_in), 0);
         encoder.set_buffer(2, Some(v_in), 0);

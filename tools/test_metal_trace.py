@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import signal
 import subprocess
@@ -40,6 +41,7 @@ def validate_power(power):
     assert power["on_ac"]
 ''')
         self.script("sysctl", 'print("synthetic-boot")')
+        self.script("xcode-select", 'from pathlib import Path; print(Path.cwd() / "Developer")')
         self.script("xcrun", '''
 import os, signal, subprocess, sys, time
 from pathlib import Path
@@ -52,6 +54,10 @@ elif args[1] == "export":
 else:
     assert args[1] == "record"
     Path("recorded").touch()
+    template = args[args.index("--template") + 1]
+    if template != "Metal System Trace":
+        Path("template-path").write_text(template)
+        Path("template-used").write_bytes(Path(template).read_bytes())
     assert args[args.index("--target-stdout") + 1] == "-"
     assert args[args.index("--time-limit") + 1] == "12ms"
     assert args[args.index("--output") + 1] == "out dir"
@@ -114,6 +120,16 @@ if sys.argv[1] == "detach":
         self.assertEqual(self.journal()[-1]["event"], "release")
         self.assertFalse((self.root / "recorded").exists())
 
+    def test_missing_ticket_names_both_recording_entry_points(self):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "metal_trace_record.py", "--record",
+             "Metal System Trace", "1s", "out", "unused"],
+            cwd=self.root, env=dict(self.env, GPU_LOCK_HELD="fake"), capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tools/metal_trace.sh", result.stderr)
+        self.assertIn("cargo xtask profile --metal", result.stderr)
+        self.assertFalse((self.root / "recorded").exists())
+
     def test_argv_environment_and_stdout(self):
         args = ["a b", "", "a'b", "$(exit 8)", "*"]
         result = self.record(*args)
@@ -122,6 +138,50 @@ if sys.argv[1] == "detach":
         row = self.journal()[0]
         self.assertEqual((row["owner"], row["prio"]), ("metal-trace", 15))
         self.assertNotIn("a = b", json.dumps(row["cmd"]))
+        self.assertFalse((self.root / "template-path").exists())
+
+    def timeline(self, option="--shader-timeline", *options):
+        return self.invoke("record", option, *options, "--output", "out dir", "--time-limit", "12ms",
+                           "--", str(self.root / "target"), "test")
+
+    def test_shader_timeline_uses_a_private_copy_under_lock(self):
+        source = (self.root / "Applications/Instruments.app/Contents/Packages"
+                  / "GPU.instrdst/Contents/Templates/Metal System Trace.tracetemplate")
+        source.parent.mkdir(parents=True)
+        uid = plistlib.UID
+        # Both options point to the same false object in the archive.
+        original = {"$top": {"templateRunCommand": uid(0)}, "$objects": [
+            {"_recordingControlState": uid(1)}, {"state": uid(2), "switchAttributes": uid(3)},
+            {"NS.keys": [uid(4), uid(5)], "NS.objects": [uid(6), uid(6)]},
+            {"NS.keys": [uid(4)], "NS.objects": [uid(6)]},
+            "shaderprofiler", "other", False]}
+        source.write_bytes(plistlib.dumps(original, fmt=plistlib.FMT_BINARY))
+        result = self.timeline("--shader-timeline", "--owner", "astra-vis", "--prio", "25")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = self.journal()[0]
+        self.assertEqual((row["owner"], row["prio"]), ("astra-vis", 25))
+        self.assertEqual(plistlib.loads(source.read_bytes()), original)
+        objects = plistlib.loads((self.root / "template-used").read_bytes())["$objects"]
+        for i in (2, 3):
+            self.assertIs(objects[objects[i]["NS.objects"][0].data], True)
+        self.assertIs(objects[objects[2]["NS.objects"][1].data], False)
+        self.assertFalse(Path((self.root / "template-path").read_text()).exists())
+        self.assertEqual(self.journal()[-1]["event"], "release")
+
+    def test_shader_timeline_fails_closed_or_uses_a_saved_template(self):
+        result = self.timeline()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--shader-timeline=FILE.tracetemplate", result.stderr)
+        self.assertFalse((self.root / "recorded").exists())
+        self.assertEqual(self.journal()[-1]["event"], "release")
+        path = self.root / "Saved Metal.tracetemplate"
+        option = f"--shader-timeline={path}"
+        self.assertNotEqual(self.timeline(option).returncode, 0)
+        self.assertFalse((self.root / "recorded").exists())
+        path.write_bytes(b"saved")
+        result = self.timeline(option)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "template-used").read_bytes(), b"saved")
 
     def test_queue_timeout(self):
         self.lock.mkdir()

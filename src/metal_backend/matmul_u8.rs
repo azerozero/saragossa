@@ -312,7 +312,7 @@ impl MetalExecutor {
             None
         };
         let target = partials.as_deref().unwrap_or(output);
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(lhs), 0);
         encoder.set_buffer(1, Some(weight.packed), weight.offsets[0]);
         encoder.set_buffer(2, Some(weight.scales), weight.offsets[1]);
@@ -351,7 +351,7 @@ impl MetalExecutor {
                 .qwen4_u8_reduce
                 .as_ref()
                 .ok_or_else(|| InferError::Config("FAST u8 split reduction unavailable".into()))?;
-            encoder.set_compute_pipeline_state(reduce);
+            encoder.bind_pipeline(reduce)?;
             encoder.set_buffer(0, Some(&partials), 0);
             encoder.set_buffer(1, Some(output), 0);
             set_u32_bytes(

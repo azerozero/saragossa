@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dispatch_report import DISPATCH, add_options, baselines, check_dispatches, report_exact
 from perf_io import atomic_outputs, check_outputs, InputBudget, LimitExceeded
 
 HOST = ("encode", "wait", "submit")
@@ -84,6 +85,7 @@ def measure(intervals):
 class Step:
     parent: dict
     sections: list = field(default_factory=list)
+    dispatches: list = field(default_factory=list)
     host: list = field(default_factory=list)
     gpu: list = field(default_factory=list)
     times: dict = field(default_factory=dict)
@@ -107,7 +109,13 @@ def check_step(step, path):
     if (summary["ph"] != "i" or summary["ts"] != step.parent["ts"]
             or summary.get("cat") != step.parent["name"] or info.get("truncated") is not False):
         raise error
-    for key, count in (("expected", len(step.sections)), ("emitted", len(step.sections)),
+    split = info["sampling_mode"] == "dispatch"
+    if split:
+        check_dispatches(step, info, error)
+    elif step.dispatches:
+        raise error
+    pairs = len(step.dispatches if split else step.sections)
+    for key, count in (("expected", pairs), ("emitted", pairs),
                        ("invalid", 0), ("clipped", 0), ("outside_buffer", 0), ("dropped", 0),
                        ("unresolved", 0)):
         value = info.get(key, 0 if key in ("outside_buffer", "dropped", "unresolved") else None)
@@ -145,9 +153,10 @@ def check_step(step, path):
 
 
 class Trace:
-    def __init__(self, path, label, skip):
+    def __init__(self, path, label, skip, doc=None):
         self.label = label or path.name
-        doc = json.loads(InputBudget(128).read(path))
+        if doc is None:
+            doc = json.loads(InputBudget(128).read(path))
         events = doc["traceEvents"]
         self.meta = {}
 
@@ -188,7 +197,7 @@ class Trace:
             if not math.isfinite(e["ts"]) or not math.isfinite(end(e)) or (
                     e["ph"] == "X" and (e["dur"] <= 0 or end(e) <= e["ts"])):
                 raise ValueError(f"{path}: invalid interval for {name}")
-            if cat in (SECTION, "GPU untracked") or name == SUMMARY:
+            if cat in (SECTION, DISPATCH, "GPU untracked") or name == SUMMARY:
                 slices.append(e)
                 if cat != "GPU untracked":
                     modes.add(args["sampling_mode"])
@@ -198,7 +207,7 @@ class Trace:
                 parents.append(Step(e))
             elif e["pid"] == 1 and cat in HOST:
                 hosts[name, cat].append(e)
-        if len(modes) != 1 or not modes <= {"dispatch_boundary", "stage_boundary"}:
+        if len(modes) != 1 or not modes <= {"dispatch_boundary", "stage_boundary", "dispatch"}:
             raise ValueError(f"{path}: missing or mixed GPU section sampling mode")
         self.mode = modes.pop()
         self.paths = defaultdict(set)
@@ -218,7 +227,9 @@ class Trace:
                 raise ValueError(f"{path}: GPU section outside its command buffer")
             step = lanes[tid][i]
             step.gpu.append(e)
-            if e.get("cat") == SECTION:
+            if e.get("cat") == DISPATCH:
+                step.dispatches.append(e)
+            elif e.get("cat") == SECTION:
                 if type(e["args"]["launches"]) is not int or e["args"]["launches"] < 0:
                     raise ValueError(f"{path}: invalid launch count")
                 step.sections.append(e)
@@ -392,7 +403,11 @@ def verify(a, b, allowed, allow_extra):
     print("Stage-boundary splitting is for attribution only. Measure end-to-end gain with cargo xtask abba.")
 
 
-def report(a, b):
+def section_total_label(mode):
+    return "GPU section total (envelopes)" if mode == "dispatch" else "GPU section total"
+
+
+def report(a, b, untraced=(None, None)):
     n = len(a.steps)
     scale = 1000 * n
 
@@ -404,13 +419,15 @@ def report(a, b):
                 for key in left.keys() | right.keys()]
         rows.sort(key=lambda r: (r[2].union - r[1].union, r[0]))
         if total:
-            rows.append(("GPU section total", a.total, b.total))
+            rows.append((section_total_label(a.mode), a.total, b.total))
         for name, x, y in rows:
             print(f"{name:<33} {x.union/scale:11.6f} {y.union/scale:11.6f} {(x.union-y.union)/scale:+11.6f}"
                   f" {x.exclusive/scale:12.6f} {y.exclusive/scale:12.6f} {(x.exclusive-y.exclusive)/scale:+13.6f}"
                   f" {x.summed/scale:11.6f} {y.summed/scale:11.6f} {x.launches/n:11.2f} {y.launches/n:11.2f}")
 
     print("Times in ms/step, savings = A-B. Sums include concurrent passes.")
+    if a.mode == "dispatch":
+        print("Section envelopes include inter-encoder gaps. Use the exact kernel sum for dispatch time.")
     table("kind", a.kinds, b.kinds, True)
     table("section by layer", a.rows, b.rows)
     print(f"\n{'elapsed ms/step':<33} {'A':>11} {'B':>11} {'A-B':>11}")
@@ -418,6 +435,8 @@ def report(a, b):
     for name, (x, y) in (("GPU command buffer", parents),
                          ("GPU untracked", [max(0., p - t.total.union / scale)
                                             for p, t in zip(parents, (a, b))])):
+        if a.mode == "dispatch" and name == "GPU untracked":
+            continue
         print(f"{name:<33} {x:11.6f} {y:11.6f} {x-y:+11.6f}")
     for lane in (*HOST, "total"):
         def host_ms(t):
@@ -428,7 +447,9 @@ def report(a, b):
         comparable = x is not None and y is not None and (lane != "total" or a.host.keys() == b.host.keys())
         saving = f"{x-y:+11.6f}" if comparable else f"{'n/a':>11}"
         print(f"{'host ' + lane:<33} {' '.join(pair)} {saving}")
-    if a.has_kernels and b.has_kernels:
+    if a.mode == "dispatch" or any(ms is not None for ms in untraced):
+        report_exact([a, b], untraced)
+    elif a.has_kernels and b.has_kernels:
         table("Metal by start (approximate)", a.kernels, b.kernels)
     else:
         print("\nMetal deltas unavailable (missing or incomplete matched kernel coverage)")
@@ -461,7 +482,7 @@ def aligned(a, b):
                 yield dict(e, pid=pid, tid=lanes[key], ts=offset + (e["ts"] - origin))
         def counters(step):
             return {**step.times, **{f"kind / {k}": v for k, v in step.kinds.items()},
-                    "GPU section total": step.total}
+                    section_total_label(a.mode): step.total}
         left, right = counters(x), counters(y)
         current = left.keys() | right.keys()
         for key in sorted(current | previous):
@@ -483,16 +504,19 @@ def main():
     parser.add_argument("--lever", action="append", default=[], help="allowed switch key (repeatable)")
     parser.add_argument("--allow-extra-diff", action="store_true")
     parser.add_argument("--out", type=Path, help="write aligned Perfetto JSON")
+    add_options(parser, compare=True)
     args = parser.parse_args()
     if args.skip < 0:
         parser.error("--skip must be nonnegative")
     try:
         if args.out:
-            check_outputs([args.a, args.b], args.out)
+            check_outputs([args.a, args.b] + ([args.abba] if args.abba else []), args.out)
         a = Trace(args.a, args.label_a, args.skip)
         b = Trace(args.b, args.label_b, args.skip)
         verify(a, b, set(args.lever), args.allow_extra_diff)
-        report(a, b)
+        if args.abba and any(s.parent["name"] != "AR step" for s in a.steps):
+            raise ValueError("an AR decode ABBA requires AR-only traces")
+        report(a, b, baselines(args, compare=True))
         if args.out:
             with atomic_outputs(args.out) as (stream,):
                 stream.write('{"traceEvents":[')

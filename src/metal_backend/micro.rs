@@ -185,7 +185,7 @@ impl MetalExecutor {
         };
         let name = format!("micro_{kind}_{}", weight.mode.name());
         let pipeline = self.micro_pipeline(&name)?;
-        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.bind_pipeline(&pipeline)?;
         encoder.set_buffer(0, Some(input), 0);
         encoder.set_buffer(1, Some(&weight.packed), 0);
         encoder.set_buffer(2, Some(&weight.scales), 0);
@@ -315,7 +315,7 @@ impl MetalExecutor {
             return Err(InferError::Dimension("embedding micro incompatible".into()));
         }
         let pipeline = self.micro_pipeline(&format!("micro_embed_{}", weight.mode.name()))?;
-        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.bind_pipeline(&pipeline)?;
         encoder.set_buffer(0, Some(&weight.packed), 0);
         encoder.set_buffer(1, Some(&weight.scales), 0);
         encoder.set_buffer(2, Some(indices), offset);

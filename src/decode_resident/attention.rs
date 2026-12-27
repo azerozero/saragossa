@@ -408,7 +408,7 @@ impl DecodeResidentState {
             u32::try_from(head_dim)
                 .map_err(|_| InferError::Dimension("head_dim outside u32".to_string()))?,
         ];
-        encoder.set_compute_pipeline_state(&self.split_q_gate_kernel);
+        encoder.bind_pipeline(&self.split_q_gate_kernel)?;
         encoder.set_buffer(0, Some(proj), proj_offset);
         encoder.set_buffer(1, Some(q_out), 0);
         encoder.set_buffer(2, Some(gate_out), 0);
@@ -440,7 +440,7 @@ impl DecodeResidentState {
     ) -> Result<()> {
         let len = u32::try_from(n)
             .map_err(|_| InferError::Dimension("attn_gate n outside u32".to_string()))?;
-        encoder.set_compute_pipeline_state(&self.attn_gate_kernel);
+        encoder.bind_pipeline(&self.attn_gate_kernel)?;
         encoder.set_buffer(0, Some(ctx), 0);
         encoder.set_buffer(1, Some(gate), 0);
         encoder.set_buffer(2, Some(out), 0);
@@ -1648,7 +1648,7 @@ impl FullAttentionMetalState {
         };
         let threads = if use_flash { 1024 } else { 256 };
         crate::metal_backend::check_threadgroup_size(pipeline, threads, "attention decode")?;
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(q_buf), 0);
         encoder.set_buffer(1, Some(self.keys.buffer()), 0);
         encoder.set_buffer(2, Some(self.values.buffer()), 0);
@@ -1810,7 +1810,7 @@ impl FullAttentionMetalState {
         };
         let window_start = u32::try_from(window_start)
             .map_err(|_| InferError::Dimension("window_start outside u32".to_string()))?;
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(q_buf), 0);
         encoder.set_buffer(1, Some(self.keys.buffer()), 0);
         encoder.set_buffer(2, Some(self.values.buffer()), 0);
@@ -1959,7 +1959,7 @@ impl FullAttentionMetalState {
             .and_then(|cells| cells.checked_mul(self.keys.element().byte_size()))
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| InferError::Dimension("2pass window offset overflows".to_string()))?;
-        encoder.set_compute_pipeline_state(pass1);
+        encoder.bind_pipeline(pass1)?;
         encoder.set_buffer(0, Some(q_buf), 0);
         encoder.set_buffer(1, Some(self.keys.buffer()), kv_offset);
         encoder.set_buffer(2, Some(self.values.buffer()), kv_offset);
@@ -2006,7 +2006,7 @@ impl FullAttentionMetalState {
                 )));
             }
         };
-        encoder.set_compute_pipeline_state(pass2);
+        encoder.bind_pipeline(pass2)?;
         encoder.set_buffer(0, Some(partials.tensor().buffer()), 0);
         encoder.set_buffer(1, Some(sums.tensor().buffer()), 0);
         encoder.set_buffer(2, Some(maxs.tensor().buffer()), 0);
@@ -2353,7 +2353,7 @@ impl FullAttentionMetalState {
                 )));
             }
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(input), input_offset);
         encoder.set_buffer(1, Some(output), offset_bytes);
         encoder.set_bytes(

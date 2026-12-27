@@ -12,6 +12,9 @@ use super::ops::encode_ahead::checked_encoder;
 use super::{decode_profile_thread_dispatches, EncoderEndGuard};
 use crate::chrome_trace::{paths, GpuSection};
 
+mod dispatch;
+pub(crate) use dispatch::{DispatchPass, DispatchSlot, Passes};
+
 const COUNTER_ERROR_VALUE: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +34,16 @@ struct SamplePair {
 }
 
 impl SamplePair {
+    fn kernel(self, names: &[String]) -> Result<String> {
+        let index = self.start / 2;
+        names.get(index).cloned().ok_or_else(|| {
+            InferError::Metal(format!(
+                "dispatch timing: missing label for dispatch {index} ({} bindings)",
+                names.len()
+            ))
+        })
+    }
+
     fn raw(self, samples: &[u64]) -> Result<(u64, u64)> {
         let tick = |slot: usize| {
             samples.get(slot).copied().ok_or_else(|| {
@@ -176,6 +189,7 @@ pub(crate) struct KernelTiming {
     next_sample: usize,
     mode: SamplingMode,
     pairs: Vec<SamplePair>,
+    dispatches: Option<Vec<String>>,
     open: Option<SamplePair>,
     encoding: paths::Encoding,
     clock_start: (u64, u64),
@@ -184,13 +198,37 @@ pub(crate) struct KernelTiming {
     last_dropped: Option<(&'static str, Option<usize>)>,
 }
 
+fn stage_encoder<'a>(
+    command: &'a CommandBufferRef,
+    buffer: Option<&CounterSampleBuffer>,
+    start: usize,
+    end: usize,
+) -> Result<&'a ComputeCommandEncoderRef> {
+    let Some(buffer) = buffer else {
+        return checked_encoder(command, None);
+    };
+    let attachment = metal::ComputePassSampleBufferAttachmentDescriptor::new();
+    attachment.set_sample_buffer(buffer);
+    attachment.set_start_of_encoder_sample_index(start as u64);
+    attachment.set_end_of_encoder_sample_index(end as u64);
+    let descriptor = metal::ComputePassDescriptor::new();
+    descriptor
+        .sample_buffer_attachments()
+        .set_object_at(0, Some(&attachment));
+    checked_encoder(command, Some(descriptor))
+}
+
 impl KernelTiming {
+    pub(crate) fn per_dispatch(&self) -> bool {
+        self.dispatches.is_some()
+    }
+
     /// Builds the timestamp counter if the device exposes it.
     pub(super) fn try_new(device: &Device, layers: usize) -> Option<Self> {
         if !crate::runtime_flags::gpu_timestamps_enabled() {
             return None;
         }
-        match Self::new(device, layers) {
+        match Self::allocate(device, layers, true, false) {
             Ok(timing) => Some(timing),
             Err(error) => {
                 stderrln!("gpu_timestamps unavailable: {error}");
@@ -200,21 +238,35 @@ impl KernelTiming {
     }
 
     pub(crate) fn new(device: &Device, layers: usize) -> Result<Self> {
-        Self::allocate(device, layers, true)
+        Self::allocate(
+            device,
+            layers,
+            true,
+            crate::runtime_flags::trace_gpu_dispatch(),
+        )
     }
 
     pub(crate) fn new_spare(device: &Device, layers: usize) -> Result<Self> {
-        Self::allocate(device, layers, false)
+        Self::allocate(
+            device,
+            layers,
+            false,
+            crate::runtime_flags::trace_gpu_dispatch(),
+        )
     }
 
-    fn allocate(device: &Device, layers: usize, announce: bool) -> Result<Self> {
+    fn allocate(device: &Device, layers: usize, announce: bool, dispatch: bool) -> Result<Self> {
         let sample_count = layers
             .checked_mul(96)
             .and_then(|count| count.checked_add(128))
             .ok_or_else(|| InferError::Metal("sample_count GPU timing overflows".to_string()))?;
         // NOTE: Metal refuses an MTLCounterSampleBuffer larger than 32 KiB, i.e.
         // 4096 u64 timestamps; 8192 made the 64-layer models fail.
-        let sample_count = sample_count.clamp(256, 4096);
+        let sample_count = if dispatch {
+            4096
+        } else {
+            sample_count.clamp(256, 4096)
+        };
         let (counter_set, available) = select_timestamp_counter_set(device);
         // Hosted Metal devices can lack timestamp counters. Exercise real
         // encoder splits and launch accounting without fabricating samples.
@@ -229,6 +281,7 @@ impl KernelTiming {
                 sample_count,
                 SamplingMode::StageBoundary,
                 None,
+                dispatch,
             ));
         }
         let counter_set = counter_set.ok_or_else(|| {
@@ -241,11 +294,12 @@ impl KernelTiming {
                 }
             ))
         })?;
-        let mode = if device.supports_counter_sampling(MTLCounterSamplingPoint::AtDispatchBoundary)
+        let mode = if !dispatch
+            && device.supports_counter_sampling(MTLCounterSamplingPoint::AtDispatchBoundary)
         {
             SamplingMode::DispatchBoundary
         } else if device.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary) {
-            if announce {
+            if announce && !dispatch {
                 stderrln!(
                     "gpu_timestamps dispatch_boundary=unsupported; fallback=stage_boundary \
                  overhead=high attribution=not_representative"
@@ -253,9 +307,12 @@ impl KernelTiming {
             }
             SamplingMode::StageBoundary
         } else {
-            return Err(InferError::Metal(
-                "counter sampling unavailable at dispatch/stage boundaries".to_string(),
-            ));
+            let reason = if dispatch {
+                "dispatch timing requires stage-boundary counter sampling"
+            } else {
+                "counter sampling unavailable at dispatch/stage boundaries"
+            };
+            return Err(InferError::Metal(reason.into()));
         };
         let descriptor = CounterSampleBufferDescriptor::new();
         descriptor.set_counter_set(&counter_set);
@@ -280,6 +337,7 @@ impl KernelTiming {
             sample_count,
             mode,
             Some(sample_buffer),
+            dispatch,
         ))
     }
 
@@ -288,6 +346,7 @@ impl KernelTiming {
         sample_count: usize,
         mode: SamplingMode,
         sample_buffer: Option<CounterSampleBuffer>,
+        dispatch: bool,
     ) -> Self {
         Self {
             clock_start: sample_buffer
@@ -300,6 +359,7 @@ impl KernelTiming {
             next_sample: 0,
             mode,
             pairs: Vec::new(),
+            dispatches: dispatch.then(Vec::new),
             open: None,
             encoding: paths::Encoding::Serial,
             dropped: 0,
@@ -312,11 +372,27 @@ impl KernelTiming {
         self.sample_buffer.is_none().then(|| {
             assert!(self.open.is_none());
             assert_eq!(self.next_sample, 2 * self.pairs.len());
-            let sections: Vec<_> = self.pairs.iter().map(|pair| serde_json::json!({
-                "name":pair.label, "args":pair.paths.args(pair.layer, pair.launches, "untimed")
-            })).collect();
+            let mut sections = Vec::new();
+            let mut dispatches = Vec::new();
+            let mut index = 0;
+            for group in self.pairs.chunk_by(|a, b| self.per_dispatch() &&
+                (a.label, a.layer) == (b.label, b.layer)) {
+                let pair = group[0];
+                let launches = group.iter().map(|p| p.launches).sum();
+                let mut args = pair.paths.args(pair.layer, launches, "untimed");
+                if let Some(names) = &self.dispatches {
+                    args["section_index"] = serde_json::json!(sections.len());
+                    for _ in group {
+                        dispatches.push(serde_json::json!({"name":names[index],
+                            "args":{"dispatch_index":index, "section":pair.label, "layer":pair.layer,
+                                    "section_index":sections.len(), "launches":1}}));
+                        index += 1;
+                    }
+                }
+                sections.push(serde_json::json!({"name":pair.label, "args":args}));
+            }
             serde_json::json!({"sections":sections, "expected":self.next_sample/2 + self.dropped,
-                               "dropped":self.dropped})
+                               "dropped":self.dropped, "dispatches":dispatches})
         })
     }
 
@@ -342,25 +418,6 @@ impl KernelTiming {
         Some(pair)
     }
 
-    fn stage_encoder<'a>(
-        &self,
-        command: &'a CommandBufferRef,
-        pair: SamplePair,
-    ) -> Result<&'a ComputeCommandEncoderRef> {
-        let Some(buffer) = &self.sample_buffer else {
-            return checked_encoder(command, None);
-        };
-        let attachment = metal::ComputePassSampleBufferAttachmentDescriptor::new();
-        attachment.set_sample_buffer(buffer);
-        attachment.set_start_of_encoder_sample_index(pair.start as u64);
-        attachment.set_end_of_encoder_sample_index(pair.end as u64);
-        let descriptor = metal::ComputePassDescriptor::new();
-        descriptor
-            .sample_buffer_attachments()
-            .set_object_at(0, Some(&attachment));
-        checked_encoder(command, Some(descriptor))
-    }
-
     fn begin_dispatch_sample(&self, encoder: &ComputeCommandEncoderRef, pair: SamplePair) {
         if let Some(buffer) = &self.sample_buffer {
             encoder.sample_counters_in_buffer(buffer, pair.start as u64, true);
@@ -380,6 +437,9 @@ impl KernelTiming {
     pub(crate) fn reset(&mut self, encoding: paths::Encoding) {
         self.encoding = encoding;
         self.pairs.clear();
+        if let Some(labels) = &mut self.dispatches {
+            labels.clear();
+        }
         self.open = None;
         self.next_sample = 0;
         self.dropped = 0;
@@ -405,25 +465,44 @@ impl KernelTiming {
             return Ok(());
         }
         self.close_section(guard);
-        let Some(mut pair) = self.reserve_pair(label) else {
-            self.last_dropped = Some((label, layer));
-            // After the cap, encode the entire remaining tail on one encoder.
-            if guard.is_none() {
-                *guard = Some(EncoderEndGuard::new(checked_encoder(command, None)?));
+        // A logical section in dispatch mode owns no extra counter pair.
+        // Expand it into one pair per observed launch when its paths are final.
+        let mut pair = if self.per_dispatch() {
+            SamplePair {
+                label,
+                start: 0,
+                end: 0,
+                layer,
+                launches: 0,
+                paths: paths::Paths::default(),
             }
-            return Ok(());
+        } else {
+            let Some(pair) = self.reserve_pair(label) else {
+                self.last_dropped = Some((label, layer));
+                // After the cap, encode the entire remaining tail on one encoder.
+                if guard.is_none() {
+                    *guard = Some(EncoderEndGuard::new(checked_encoder(command, None)?));
+                }
+                return Ok(());
+            };
+            if self.uses_dispatch_boundary() {
+                let live = match guard {
+                    Some(live) => live,
+                    None => guard.insert(EncoderEndGuard::new(checked_encoder(command, None)?)),
+                };
+                self.begin_dispatch_sample(live.encoder(), pair);
+            } else {
+                *guard = Some(EncoderEndGuard::new(stage_encoder(
+                    command,
+                    self.sample_buffer.as_ref(),
+                    pair.start,
+                    pair.end,
+                )?));
+            }
+            pair
         };
         pair.layer = layer;
         pair.launches = decode_profile_thread_dispatches();
-        if self.uses_dispatch_boundary() {
-            let live = match guard {
-                Some(live) => live,
-                None => guard.insert(EncoderEndGuard::new(checked_encoder(command, None)?)),
-            };
-            self.begin_dispatch_sample(live.encoder(), pair);
-        } else {
-            *guard = Some(EncoderEndGuard::new(self.stage_encoder(command, pair)?));
-        }
         let previous = self.pairs.last().filter(|prev| {
             matches!(label, "MoE" | "shared expert")
                 && prev.layer == layer
@@ -448,7 +527,18 @@ impl KernelTiming {
         pair.paths = paths::finish();
         pair.launches = decode_profile_thread_dispatches().wrapping_sub(pair.launches);
         pair.finish_legacy_phases(&mut self.pairs);
-        self.push_pair(pair);
+        if self.per_dispatch() {
+            let launches = pair.launches;
+            pair.launches = 1;
+            for _ in 0..launches {
+                pair.start = self.next_sample;
+                pair.end = self.next_sample + 1;
+                self.next_sample += 2;
+                self.push_pair(pair);
+            }
+        } else {
+            self.push_pair(pair);
+        }
     }
 
     pub(crate) fn dropped(&self) -> usize {
@@ -504,8 +594,14 @@ impl KernelTiming {
         let clock =
             clock.ok_or_else(|| InferError::Metal("invalid GPU clock calibration".into()))?;
         let mut warned = false;
-        Ok(self.pairs.iter().map(move |pair| {
-            let raw = pair.raw(&samples).ok()?;
+        let mut sections = Vec::with_capacity(self.pairs.len());
+        for pair in &self.pairs {
+            let kernel = self
+                .dispatches
+                .as_deref()
+                .map(|names| pair.kernel(names))
+                .transpose()?;
+            let raw = pair.raw(&samples)?;
             let Some((start, end)) = clock.pair(raw.0, raw.1) else {
                 if !warned {
                     stderrln!(
@@ -520,17 +616,20 @@ impl KernelTiming {
                     );
                     warned = true;
                 }
-                return None;
+                sections.push(None);
+                continue;
             };
-            Some(GpuSection {
+            sections.push(Some(GpuSection {
+                kernel,
                 name: pair.label,
                 layer: pair.layer,
                 launches: pair.launches,
                 paths: pair.paths,
                 start,
                 end,
-            })
-        }))
+            }));
+        }
+        Ok(sections.into_iter())
     }
 
     /// Prints the per-label table after `wait_until_completed`.
@@ -621,7 +720,12 @@ where
             result
         }
         SamplingMode::StageBoundary => {
-            let encoder = timer.stage_encoder(command_buffer, pair)?;
+            let encoder = stage_encoder(
+                command_buffer,
+                timer.sample_buffer.as_ref(),
+                pair.start,
+                pair.end,
+            )?;
             let result = encode(encoder);
             encoder.end_encoding();
             timer.push_pair(pair);
@@ -778,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_timestamp_slots_return_metal_errors() -> Result<()> {
+    fn missing_timestamp_slots_and_dispatch_labels_return_metal_errors() -> Result<()> {
         let pair = SamplePair {
             label: "HC",
             layer: None,
@@ -790,6 +894,11 @@ mod tests {
         assert_eq!(pair.raw(&[10, 20, 30, 40])?, (30, 40));
         assert!(matches!(pair.raw(&[10, 20]), Err(InferError::Metal(_))));
         assert!(matches!(pair.raw(&[10, 20, 30]), Err(InferError::Metal(_))));
+        assert_eq!(pair.kernel(&["a".into(), "b".into()])?, "b");
+        assert!(matches!(
+            pair.kernel(&["a".into()]),
+            Err(InferError::Metal(_))
+        ));
         Ok(())
     }
 

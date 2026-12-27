@@ -400,7 +400,7 @@ impl MetalExecutor {
             checked_u32(in_dim, "bf16 gemm in_dim")?,
             0,
         ];
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(lhs_bf16), 0);
         encoder.set_buffer(1, Some(rhs), 0);
         encoder.set_buffer(2, Some(out), 0);
@@ -479,7 +479,7 @@ impl MetalExecutor {
             checked_u32(in_dim, "bf16 gemm in_dim")?,
             0,
         ];
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(lhs), 0);
         encoder.set_buffer(1, Some(rhs_bf16), 0);
         encoder.set_buffer(2, Some(out), 0);
@@ -577,7 +577,7 @@ impl MetalExecutor {
                 batch,
             ),
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs), 0);
         encoder.set_buffer(1, Some(rhs_bf16), 0);
         encoder.set_buffer(2, Some(out), out_offset_bytes);

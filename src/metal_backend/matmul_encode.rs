@@ -268,7 +268,7 @@ impl MetalExecutor {
             // NOTE: `SARAGOSSA_RUST_QMVT_PREP_REPEAT` (measurement only) replays the
             // idempotent preparation: its overhead gives the cost of prep + barrier.
             for _ in 0..super::flags::qmvt_prep_repeat() {
-                encoder.set_compute_pipeline_state(&prep);
+                encoder.bind_pipeline(&prep)?;
                 encoder.set_buffer(0, Some(lhs_buffer), 0);
                 encoder.set_buffer(1, Some(&xt), 0);
                 encoder.set_buffer(2, Some(&sums), 0);
@@ -293,7 +293,7 @@ impl MetalExecutor {
                 post_dispatch_barrier(&encoder);
             }
             let main = self.qmvt_pipeline(&format!("affine_qmvt_dev_u4_gs64_f32_r{batch}"))?;
-            encoder.set_compute_pipeline_state(&main);
+            encoder.bind_pipeline(&main)?;
             encoder.set_buffer(0, Some(&xt), 0);
             set_weights(&encoder)?;
             encoder.set_buffer(6, Some(&sums), 0);
@@ -310,7 +310,7 @@ impl MetalExecutor {
         let main = self.qmvt_pipeline(&format!(
             "affine_qmvt_tg_u4_gs64_f32_r{batch}_s{simdgroups}"
         ))?;
-        encoder.set_compute_pipeline_state(&main);
+        encoder.bind_pipeline(&main)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         set_weights(&encoder)?;
         encoder.profile_dispatch();
@@ -355,7 +355,7 @@ impl MetalExecutor {
         let pso = self
             .qmm_skinny_pipeline(bits)
             .ok_or_else(|| InferError::Config("qmm skinny NA indisponible".into()))?;
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed), packed_offset);
         encoder.set_buffer(2, Some(scales), scales_offset);
@@ -465,7 +465,7 @@ impl MetalExecutor {
             checked_u32(in_dim, "qmm na fused-tiled in_dim")?,
             0,
         ];
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(&lhs_bf16), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1117,7 +1117,7 @@ impl MetalExecutor {
             checked_u32(in_dim, "qmm na fused-tiled u4 in_dim")?,
             0,
         ];
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(lhs_bf16), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1197,7 +1197,7 @@ impl MetalExecutor {
             checked_u32(in_dim, "qmm na qb in_dim")?,
             0,
         ];
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(&lhs_bf16), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1255,7 +1255,7 @@ impl MetalExecutor {
             checked_u32(packed_cols, "qmv one u8 packed_cols")?,
             checked_u32(groups, "qmv one u8 groups")?,
         ];
-        encoder.set_compute_pipeline_state(&self.affine_qmv_one_fast_u8_gs64_f32);
+        encoder.bind_pipeline(&self.affine_qmv_one_fast_u8_gs64_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1307,7 +1307,7 @@ impl MetalExecutor {
             checked_u32(packed_cols, "qmv u2 packed_cols")?,
             checked_u32(groups, "qmv u2 groups")?,
         ];
-        encoder.set_compute_pipeline_state(&self.affine_qmv_fast_aligned_u2_gs64_f32);
+        encoder.bind_pipeline(&self.affine_qmv_fast_aligned_u2_gs64_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1380,7 +1380,7 @@ impl MetalExecutor {
             }
         };
         let pso = self.qmvt_pipeline(name)?;
-        encoder.set_compute_pipeline_state(&pso);
+        encoder.bind_pipeline(&pso)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1464,7 +1464,7 @@ impl MetalExecutor {
                 &dims,
             );
         }
-        encoder.set_compute_pipeline_state(&self.affine_qmv_fast_aligned_u3_gs64_f32);
+        encoder.bind_pipeline(&self.affine_qmv_fast_aligned_u3_gs64_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1533,7 +1533,7 @@ impl MetalExecutor {
             checked_u32(groups, "qmm u6 groups")?,
         ];
         let batch_u32 = [checked_u32(batch, "qmm u6 batch")?];
-        encoder.set_compute_pipeline_state(&self.affine_qmm_batched_u6_gs64_f32);
+        encoder.bind_pipeline(&self.affine_qmm_batched_u6_gs64_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1621,7 +1621,7 @@ impl MetalExecutor {
                 "affine_qmv_fast_u5_gs64_f32",
             )
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1709,7 +1709,7 @@ impl MetalExecutor {
                 "affine_qmv_fast_u6_gs64_f32",
             )
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
@@ -1885,7 +1885,7 @@ impl MetalExecutor {
                 } else {
                     &self.embed_gather_dense_from_u32_f32
                 };
-                encoder.set_compute_pipeline_state(pipeline);
+                encoder.bind_pipeline(pipeline)?;
                 encoder.set_buffer(0, Some(table), 0);
                 encoder.set_buffer(1, Some(index_buffer), index_offset);
                 encoder.set_buffer(2, Some(output_buffer), 0);
@@ -1929,7 +1929,7 @@ impl MetalExecutor {
                     0,
                     0,
                 ];
-                encoder.set_compute_pipeline_state(&self.embed_gather_affine_from_u32_f32);
+                encoder.bind_pipeline(&self.embed_gather_affine_from_u32_f32)?;
                 encoder.set_buffer(0, Some(packed), *packed_offset);
                 encoder.set_buffer(1, Some(scales), *scales_offset);
                 encoder.set_buffer(2, Some(biases), *biases_offset);
@@ -2029,7 +2029,7 @@ impl MetalExecutor {
                 "affine_qmv_rms_fast_u8_gs128_f32",
             )
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(rms_weight_buffer), 0);
         encoder.set_buffer(2, Some(packed), *packed_offset);
@@ -2123,7 +2123,7 @@ impl MetalExecutor {
         len: usize,
     ) -> Result<()> {
         let len_u32 = checked_u32(len, "copy len")?;
-        encoder.set_compute_pipeline_state(&self.copy_f32);
+        encoder.bind_pipeline(&self.copy_f32)?;
         encoder.set_buffer(0, Some(input_buffer), input_offset);
         encoder.set_buffer(1, Some(output_buffer), output_offset);
         set_u32_bytes(&encoder, 2, &[len_u32], "copy_len")?;
@@ -2150,7 +2150,7 @@ impl MetalExecutor {
         len: usize,
     ) -> Result<()> {
         let len_u32 = checked_u32(len, "copy u16 len")?;
-        encoder.set_compute_pipeline_state(&self.copy_u16);
+        encoder.bind_pipeline(&self.copy_u16)?;
         encoder.set_buffer(0, Some(input_buffer), input_offset);
         encoder.set_buffer(1, Some(output_buffer), output_offset);
         set_u32_bytes(&encoder, 2, &[len_u32], "copy_u16_len")?;
@@ -2200,7 +2200,7 @@ impl MetalExecutor {
         out_stride: usize,
         eps: f32,
     ) -> Result<()> {
-        encoder.set_compute_pipeline_state(&self.rms_norm_rows_f32);
+        encoder.bind_pipeline(&self.rms_norm_rows_f32)?;
         encoder.set_buffer(0, Some(input_buffer), input_offset);
         encoder.set_buffer(1, Some(weight_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), output_offset);
@@ -2250,7 +2250,7 @@ impl MetalExecutor {
                 "rms_norm_simd requires dim % 512 == 0, got {dim}"
             )));
         }
-        encoder.set_compute_pipeline_state(&self.rms_norm_simd_rows_f32);
+        encoder.bind_pipeline(&self.rms_norm_simd_rows_f32)?;
         encoder.set_buffer(0, Some(input_buffer), 0);
         encoder.set_buffer(1, Some(weight_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
@@ -2291,7 +2291,7 @@ impl MetalExecutor {
                 "rms_norm_simd_u3 requires dim % 256 == 0, got {dim}"
             )));
         }
-        encoder.set_compute_pipeline_state(&self.rms_norm_simd_u3_rows_f32);
+        encoder.bind_pipeline(&self.rms_norm_simd_u3_rows_f32)?;
         encoder.set_buffer(0, Some(input_buffer), 0);
         encoder.set_buffer(1, Some(weight_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
@@ -2360,7 +2360,7 @@ impl MetalExecutor {
         len: usize,
     ) -> Result<()> {
         let len_u32 = checked_u32(len, "swiglu len")?;
-        encoder.set_compute_pipeline_state(&self.swiglu_f32);
+        encoder.bind_pipeline(&self.swiglu_f32)?;
         encoder.set_buffer(0, Some(gate_buffer), 0);
         encoder.set_buffer(1, Some(up_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);

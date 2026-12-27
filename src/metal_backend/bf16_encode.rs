@@ -43,7 +43,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         let n_u32 = checked_u32(n, "f32_to_bf16 n")?;
         encoder.observe(|| record_prefill_f32_to_bf16_shape(n));
-        encoder.set_compute_pipeline_state(&self.f32_to_bf16);
+        encoder.bind_pipeline(&self.f32_to_bf16)?;
         encoder.set_buffer(0, Some(input), byte_len::<f32>(input_start)?);
         encoder.set_buffer(1, Some(out_bf16), byte_len::<u16>(out_start)?);
         encoder.set_bytes(2, 4, std::ptr::from_ref(&n_u32).cast::<c_void>());

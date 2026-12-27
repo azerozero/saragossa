@@ -32,7 +32,7 @@ impl MetalExecutor {
         {
             return Ok(false);
         }
-        encoder.set_compute_pipeline_state(&self.qwen4_dec_router_wide_f32);
+        encoder.bind_pipeline(&self.qwen4_dec_router_wide_f32)?;
         encoder.set_buffer(0, Some(input), 0);
         encoder.set_buffer(1, Some(rhs), 0);
         encoder.set_buffer(2, Some(output), 0);
@@ -177,7 +177,7 @@ impl MetalExecutor {
             checked_u32(out_dim, "dense fast out_dim")?,
             checked_u32(in_dim, "dense fast in_dim")?,
         ];
-        encoder.set_compute_pipeline_state(&self.dense_qmv_fast_f32);
+        encoder.bind_pipeline(&self.dense_qmv_fast_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(rhs), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
@@ -225,7 +225,7 @@ impl MetalExecutor {
             checked_u32(out_dim, "out_dim")?,
             checked_u32(in_dim, "in_dim")?,
         ];
-        encoder.set_compute_pipeline_state(&self.dense_matmul_rhs_t_f32);
+        encoder.bind_pipeline(&self.dense_matmul_rhs_t_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(rhs), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
@@ -754,7 +754,7 @@ impl MetalExecutor {
             checked_u32(groups, "qmm8 groups")?,
         ];
         let batch_u32 = [checked_u32(batch, "qmm8 batch")?];
-        encoder.set_compute_pipeline_state(&self.affine_qmm8_fast_aligned_u4_gs64_f32);
+        encoder.bind_pipeline(&self.affine_qmm8_fast_aligned_u4_gs64_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed), packed_offset);
         encoder.set_buffer(2, Some(scales), scales_offset);
@@ -841,7 +841,7 @@ impl MetalExecutor {
                 "affine_qmm2_fast_aligned_u8_gs128_f32",
             )
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed), packed_offset);
         encoder.set_buffer(2, Some(scales), scales_offset);
@@ -1012,7 +1012,7 @@ impl MetalExecutor {
                 "affine_qmv_fast_u4_gs64_f32",
             )
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed), packed_offset);
         encoder.set_buffer(2, Some(scales), scales_offset);
@@ -1138,7 +1138,7 @@ impl MetalExecutor {
                 "affine_qmv_fast_aligned_u8_gs128_f32",
             ),
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed), packed_offset);
         encoder.set_buffer(2, Some(scales), scales_offset);
@@ -1188,7 +1188,7 @@ impl MetalExecutor {
         dims: &[u32; 4],
         quant: &[u32; 4],
     ) -> Result<()> {
-        encoder.set_compute_pipeline_state(&self.affine_matmul_rhs_t_u32_f32);
+        encoder.bind_pipeline(&self.affine_matmul_rhs_t_u32_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed), packed_offset);
         encoder.set_buffer(2, Some(scales), scales_offset);

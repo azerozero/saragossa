@@ -216,7 +216,7 @@ impl MetalExecutor {
             )
         };
         let (pipeline, rows_per_threadgroup, kernel_name) = pipeline;
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(&gate.packed), gate.packed_offset);
         encoder.set_buffer(2, Some(&gate.scales), gate.scales_offset);
@@ -475,7 +475,7 @@ impl MetalExecutor {
                 "affine_gate_up_swiglu_fast_u8_gs128_f32",
             )
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(gate_packed), *gate_packed_offset);
         encoder.set_buffer(2, Some(gate_scales), *gate_scales_offset);
@@ -567,7 +567,7 @@ impl MetalExecutor {
             checked_u32(*packed_cols, "shared gate qmv packed_cols")?,
             checked_u32(*groups, "shared gate qmv groups")?,
         ];
-        encoder.set_compute_pipeline_state(&self.affine_qmv_plus_one_fast_aligned_u8_gs64_f32);
+        encoder.bind_pipeline(&self.affine_qmv_plus_one_fast_aligned_u8_gs64_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed), *packed_offset);
         encoder.set_buffer(2, Some(scales), *scales_offset);
@@ -701,7 +701,7 @@ impl MetalExecutor {
             ),
             _ => return Ok(false),
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(gate_packed), *gate_packed_offset);
         encoder.set_buffer(2, Some(gate_scales), *gate_scales_offset);
@@ -791,7 +791,7 @@ impl MetalExecutor {
             checked_u32(topk, "weighted topk")?,
             checked_u32(out_dim, "weighted out_dim")?,
         ];
-        encoder.set_compute_pipeline_state(&self.weighted_sum_topk_f32);
+        encoder.bind_pipeline(&self.weighted_sum_topk_f32)?;
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(scores_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
@@ -815,7 +815,7 @@ impl MetalExecutor {
         if !crate::runtime_flags::qwen4_dec_combine_fused() || (topk, out_dim) != (8, 2048) {
             return Ok(false);
         }
-        encoder.set_compute_pipeline_state(&self.qwen4_dec_combine_f32);
+        encoder.bind_pipeline(&self.qwen4_dec_combine_f32)?;
         encoder.set_buffer(0, Some(src), 0);
         encoder.set_buffer(1, Some(scores), 0);
         encoder.set_buffer(2, Some(shared), 0);
@@ -872,7 +872,7 @@ impl MetalExecutor {
             checked_u32(out_dim, "weighted grouped out_dim")?,
             0,
         ];
-        encoder.set_compute_pipeline_state(&self.weighted_sum_grouped_topk_f32);
+        encoder.bind_pipeline(&self.weighted_sum_grouped_topk_f32)?;
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(scores_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
@@ -935,7 +935,7 @@ impl MetalExecutor {
         // residual is bound there so that all arguments stay bound.
         let (shared_buffer, shared_gate_buffer) =
             shared.unwrap_or((residual_buffer, residual_buffer));
-        encoder.set_compute_pipeline_state(&self.weighted_sum_add_grouped_topk_f32);
+        encoder.bind_pipeline(&self.weighted_sum_add_grouped_topk_f32)?;
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(scores_buffer), 0);
         encoder.set_buffer(2, Some(residual_buffer), 0);
@@ -1003,7 +1003,7 @@ impl MetalExecutor {
             checked_u32(topk, "weighted shared topk")?,
             checked_u32(out_dim, "weighted shared out_dim")?,
         ];
-        encoder.set_compute_pipeline_state(&self.weighted_sum_add_shared_topk_f32);
+        encoder.bind_pipeline(&self.weighted_sum_add_shared_topk_f32)?;
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(scores_buffer), 0);
         encoder.set_buffer(2, Some(residual_buffer), 0);
@@ -1051,8 +1051,7 @@ impl MetalExecutor {
             checked_u32(weight.packed_cols, "down weighted packed_cols")?,
         ];
         let groups = checked_u32(weight.groups, "down weighted groups")?;
-        encoder
-            .set_compute_pipeline_state(&self.affine_gather_down_weighted_shared_fast_u8_gs64_f32);
+        encoder.bind_pipeline(&self.affine_gather_down_weighted_shared_fast_u8_gs64_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(&weight.packed), weight.packed_offset);
         encoder.set_buffer(2, Some(&weight.scales), weight.scales_offset);
@@ -1107,7 +1106,7 @@ impl MetalExecutor {
         len: usize,
     ) -> Result<()> {
         let len_u32 = checked_u32(len, "sigmoid scaled add len")?;
-        encoder.set_compute_pipeline_state(&self.add_sigmoid_scaled_f32);
+        encoder.bind_pipeline(&self.add_sigmoid_scaled_f32)?;
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(gate_buffer), 0);
         encoder.set_buffer(2, Some(dst_buffer), 0);
@@ -1135,7 +1134,7 @@ impl MetalExecutor {
             checked_u32(rows, "sigmoid scaled rows")?,
             checked_u32(row_dim, "sigmoid scaled row dim")?,
         ];
-        encoder.set_compute_pipeline_state(&self.add_sigmoid_scaled_rows_f32);
+        encoder.bind_pipeline(&self.add_sigmoid_scaled_rows_f32)?;
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(gate_buffer), 0);
         encoder.set_buffer(2, Some(dst_buffer), 0);
@@ -1168,12 +1167,13 @@ impl MetalExecutor {
                 )));
             }
             let forced_buffer = self.buffer_from_slice(&forced, "topk_forced")?;
-            encoder.set_compute_pipeline_state(&self.topk_softmax_forced_f32);
+            encoder.bind_pipeline(&self.topk_softmax_forced_f32)?;
             encoder.set_buffer(0, Some(logits_buffer), 0);
             encoder.set_buffer(1, Some(&forced_buffer), 0);
             encoder.set_buffer(2, Some(indices_buffer), 0);
             encoder.set_buffer(3, Some(scores_buffer), 0);
             set_u32_bytes(&encoder, 4, &[checked_u32(topk, "topk")?], "topk_forced")?;
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(1, 1, 1));
             _owned_buffers.push(forced_buffer);
             post_dispatch_barrier(&encoder);
@@ -1204,7 +1204,7 @@ impl MetalExecutor {
                 .max_total_threads_per_threadgroup()
                 >= TOPK_WIDE_MAX_COUNT as u64;
         if wide {
-            encoder.set_compute_pipeline_state(&self.topk_softmax_wide_f32);
+            encoder.bind_pipeline(&self.topk_softmax_wide_f32)?;
             encoder.set_buffer(0, Some(logits_buffer), 0);
             encoder.set_buffer(1, Some(indices_buffer), 0);
             encoder.set_buffer(2, Some(scores_buffer), 0);
@@ -1241,7 +1241,7 @@ impl MetalExecutor {
                 Choice::Single,
             )
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(logits_buffer), 0);
         encoder.set_buffer(1, Some(indices_buffer), 0);
         encoder.set_buffer(2, Some(scores_buffer), 0);
@@ -1397,7 +1397,7 @@ impl MetalExecutor {
             checked_u32(count, "topk rows count")?,
             checked_u32(topk, "topk rows topk")?,
         ];
-        encoder.set_compute_pipeline_state(&self.topk_softmax_rows_f32);
+        encoder.bind_pipeline(&self.topk_softmax_rows_f32)?;
         encoder.set_buffer(0, Some(logits_buffer), 0);
         encoder.set_buffer(1, Some(indices_buffer), 0);
         encoder.set_buffer(2, Some(scores_buffer), 0);
@@ -1442,7 +1442,7 @@ impl MetalExecutor {
             checked_u32(count, "topk8 rows count")?,
             checked_u32(topk, "topk8 rows topk")?,
         ];
-        encoder.set_compute_pipeline_state(&self.topk8_softmax_256_rows_f32);
+        encoder.bind_pipeline(&self.topk8_softmax_256_rows_f32)?;
         encoder.set_buffer(0, Some(logits_buffer), 0);
         encoder.set_buffer(1, Some(indices_buffer), 0);
         encoder.set_buffer(2, Some(scores_buffer), 0);

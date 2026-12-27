@@ -7,7 +7,7 @@ use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 
 use crate::chrome_trace::{flash::Stage, paths::Encoding};
 use crate::metal_backend::observer::{Active, Observer, StageEncoder};
-use crate::metal_backend::{EncoderEndGuard, KernelTiming};
+use crate::metal_backend::{DispatchSlot, EncoderEndGuard, KernelTiming};
 use crate::Result;
 
 /// One brick of a step, the unit the profile attributes time to.
@@ -76,6 +76,7 @@ pub(crate) struct Encoders<'a, O = Active> {
     command_buffer: &'a CommandBufferRef,
     guard: Option<EncoderEndGuard<'a>>,
     sections: Option<Box<KernelTiming>>,
+    dispatch: Option<&'a dyn DispatchSlot>,
     layer: Option<usize>,
     #[cfg(feature = "devtools")]
     current: Option<Brick>,
@@ -92,6 +93,7 @@ impl<'a, O: Observer> Encoders<'a, O> {
             command_buffer,
             guard: None,
             sections: None,
+            dispatch: None,
             layer: None,
             #[cfg(feature = "devtools")]
             current: None,
@@ -116,6 +118,7 @@ impl<'a, O: Observer> Encoders<'a, O> {
         command: &'a CommandBufferRef,
         trace: Stage,
         slot: &mut Option<Box<KernelTiming>>,
+        dispatch: &'a dyn DispatchSlot,
     ) -> Self {
         if !O::ENABLED {
             return Self::single(command);
@@ -125,6 +128,7 @@ impl<'a, O: Observer> Encoders<'a, O> {
         };
         timer.reset(Encoding::Serial);
         Self {
+            dispatch: timer.per_dispatch().then_some(dispatch),
             sections: Some(timer),
             ..Self::empty(command)
         }
@@ -134,6 +138,7 @@ impl<'a, O: Observer> Encoders<'a, O> {
         command: &'a CommandBufferRef,
         guard: Option<EncoderEndGuard<'a>>,
         slot: &mut Option<Box<KernelTiming>>,
+        dispatch: &'a dyn DispatchSlot,
         mode: Encoding,
     ) -> Self {
         let mut sections = if O::ENABLED { slot.take() } else { None };
@@ -142,6 +147,10 @@ impl<'a, O: Observer> Encoders<'a, O> {
         }
         Self {
             guard,
+            dispatch: sections
+                .as_ref()
+                .filter(|t| t.per_dispatch())
+                .map(|_| dispatch),
             sections,
             ..Self::empty(command)
         }
@@ -293,6 +302,11 @@ impl<'a, O: Observer> Encoders<'a, O> {
     /// Borrows the live encoder without changing its stage.
     #[inline]
     fn encoder(&self) -> Result<O::Encoder<'a>> {
+        if O::ENABLED {
+            if let (Some(slot), Some(timing)) = (self.dispatch, &self.sections) {
+                return slot.open(timing).map(O::Encoder::with_pass);
+            }
+        }
         self.guard
             .as_ref()
             .map(|guard| O::Encoder::from(guard.encoder()))
@@ -307,14 +321,18 @@ impl<'a, O: Observer> Encoders<'a, O> {
     }
 
     /// Return the reusable counters even when encoding was rolled back.
-    pub(crate) fn end_step(mut self, slot: &mut Option<Box<KernelTiming>>) {
+    pub(crate) fn end_step(mut self, slot: &mut Option<Box<KernelTiming>>) -> Result<()> {
         if !O::ENABLED {
-            return self.end();
+            self.end();
+            return Ok(());
         }
         if let Some(mut timer) = self.sections.take() {
             timer.close_section(&mut self.guard);
+            let result = self.dispatch.map_or(Ok(()), |slot| slot.finish(&mut timer));
             *slot = Some(timer);
+            result?;
         }
         self.end();
+        Ok(())
     }
 }

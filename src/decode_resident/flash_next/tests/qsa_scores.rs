@@ -152,7 +152,7 @@ fn qwen4_qsa_batch_selection_bitwise() -> Result<()> {
                 // Verification forces the ordinary row grid. Prefill takes the tile.
                 let is_verify = matches!(scorer, Scorer::Rows);
                 index.encode_scores(&kernels, encoder, [&q, &pooled, &scores], is_verify)?;
-                index.encode_topk(&kernels, encoder, &scores, &selected);
+                index.encode_topk(&kernels, encoder, &scores, &selected)?;
             }
             guard.end();
             commit_and_wait(command)?;

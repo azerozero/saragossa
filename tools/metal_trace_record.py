@@ -3,7 +3,9 @@
 import fcntl
 import os
 from pathlib import Path
+import plistlib
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -49,6 +51,42 @@ def stop(ticket):
         return True
 
 
+def shader_template(destination):
+    """Make a private copy of Xcode's template for the lifetime of the lock."""
+    developer = Path(subprocess.check_output(["xcode-select", "-p"], text=True).strip())
+    source = (developer.parent / "Applications/Instruments.app/Contents/Packages"
+              / "GPU.instrdst/Contents/Templates/Metal System Trace.tracetemplate")
+    try:
+        # This archive layout is Xcode-specific. Follow the run command's
+        # references, never search and replace shared booleans or device IDs.
+        archive = plistlib.loads(source.read_bytes())
+        objects = archive["$objects"]
+        command = objects[archive["$top"]["templateRunCommand"].data]
+        controls = objects[command["_recordingControlState"].data]
+        enabled = plistlib.UID(len(objects))
+        objects.append(True)
+        for field in ("state", "switchAttributes"):
+            mapping = objects[controls[field].data]
+            keys, values = mapping["NS.keys"], mapping["NS.objects"]
+            names = [objects[key.data] for key in keys]
+            if field == "switchAttributes" and "shaderprofiler" not in names:
+                continue
+            if len(keys) != len(values) or names.count("shaderprofiler") != 1:
+                raise ValueError("missing or ambiguous Shader Timeline control")
+            index = names.index("shaderprofiler")
+            if type(objects[values[index].data]) is not bool:
+                raise ValueError("unexpected Shader Timeline control type")
+            values[index] = enabled
+        data = plistlib.dumps(archive, fmt=plistlib.FMT_BINARY, sort_keys=False)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
+            plistlib.InvalidFileException) as error:
+        raise ValueError("Cannot configure the installed Metal System Trace template. "
+                         "Use --shader-timeline=FILE.tracetemplate saved in Instruments.") from error
+    with destination.open("xb") as stream:
+        stream.write(data)
+    return str(destination)
+
+
 def record(template, limit, output, *command):
     if not os.environ.get("GPU_LOCK_HELD"):
         sys.exit("Metal recording requires gpulock")
@@ -59,7 +97,11 @@ def record(template, limit, output, *command):
             options.extend(["--env", f"{key}={value}"])
     ticket = os.environ.pop("_METAL_TRACE_TICKET", None)
     if ticket is None:
-        sys.exit("Metal recording must be started by tools/metal_trace.sh")
+        sys.exit("Metal recording must be started by tools/metal_trace.sh or cargo xtask profile --metal")
+    if template == "--shader-timeline":
+        template = shader_template(Path(ticket).with_name("Shader Timeline.tracetemplate"))
+        print("Requesting sampled Shader Timeline via an experimental template copy. "
+              "Verify the result with xctrace_to_perfetto.py --shader-timeline.", file=sys.stderr)
     args = ["xcrun", "xctrace", "record", "--template", template, "--time-limit", limit,
             "--output", output, "--target-stdout", "-", *options, "--launch", "--",
             sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--target",
@@ -89,10 +131,13 @@ def locked_recording():
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1] == "--shader-template":
+            shader_template(Path(sys.argv[2]))
+            sys.exit(0)
         if sys.argv[1] == "--target":
             sys.exit(launch(sys.argv[2], sys.argv[3], sys.argv[4:]))
         if sys.argv[1] == "--record":
             record(*sys.argv[2:])
         sys.exit(locked_recording())
-    except (OSError, ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(f"Metal recording failed: {error}")

@@ -199,7 +199,7 @@ impl MetalExecutor {
         } else {
             &self.linear_attn_conv_silu_f32
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(qkv_buffer), qkv_offset);
         encoder.set_buffer(1, Some(conv_weight_buffer), 0);
         encoder.set_buffer(2, Some(conv_state_buffer), 0);
@@ -329,7 +329,7 @@ impl MetalExecutor {
         } else {
             (&self.linear_attn_norm_gates_f32, [inv * inv, inv])
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(conv_out_buffer), conv_out_offset);
         encoder.set_buffer(1, Some(beta_input_buffer), beta_input_offset);
         encoder.set_buffer(2, Some(gate_input_buffer), gate_input_offset);
@@ -483,7 +483,7 @@ impl MetalExecutor {
             checked_u32(repeat, "linear-attn seq repeat")?,
         ];
         encoder.choice(crate::chrome_trace::paths::Choice::Sequential);
-        encoder.set_compute_pipeline_state(&self.linear_attn_gated_delta_seq_capture_dk128_tg4_f32);
+        encoder.bind_pipeline(&self.linear_attn_gated_delta_seq_capture_dk128_tg4_f32)?;
         encoder.set_buffer(0, Some(conv_out_buffer), 0);
         encoder.set_buffer(1, Some(q_norm_buffer), 0);
         encoder.set_buffer(2, Some(k_norm_buffer), 0);
@@ -580,8 +580,7 @@ impl MetalExecutor {
             checked_u32(spec.key_head_dim, "linear-attn tree scan key dim")?,
             checked_u32(repeat, "linear-attn tree scan repeat")?,
         ];
-        encoder
-            .set_compute_pipeline_state(&self.linear_attn_gated_delta_tree_journal_dk128_tg4_f32);
+        encoder.bind_pipeline(&self.linear_attn_gated_delta_tree_journal_dk128_tg4_f32)?;
         encoder.set_buffer(0, Some(conv_out_buffer), 0);
         encoder.set_buffer(1, Some(q_norm_buffer), 0);
         encoder.set_buffer(2, Some(k_norm_buffer), 0);
@@ -874,7 +873,7 @@ impl MetalExecutor {
                     .to_string(),
             ));
         }
-        encoder.set_compute_pipeline_state(&self.linear_attn_conv_norm_gates_k4_dk128_f32);
+        encoder.bind_pipeline(&self.linear_attn_conv_norm_gates_k4_dk128_f32)?;
         encoder.set_buffer(0, Some(qkv_buffer), qkv_offset);
         encoder.set_buffer(1, Some(beta_input_buffer), beta_input_offset);
         encoder.set_buffer(2, Some(gate_input_buffer), gate_input_offset);
@@ -971,13 +970,13 @@ impl MetalExecutor {
             ));
         }
         let batch_u32 = checked_u32(batch, "linear-attn batch")?;
-        encoder.set_compute_pipeline_state(if tree.is_some() {
+        encoder.bind_pipeline(if tree.is_some() {
             &self.linear_attn_conv_norm_gates_k4_dk128_tree_f32
         } else if spec.l2_qk_sigmoid_gate {
             &self.linear_attn_conv_norm_gates_k4_dk128_l2_batch_f32
         } else {
             &self.linear_attn_conv_norm_gates_k4_dk128_batch_f32
-        });
+        })?;
         if let Some(tree) = tree {
             set_u32_bytes(&encoder, 16, tree, "linear_attn_batch_conv_norm_tree")?;
         }
@@ -1061,7 +1060,7 @@ impl MetalExecutor {
             checked_u32(qkv_stride, "linear-attn shift qkv stride")?,
             u32::from(in_place),
         ];
-        encoder.set_compute_pipeline_state(&self.linear_attn_conv_state_shift_f32);
+        encoder.bind_pipeline(&self.linear_attn_conv_state_shift_f32)?;
         encoder.set_buffer(0, Some(qkv_buffer), 0);
         encoder.set_buffer(1, Some(state_in), 0);
         encoder.set_buffer(2, Some(state_out), 0);
@@ -1112,7 +1111,7 @@ impl MetalExecutor {
             checked_u32(qkv_stride, "linear-attn tree conv qkv stride")?,
             checked_u32(rows, "linear-attn tree conv rows")?,
         ];
-        encoder.set_compute_pipeline_state(&self.linear_attn_conv_state_tree_f32);
+        encoder.bind_pipeline(&self.linear_attn_conv_state_tree_f32)?;
         encoder.set_buffer(0, Some(qkv_buffer), 0);
         encoder.set_buffer(1, Some(state_in), 0);
         encoder.set_buffer(2, Some(state_out), 0);
@@ -1166,7 +1165,7 @@ impl MetalExecutor {
                     .to_string(),
             ));
         }
-        encoder.set_compute_pipeline_state(&self.linear_attn_norm_gates_inv_dk128_f32);
+        encoder.bind_pipeline(&self.linear_attn_norm_gates_inv_dk128_f32)?;
         encoder.set_buffer(0, Some(conv_out_buffer), 0);
         encoder.set_buffer(1, Some(beta_input_buffer), beta_input_offset);
         encoder.set_buffer(2, Some(gate_input_buffer), gate_input_offset);
@@ -1273,7 +1272,7 @@ impl MetalExecutor {
             encoder.choice(crate::chrome_trace::paths::Choice::Generic);
             &self.linear_attn_gated_delta_f32
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(conv_out_buffer), conv_offset);
         encoder.set_buffer(1, Some(q_norm_buffer), qk_offset);
         encoder.set_buffer(2, Some(k_norm_buffer), qk_offset);
@@ -1344,7 +1343,7 @@ impl MetalExecutor {
             .linear_delta_tg_rows(false)
             .min(value_head_dim);
         encoder.choice(crate::chrome_trace::paths::Choice::Inverse);
-        encoder.set_compute_pipeline_state(&self.linear_attn_gated_delta_inv_dk128_tg4_f32);
+        encoder.bind_pipeline(&self.linear_attn_gated_delta_inv_dk128_tg4_f32)?;
         encoder.set_buffer(0, Some(conv_out_buffer), 0);
         encoder.set_buffer(1, Some(q_inv_buffer), 0);
         encoder.set_buffer(2, Some(k_inv_buffer), 0);
@@ -1447,7 +1446,7 @@ impl MetalExecutor {
         } else {
             &self.linear_attn_rms_gate_f32
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(y_buffer), y_offset);
         encoder.set_buffer(1, Some(z_buffer), z_offset);
         encoder.set_buffer(2, Some(norm_weight_buffer), 0);
@@ -1486,11 +1485,11 @@ impl MetalExecutor {
             checked_u32(spec.value_head_dim, "linear-attn value head dim")?,
             checked_u32(batch, "linear-attn rms batch")?,
         ];
-        encoder.set_compute_pipeline_state(if spec.l2_qk_sigmoid_gate {
+        encoder.bind_pipeline(if spec.l2_qk_sigmoid_gate {
             &self.linear_attn_rms_gate_sigmoid_batch_dv128_f32
         } else {
             &self.linear_attn_rms_gate_batch_dv128_f32
-        });
+        })?;
         encoder.set_buffer(0, Some(y_buffer), 0);
         encoder.set_buffer(1, Some(z_buffer), z_offset);
         encoder.set_buffer(2, Some(norm_weight_buffer), 0);

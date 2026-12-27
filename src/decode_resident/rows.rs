@@ -1043,7 +1043,7 @@ impl FullAttentionMetalState {
             (v_buf, v_offset, v_stride, self.values().buffer()),
         ] {
             let p = [cols, to_u32(stride, "append KV rows stride")?, n];
-            encoder.set_compute_pipeline_state(pipeline);
+            encoder.bind_pipeline(pipeline)?;
             encoder.set_buffer(0, Some(input), offset);
             encoder.set_buffer(1, Some(output), output_offset);
             set_bytes(&encoder, 2, &p);
@@ -1260,7 +1260,7 @@ impl FullAttentionMetalState {
                     to_u32(chunk_len0, "attention rows len")?,
                 ];
                 crate::metal_backend::check_threadgroup_size(flash, 1024, "attention flash rows")?;
-                encoder.set_compute_pipeline_state(flash);
+                encoder.bind_pipeline(flash)?;
                 encoder.set_buffer(0, Some(q_rows), row_offset);
                 encoder.set_buffer(1, Some(self.keys().buffer()), 0);
                 encoder.set_buffer(2, Some(self.values().buffer()), 0);
@@ -1298,7 +1298,7 @@ impl FullAttentionMetalState {
                 to_u32(chunk_len0, "attention rows len")?,
                 blocks_u32,
             ];
-            encoder.set_compute_pipeline_state(pass1);
+            encoder.bind_pipeline(pass1)?;
             encoder.set_buffer(0, Some(q_rows), row_offset);
             encoder.set_buffer(1, Some(self.keys().buffer()), 0);
             encoder.set_buffer(2, Some(self.values().buffer()), 0);
@@ -1326,7 +1326,7 @@ impl FullAttentionMetalState {
             );
             crate::metal_backend::post_dispatch_barrier(&encoder);
 
-            encoder.set_compute_pipeline_state(pass2);
+            encoder.bind_pipeline(pass2)?;
             encoder.set_buffer(0, Some(partials.tensor().buffer()), 0);
             encoder.set_buffer(1, Some(sums.tensor().buffer()), 0);
             encoder.set_buffer(2, Some(maxs.tensor().buffer()), 0);

@@ -9,6 +9,22 @@ use std::borrow::Cow;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
+/// Metal permits a nil label on pipelines built directly from a function.
+/// Give dispatch captures an explicit, stable kernel name at creation.
+pub(crate) fn named_pipeline(
+    device: &Device,
+    function: &metal::FunctionRef,
+    name: &str,
+) -> std::result::Result<ComputePipelineState, String> {
+    if !crate::runtime_flags::trace_gpu_dispatch() {
+        return device.new_compute_pipeline_state_with_function(function);
+    }
+    let descriptor = metal::ComputePipelineDescriptor::new();
+    descriptor.set_compute_function(Some(function));
+    descriptor.set_label(name);
+    device.new_compute_pipeline_state(&descriptor)
+}
+
 /// Options shared by runtime compilations and Metal kernel probes.
 /// `allow_fast_math = false` preserves the kernels that need precise mode;
 /// otherwise `SARAGOSSA_RUST_METAL_FAST_MATH` decides (default `1`). Explicit
@@ -118,8 +134,7 @@ pub(crate) fn pipeline(
     let function = library
         .get_function(name, None)
         .map_err(|message| InferError::Metal(format!("kernel {name}: {message}")))?;
-    device
-        .new_compute_pipeline_state_with_function(&function)
+    named_pipeline(device, &function, name)
         .map_err(|message| InferError::Metal(format!("pipeline {name}: {message}")))
 }
 
@@ -234,7 +249,7 @@ pub(super) fn na_pipeline(
     let library = library?;
     library
         .get_function(name, None)
-        .and_then(|function| device.new_compute_pipeline_state_with_function(&function))
+        .and_then(|function| named_pipeline(device, &function, name))
         .map_err(|error| warn_na_once(&format!("NA pipeline {name} unavailable: {error}")))
         .ok()
 }
@@ -304,9 +319,7 @@ fn compile_steel_attention(device: &Device, source: &str) -> Option<ComputePipel
     let function = library
         .get_function(STEEL_ATTN_F32_BQ32_BK32_BD64, Some(constants))
         .ok()?;
-    device
-        .new_compute_pipeline_state_with_function(&function)
-        .ok()
+    named_pipeline(device, &function, STEEL_ATTN_F32_BQ32_BK32_BD64).ok()
 }
 
 /// Causal Steel pipelines taken from a single compilation of the library:
@@ -362,7 +375,7 @@ pub(super) fn steel_causal_function(
             return None;
         }
     };
-    match device.new_compute_pipeline_state_with_function(&function) {
+    match named_pipeline(device, &function, name) {
         Ok(pipeline) => Some(pipeline),
         Err(message) => {
             trace_steel_compile_error(name, "pipeline", &message);
@@ -461,7 +474,7 @@ pub(super) fn compile_nax_function(
             return None;
         }
     };
-    match device.new_compute_pipeline_state_with_function(&function) {
+    match named_pipeline(device, &function, name) {
         Ok(pipeline) => Some(pipeline),
         Err(message) => {
             trace_steel_compile_error(name, "nax pipeline", &message);

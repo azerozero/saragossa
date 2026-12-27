@@ -131,7 +131,7 @@ impl MetalExecutor {
                 "affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32",
             )
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(&gate.packed), gate.packed_offset);
         encoder.set_buffer(2, Some(&gate.scales), gate.scales_offset);
@@ -200,7 +200,7 @@ impl MetalExecutor {
                 "affine_gather_qmv_fast_u4_gs64_ordered_f32",
             )
         };
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(&weight.packed), weight.packed_offset);
         encoder.set_buffer(2, Some(&weight.scales), weight.scales_offset);

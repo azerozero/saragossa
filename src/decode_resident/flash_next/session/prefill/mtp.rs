@@ -9,6 +9,7 @@ use super::{
     zeros, Brick, FlashNextSession, LayerState, MixerWeights, PrefillProfile, QsaRowsLayer,
     RowBuffers,
 };
+use crate::metal_backend::observer::StageEncoder;
 use crate::metal_backend::{post_dispatch_barrier, write_u32_buffer};
 use crate::{InferError, Result};
 
@@ -61,7 +62,7 @@ impl FlashNextSession {
         write_u32_buffer(&indices, &ids)?;
         let embeddings = reuse(0, count * hidden);
         self.submit_mtp_history(base, profile, |session, encoders| {
-            let encoder = encoders.at(Brick::Hc)?;
+            let encoder = encoders.at(Brick::Hc)?.raw();
             session.gather_seed_embeddings(encoder, &indices, &embeddings, count)?;
             if rows > 0 {
                 let (buffers, input) = spare
@@ -230,7 +231,7 @@ impl FlashNextSession {
             )?;
         }
         post_dispatch_barrier(encoder);
-        encode_mtp_add_streams(&self.kernels, encoder, dims, rows, fh, fe, input);
+        encode_mtp_add_streams(&self.kernels, encoder, dims, rows, fh, fe, input)?;
         Ok(())
     }
 }

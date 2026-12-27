@@ -7,6 +7,8 @@ pub type Flags = BTreeMap<String, String>;
 pub const HELP: &str = "cargo xtask abba --test PATH --arm A=KEY=VALUE,... --arm B=KEY=VALUE,... --len 4096,32768 --blocks 3|12 [--seed N] [--margin 1.05]
 cargo xtask abba --test DECODE_PATH --baseline SHA=LIBTEST_A --bin LIBTEST_B --len 4096,32768 --blocks 12
 cargo xtask profile [--test PATH] [--mode 1|2|both] [--len 4096,32768]
+cargo xtask profile --metal --bin PATH/TO/saragossa --ids FILE [--len 4096] [--tokens 64]
+    [--sections | --dispatch [--untraced-ms MS | --abba FILE --abba-arm A|B]] [--shader-timeline] [--top 20]
 cargo xtask oracle --test PATH [--test PATH ...] [--len 4096,32768]
 cargo xtask resume DIR/partial.json
 With --baseline, both libtests require matching LIBTEST.build.json files (docs/perf/tracing.md).
@@ -62,6 +64,8 @@ pub struct Options {
     pub baseline: Option<(String, PathBuf)>,
     pub ids: Option<String>,
     pub modes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metal: Option<crate::metal::Metal>,
     pub seed: u64,
     pub margin: f64,
     pub timeout_secs: u64,
@@ -117,6 +121,7 @@ impl Options {
             baseline: None,
             ids: env::var(IDS).ok(),
             modes: vec![1, 2],
+            metal: None,
             seed: getrandom::u64()?,
             margin: 1.0,
             timeout_secs: 3600,
@@ -124,7 +129,18 @@ impl Options {
         };
         let mut explicit = Flags::new();
         let mut seen = std::collections::BTreeSet::new();
+        let args: Vec<_> = args.collect();
+        if options.command == "profile" && args.iter().any(|a| a == "--metal") {
+            options.metal = Some(crate::metal::Metal::default());
+        }
+        let mut args = args.into_iter();
         while let Some(key) = args.next() {
+            if let Some(metal) = &mut options.metal {
+                if metal.switch(&key)? {
+                    ensure!(seen.insert(key.clone()), "duplicate {key}");
+                    continue;
+                }
+            }
             let val = args
                 .next()
                 .with_context(|| format!("missing value for {key}"))?;
@@ -212,6 +228,13 @@ impl Options {
                         _ => bail!("expected 1, 2 or both"),
                     }
                 }
+                _ if options.metal.is_some() => {
+                    options
+                        .metal
+                        .as_mut()
+                        .context("missing Metal options")?
+                        .value(&key, &val)?;
+                }
                 _ => bail!("unknown option {key} for {}", options.command),
             }
         }
@@ -224,6 +247,14 @@ impl Options {
                 && o.margin > 0.0,
             "invalid timeout, priority, block count or margin"
         );
+        if let Some(metal) = &o.metal {
+            metal.validate(o, seen.contains("--mode"))?;
+            o.tests.push("qwen4-greedy".into());
+            o.modes = vec![0];
+            if o.lengths.is_empty() {
+                o.lengths.push(4096);
+            }
+        }
         if o.command == "profile" && o.tests.is_empty() {
             o.tests.push(PROFILE.into());
         }
@@ -261,6 +292,10 @@ impl Options {
         o.flags.extend(explicit);
         for key in CLEAN {
             o.flags.insert((*key).into(), "0".into());
+        }
+        if let Some(metal) = &o.metal {
+            ensure!(o.flags.contains_key(MODEL), "set {MODEL} for --metal");
+            metal.configure(&mut o.flags);
         }
         for key in ["SARAGOSSA_REQUIRE_METAL", "SARAGOSSA_REQUIRE_REAL_MODELS"] {
             o.flags.insert(key.into(), "1".into());

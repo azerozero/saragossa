@@ -358,7 +358,7 @@ impl MetalExecutor {
             .moe_g_fill_u32
             .as_ref()
             .ok_or_else(|| InferError::Config("moe_g_fill: indisponible".into()))?;
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(buf), 0);
         set_u32_bytes(
             &encoder,
@@ -381,7 +381,7 @@ impl MetalExecutor {
             .moe_g_histogram
             .as_ref()
             .ok_or_else(|| InferError::Config("moe_g_histogram: indisponible".into()))?;
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(indices), 0);
         encoder.set_buffer(1, Some(counts), 0);
         set_u32_bytes(
@@ -412,7 +412,7 @@ impl MetalExecutor {
             .moe_g_offsets
             .as_ref()
             .ok_or_else(|| InferError::Config("moe_g_offsets: indisponible".into()))?;
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(counts), 0);
         encoder.set_buffer(1, Some(padded_offset), 0);
         encoder.set_buffer(2, Some(tile_expert), 0);
@@ -442,7 +442,7 @@ impl MetalExecutor {
             .moe_g_perm
             .as_ref()
             .ok_or_else(|| InferError::Config("moe_g_perm: indisponible".into()))?;
-        encoder.set_compute_pipeline_state(pso);
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(indices), 0);
         encoder.set_buffer(1, Some(cursor), 0);
         encoder.set_buffer(2, Some(perm), 0);
