@@ -149,7 +149,15 @@ their historical sample counts. Use xtask for randomized, admitted blocks.
 
 ### Measure steady decode
 
-First run the ignored `tests::encode_ahead::qwen4_encode_ahead_full_depth_bitwise`
+Start a fresh process with both `SARAGOSSA_QWEN4_MOE_DECODE` and
+`SARAGOSSA_QWEN4_ENCODE_AHEAD` unset, including their `RETI_` aliases.
+Run `tests::decode_defaults::qwen4_decode_defaults_bitwise` under
+`decode_resident::flash_next` with the full oQ4e-MTP checkpoint. It checks
+folded launches and prepared steps together for greedy AR and depth-one
+MTP, excludes folding on sampled AR and compares token IDs with both
+switches off. The synthetic companion exercises the ineligible MoE layout.
+
+Then run the ignored `tests::encode_ahead::qwen4_encode_ahead_full_depth_bitwise`
 oracle under `decode_resident::flash_next` with an MTP checkpoint in
 `SARAGOSSA_QWEN4EXP_DIR`. Omit `SARAGOSSA_QWEN4_DIAG_IDS` for the short
 prompt, then run with each measured ID file. Each arm opens independent

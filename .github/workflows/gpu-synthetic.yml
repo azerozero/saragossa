@@ -100,6 +100,7 @@ jobs:
             decode_resident::olala::mamba::scan_tests::olala_mamba_tiled_scan_synthetic
             decode_resident::flash_next::tests::hc_decode::hc_decode_fusion_intermediates_bitwise
             decode_resident::flash_next::tests::hc_decode::hc_boundary_intermediates_bitwise
+            decode_resident::flash_next::tests::decode_defaults::qwen4_decode_defaults_fallback_synthetic
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_ar_synthetic
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_hybrid_synthetic
             decode_resident::flash_next::tests::ops::flash_next_ops_shadow_synthetic
@@ -307,8 +308,9 @@ jobs:
           for test in "${tests[@]}"; do
             case "$test" in
               decoder::tests::mtp_bf16_*) bf16+=("$test") ;;
-              *::moe_decode_default_bitwise)
+              *::moe_decode_default_bitwise|*::qwen4_decode_defaults_fallback_synthetic)
                 (unset SARAGOSSA_QWEN4_MOE_DECODE RETI_QWEN4_MOE_DECODE
+                 unset SARAGOSSA_QWEN4_ENCODE_AHEAD RETI_QWEN4_ENCODE_AHEAD
                  run_oracles "$test") ;;
               *::affine_qmm8_u4_gs64_matches_qmv_for_3_to_31_rows)
                 SARAGOSSA_RUST_QMM8=1 run_oracles "$test" ;;

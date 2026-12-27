@@ -107,6 +107,11 @@ impl FlashNextGenerator {
         })
     }
 
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn session_for_test(&mut self) -> &mut FlashNextSession {
+        &mut self.session
+    }
+
     /// Maximum number of prompt and decoded input tokens held by this session.
     #[must_use]
     pub fn capacity(&self) -> usize {

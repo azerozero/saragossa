@@ -32,7 +32,7 @@ fn open(n: usize, mtp: bool) -> std::result::Result<FlashNextSession, Box<dyn st
     Ok(session)
 }
 
-fn folded(paths: &[String], rows: usize) -> usize {
+pub(super) fn folded(paths: &[String], rows: usize) -> usize {
     let count = |kernel: &str| {
         let prefix = format!("{kernel} M={rows} ");
         paths.iter().filter(|p| p.starts_with(&prefix)).count()
