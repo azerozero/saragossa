@@ -1,0 +1,115 @@
+"""CPU-only comparison of synthetic Chrome traces, including merged intervals."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import perfetto_compare as tool
+
+LEVER = "SARAGOSSA_QWEN4_MOE_DECODE"
+
+
+def trace(on, count=3, mode="stage_boundary"):
+    events = [dict(ph="i", name="accelerations", pid=1, tid=0, ts=0,
+                   args={LEVER: {"value": on, "source": "env"}, "model": "q4", "prompt_hash": "x"})]
+    for i in range(count):
+        ts = (123 if on else 0) + i * (2500 if on else 3500)
+        host = 1_000_000 + ts
+        for lane, dur in (("encode", 100), ("submit", 10), ("wait", 300 if on else 500)):
+            events.append(dict(ph="X", pid=1, tid=lane, cat=lane, name="AR step", ts=host, dur=dur))
+            host += dur
+        events.append(dict(ph="X", pid=2, tid=1, name="AR step", cat="AR step", ts=ts, dur=2000))
+        for name, layer, offset, dur, launches in (
+                ("MoE", 0, 0, 1200 if not on else (1000 if not i else 300 * i), 3 if on else 7),
+                ("HC", 0, 1250, 250 if on else 200, 1),
+                ("HC", 1, 1500, 100, 1), ("HC", 0, 1700, 100, 1)):
+            events.append(dict(ph="X", pid=2, tid=1, name=name, cat="GPU section", ts=ts+offset,
+                               dur=dur, args=dict(layer=layer, launches=launches, sampling_mode=mode)))
+        events.append(dict(ph="i", name="GPU section totals", pid=2, tid=1, ts=ts,
+                           args=dict(sampling_mode=mode, truncated=False)))
+        events.append(dict(ph="X", name="gemv", pid=3, tid=1, ts=ts+50, dur=100, cat="Metal"))
+    return {"traceEvents": events}
+
+
+class CompareTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.a, self.b, self.out = [Path(tmp.name) / f"{n}.json" for n in ("A", "B", "out")]
+
+    def compare(self, b, *args, error=None, a=None):
+        self.a.write_text(json.dumps(a or trace(False)))
+        self.b.write_text(json.dumps(b))
+        argv = ["compare", str(self.a), str(self.b), "--skip", "1", *args]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as table, \
+                redirect_stderr(io.StringIO()) as err:
+            if error:
+                with self.assertRaises(SystemExit) as failure:
+                    tool.main()
+                self.assertNotEqual(failure.exception.code, 0)
+                self.assertIn(error, err.getvalue())
+            else:
+                tool.main()
+        return table.getvalue()
+
+    def test_savings_and_alignment(self):
+        table = self.compare(trace(True), "--lever", LEVER, "--label-a", "off", "--out", str(self.out))
+        self.assertTrue(table.startswith("switch diff"))
+        self.assertIn(LEVER, table)
+        self.assertIn("B.json  sampling_mode=stage_boundary  steps=2", table)
+        self.assertIn("cargo xtask abba", table)
+        lines = [" ".join(row.split()) for row in table.splitlines()]
+        self.assertIn("MoE [L0] 1.200000 0.450000 +0.750000 7.00 3.00 107.1%", lines)
+        self.assertIn("HC [L0] 0.300000 0.350000 -0.050000 2.00 2.00 -7.1%", lines)
+        self.assertLess(table.index("MoE [L0]"), table.index("HC [L1]"))
+        self.assertLess(table.index("HC [L1]"), table.index("HC [L0]"))
+        self.assertIn("host total 0.610000 0.410000 +0.200000", lines)
+        self.assertIn("MoE [L0] / gemv 0.100000 0.100000 +0.000000 1.00 1.00 0.0%", lines)
+        events = json.loads(self.out.read_text())["traceEvents"]
+        self.assertEqual([e["args"]["name"] for e in events if e["name"] == "process_name"][:2],
+                         ["off", "B.json"])
+        for pid in (1, 2):
+            starts = [e["ts"] for e in events if e["pid"] == pid and e.get("cat") == "AR step"]
+            self.assertEqual(starts, [0, 2001])
+            self.assertEqual([e["ts"] for e in events if e["pid"] == pid and e["name"] == "gemv"],
+                             [50, 2051])
+        counters = [e for e in events if e["ph"] == "C" and e["name"] == "MoE [L0]"]
+        self.assertEqual([e["ts"] for e in counters], [0, 2001])
+        for e, ms in zip(counters, (0.9, 0.6)):
+            self.assertAlmostEqual(e["args"]["ms"], ms)
+
+    def test_refusals(self):
+        for b, error in ((trace(True, mode="dispatch_boundary"), "sampling mode"),
+                         (trace(True, count=2), "step count")):
+            self.compare(b, "--allow-extra-diff", error=error)
+        for key in ("model", "prompt_hash"):
+            b = trace(True)
+            b["traceEvents"][0]["args"][key] = "changed"
+            self.compare(b, "--allow-extra-diff", error="model/prompt")
+        b = trace(True)
+        self.compare(b, error="undeclared switch diff")
+        b["traceEvents"][0]["args"]["SARAGOSSA_OPS_SCAN"] = {"value": False, "source": "env"}
+        self.compare(b, "--lever", LEVER, error="SARAGOSSA_OPS_SCAN")
+        self.compare(b, "--lever", LEVER, "--allow-extra-diff")
+        self.compare(b, "--lever", LEVER, "--lever", "SARAGOSSA_OPS_SCAN")
+        self.compare(b, "--out", str(self.a), error="overwrite input")
+        self.compare(b, "--skip", "-1", error="nonnegative")
+
+    def test_old_traces_and_zero_delta(self):
+        a = trace(False)
+        a["traceEvents"] = [e for e in a["traceEvents"]
+                            if e["name"] != "accelerations" and e.get("cat") not in ("submit", "Metal")]
+        table = self.compare(a, a=a)
+        self.assertIn("missing accelerations metadata", table)
+        self.assertIn("n/a", table)
+        self.assertNotIn("gemv", table)
+
+
+if __name__ == "__main__":
+    unittest.main()
