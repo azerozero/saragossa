@@ -221,8 +221,8 @@ impl KernelTiming {
         // Never downgrade an advertised counter set or an allocation error.
         #[cfg(test)]
         if counter_set.is_none()
-            && std::env::var_os("SARAGOSSA_TEST_GPU_SECTIONS").is_some()
-            && std::env::var_os("SARAGOSSA_TEST_ALLOW_NO_COUNTERS").is_some()
+            && crate::runtime_flags::env_var("SARAGOSSA_TEST_GPU_SECTIONS").is_some()
+            && crate::runtime_flags::env_var("SARAGOSSA_TEST_ALLOW_NO_COUNTERS").is_some()
         {
             return Ok(Self::with_buffer(
                 device,

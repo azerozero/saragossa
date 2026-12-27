@@ -311,7 +311,8 @@ jobs:
           for test in "${tests[@]}"; do
             case "$test" in
               *::qwen4_gpu_sections_*identity_synthetic)
-                (export SARAGOSSA_TEST_SECTION_FIXTURE="$(mktemp -d "$RUNNER_TEMP/sections.XXXXXX")"
+                (SARAGOSSA_TEST_SECTION_FIXTURE="$(mktemp -d "$RUNNER_TEMP/sections.XXXXXX")"
+                 export SARAGOSSA_TEST_SECTION_FIXTURE
                  export SARAGOSSA_TEST_ALLOW_NO_COUNTERS=1
                  for features in metal,devtools metal; do
                    flags=(--features "$features")
