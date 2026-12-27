@@ -4,7 +4,7 @@ use super::*;
 
 impl MoeSharedBufferEncodeContext<'_, '_> {
     /// Restrict the decode-only dispatches to the Qwen4-35B shared MoE shape.
-    fn is_qwen4_decode_shape(&self) -> bool {
+    pub(super) fn is_qwen4_decode_shape(&self) -> bool {
         self.in_dim == 2048
             && self.shape.out_dim == 2048
             && self.shape.expert_count == 256

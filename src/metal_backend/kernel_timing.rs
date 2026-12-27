@@ -31,6 +31,20 @@ struct SamplePair {
     paths: paths::Paths,
 }
 
+impl SamplePair {
+    // The legacy driver knows its final variant only after the combine.
+    // Label earlier routed and shared phases of this same invocation.
+    fn finish_legacy_phases(self, previous: &mut [Self]) {
+        if let Some(driver) = self.paths.legacy_driver() {
+            for prev in previous.iter_mut().rev().take_while(|prev| {
+                prev.layer == self.layer && matches!(prev.label, "MoE" | "shared expert")
+            }) {
+                prev.paths.set_driver(driver);
+            }
+        }
+    }
+}
+
 /// Metal reports CPU samples in nanoseconds. Subtract the independent
 /// epochs before scaling GPU ticks, preserving precision on long uptimes.
 #[derive(Clone, Copy)]
@@ -350,6 +364,7 @@ impl KernelTiming {
         }
         pair.paths = paths::finish();
         pair.launches = decode_profile_thread_dispatches().wrapping_sub(pair.launches);
+        pair.finish_legacy_phases(&mut self.pairs);
         self.push_pair(pair);
     }
 
@@ -541,6 +556,46 @@ fn sample_clock(device: &metal::DeviceRef) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_driver_covers_only_its_own_routed_and_shared_phases() {
+        use paths::Choice;
+
+        let pair = |label, layer, launches| SamplePair {
+            label,
+            layer: Some(layer),
+            launches,
+            paths: paths::Paths::default(),
+            start: 0,
+            end: 1,
+        };
+        let mut phases = [
+            pair("MoE", 0, 3),
+            pair("HC", 1, 2),
+            pair("MoE", 1, 3),
+            pair("shared expert", 1, 1),
+            pair("MoE", 1, 1),
+            pair("shared expert", 1, 1),
+        ];
+        let mut combine = pair("MoE", 1, 1);
+        for driver in [Choice::Legacy7, Choice::Legacy, Choice::VerifyRows] {
+            combine.paths.set_driver(driver);
+            let mut previous = phases;
+            combine.finish_legacy_phases(&mut previous);
+            assert!(previous[..2]
+                .iter()
+                .all(|p| p.paths.legacy_driver().is_none()));
+            let expected = (driver != Choice::VerifyRows).then_some(driver);
+            assert!(previous[2..]
+                .iter()
+                .all(|p| p.paths.legacy_driver() == expected));
+        }
+        phases[1].label = "shared expert";
+        combine.paths.set_driver(Choice::Legacy7);
+        combine.finish_legacy_phases(&mut phases);
+        assert_eq!(phases[1].paths.legacy_driver(), Some(Choice::Legacy7));
+        assert_eq!(phases[0].paths.legacy_driver(), None);
+    }
 
     #[test]
     fn bounded_sample_pairs_never_wrap() {

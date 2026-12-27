@@ -50,7 +50,7 @@ macro_rules! choices {
 
 choices! {
     "matmul" => { Qmv: "qmv", Simd: "simd", Nax: "nax" },
-    "moe" => { Legacy: "legacy", Fused: "fused3", GenericRows: "generic rows",
+    "moe" => { Legacy: "legacy", Legacy7: "legacy7", Fused: "fused3", GenericRows: "generic rows",
                TopkRowsOnly: "rows top-k only", VerifyRows: "rows", Coop: "coop" },
     "topk" => { Single: "single", Parallel: "parallel", Grouped: "grouped", Rows: "rows",
                 FusedTopk: "fused" },
@@ -81,6 +81,7 @@ pub(crate) fn begin(encode: Encoding, previous_moe: Option<Paths>) {
 }
 
 const MOE_MASK: u64 = Choice::Legacy.bit()
+    | Choice::Legacy7.bit()
     | Choice::Fused.bit()
     | Choice::GenericRows.bit()
     | Choice::TopkRowsOnly.bit()
@@ -117,6 +118,18 @@ impl Choice {
 }
 
 impl Paths {
+    pub(crate) fn legacy_driver(self) -> Option<Choice> {
+        match self.bits & MOE_MASK {
+            bits if bits == Choice::Legacy7.bit() => Some(Choice::Legacy7),
+            bits if bits == Choice::Legacy.bit() => Some(Choice::Legacy),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_driver(&mut self, driver: Choice) {
+        self.bits = (self.bits & !MOE_MASK) | driver.bit();
+    }
+
     pub(super) fn args(self, layer: Option<usize>, launches: u64, mode: &str) -> Value {
         let encode = match self.encode {
             Encoding::Serial => "serial",
@@ -219,5 +232,13 @@ mod tests {
         begin(Encoding::Serial, None);
         Choice::Fused.record();
         assert_eq!(finish().args(None, 7, "stage_boundary")["moe"], "fused3");
+        begin(Encoding::Ahead, None);
+        Choice::Legacy7.record();
+        let driver = finish().legacy_driver().unwrap();
+        let mut phase = routed;
+        phase.set_driver(driver);
+        let args = phase.args(Some(0), 1, "stage_boundary");
+        assert_eq!(args["moe"], "legacy7");
+        assert_eq!(args["matmul"], "simd");
     }
 }

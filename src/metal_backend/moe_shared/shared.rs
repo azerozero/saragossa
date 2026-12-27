@@ -253,14 +253,30 @@ impl MetalExecutor {
             scratch,
         };
 
-        crate::chrome_trace::paths::Choice::Legacy.record();
+        use crate::chrome_trace::paths::{self, Choice};
+        use crate::metal_backend::decode_profile_thread_dispatches;
+
+        // Only this single-row driver can report legacy7. Count across all
+        // its phases so a declined fusion keeps the generic legacy label.
+        let before = paths::enabled().then(decode_profile_thread_dispatches);
         context.encoder = at_encoder_stage(context.encoder, &mut stages, "router/top-k")?;
         self.encode_moe_shared_route_phase(&mut context)?;
         if moe_shared_route_overlap_enabled() {
-            self.encode_moe_shared_overlap_phases(&mut context, &mut stages)
+            self.encode_moe_shared_overlap_phases(&mut context, &mut stages)?;
         } else {
-            self.encode_moe_shared_sequential_phases(&mut context, &mut stages)
+            self.encode_moe_shared_sequential_phases(&mut context, &mut stages)?;
         }
+        if let Some(before) = before {
+            if context.is_qwen4_decode_shape()
+                && context.residual.is_none()
+                && decode_profile_thread_dispatches().wrapping_sub(before) == 7
+            {
+                Choice::Legacy7.record();
+            } else {
+                Choice::Legacy.record();
+            }
+        }
+        Ok(())
     }
 
     /// Encodes the shared MoE for `rows` tokens (prefill, light-batch).

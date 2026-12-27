@@ -98,6 +98,8 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   so the last HC combine can include the final norm. Shared and routed work
   can alternate. Both builds split the rows path at the same boundaries.
   A folded `moe=fused3` includes the shared expert in its three launches.
+  For `moe=legacy7`, add the routed and shared slices of the layer to
+  recover all seven launches. Other single-row fallbacks use `moe=legacy`.
   The generic rows fallback can also contain a merged MoE.
 - Each recorded buffer owns its counter pairs and shared sample storage until
   completion. An AR successor and a prepared MTP verifier can record while
@@ -166,7 +168,7 @@ Positive A−B is time saved per step. Shares use the sum of section savings.
 The comparator includes the shared expert on both sides when one driver
 folds it into MoE. A switch may have no
 observed effect when the driver declines a shape. Confirm a change from
-`legacy` to `fused3` on eligible layers. Measure end-to-end performance
+`legacy7` to `fused3` on eligible layers. Measure end-to-end performance
 separately with tracing off.
 
 ```sh

@@ -33,7 +33,7 @@ def trace(on, count=3, mode="stage_boundary"):
             events.append(dict(ph="X", pid=2, tid=1, name=name, cat="GPU section", ts=ts+offset,
                                dur=dur, args=dict(layer=layer, launches=launches, sampling_mode=mode)))
             if name == "MoE":
-                events[-1]["args"]["moe"] = "fused3" if on else "legacy"
+                events[-1]["args"]["moe"] = "fused3" if on else "legacy7"
             total = totals.setdefault(name, dict(ms=0., launches=0))
             total["ms"] += dur / 1000
             total["launches"] += launches
@@ -189,7 +189,7 @@ class CompareTests(unittest.TestCase):
 
     def test_metadata_conflicts_and_observed_paths(self):
         b = trace(True)
-        self.assertIn("path MoE [L0] moe", self.compare(b, "--lever", LEVER))
+        self.assertIn("path MoE [L0] moe: ['legacy7'] -> ['fused3']", self.compare(b, "--lever", LEVER))
         b["traceEvents"][0]["args"]["device"] = "another"
         self.compare(b, "--allow-extra-diff", error="device")
         b = trace(False)

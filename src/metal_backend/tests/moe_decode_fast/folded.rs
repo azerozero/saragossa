@@ -202,7 +202,7 @@ fn check_case(
                     )
                 })
             },
-            if rows == 1 { "legacy" } else { "rows" },
+            if rows == 1 { "legacy7" } else { "rows" },
         )?;
         assert_eq!(TEST_DISPATCHES.get() - before, 7, "{paths:?}");
         assert!(paths
