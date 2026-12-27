@@ -96,7 +96,7 @@ pub(crate) struct KernelTiming {
     mode: SamplingMode,
     pairs: Vec<SamplePair>,
     open: Option<SamplePair>,
-    encoding: &'static str,
+    encoding: paths::Encoding,
     dispatch_clock: Option<(Instant, u64)>,
     /// Sections encoded without timestamps once the buffer is full.
     dropped: usize,
@@ -178,7 +178,7 @@ impl KernelTiming {
             mode,
             pairs: Vec::new(),
             open: None,
-            encoding: "",
+            encoding: paths::Encoding::Serial,
             dispatch_clock: None,
             dropped: 0,
         })
@@ -236,7 +236,7 @@ impl KernelTiming {
         self.pairs.push(pair);
     }
 
-    pub(crate) fn reset(&mut self, encoding: &'static str) {
+    pub(crate) fn reset(&mut self, encoding: paths::Encoding) {
         self.encoding = encoding;
         self.pairs.clear();
         self.open = None;

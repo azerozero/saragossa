@@ -197,6 +197,36 @@ Official gate on 501e922: 46.3 / 46.8 / 46.8 tok/s, i.e. 21.6 ms per token for
 the slowest. CPU preparation (embedding, PLE) 0.2–0.3 ms and encoding 0.46 ms
 per step. Bench memory peak: 76.2 GB.
 
+### Recording one command ahead
+
+By default the CPU records the next command during the previous GPU
+submission. Set `SARAGOSSA_QWEN4_ENCODE_AHEAD=0` before first use to restore
+serial recording. At most one command waits for completion. Recording binds
+buffers and encodes work without submitting it. After completion,
+the CPU writes the sampled token's ordinary dequantized embedding into
+`h[0]` and fills the PLE slots before committing the next AR command.
+Greedy and sampled AR share this recording schedule. Only eligible greedy
+steps fold MoE. No additional embedding table is loaded. The weight budget,
+prefill partition policy and MTP seed eligibility stay unchanged. A recording
+temporarily retains one command buffer and its resource references.
+
+An effective MTP depth of one permits recording a two-row verifier during
+the draft when batched verification is eligible. A longer chain can reach
+depth one near the budget or capacity limit. Draft readback and the
+history snapshot finish before staging and submitting verification.
+Suffix proposals, other depths, disabled batched verification and dot4
+use the ordinary verifier. DFlash taps, inconsistent trunk KV lengths,
+brick profiling and `SARAGOSSA_RUST_DECODE_PROFILE=1` disable recording.
+This keeps cancelled encoders out of dispatch counts. A changed session,
+capacity, position or reset/restore epoch discards a stale verifier.
+
+Stopping, cancellation and EOS drop unsubmitted work. A successor encoding
+failure surfaces only when generation continues. A failed submission
+invalidates the session until reset or restore. The last prompt step can
+include work recording the first decode command. Its wall time still
+belongs to the first token. See [decode measurements](methodology.md#measure-steady-decode)
+for `SARAGOSSA_QWEN4_DECODE_TRACE` and the bitwise checks.
+
 ### Opt-in hyper-connection fusion
 
 To isolate the earlier fusion, set `SARAGOSSA_QWEN4_HC_DECODE_FUSION=1`

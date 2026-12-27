@@ -252,6 +252,9 @@ impl Row {
         }
         let value = value.trim();
         match self.key {
+            "acceleration.qwen4_moe_decode" => {
+                super::parse_qwen4_moe_decode(value).map(|v| v.to_string())
+            }
             "acceleration.opt_profile" => Some(
                 match value.to_ascii_lowercase().as_str() {
                     "qwen36-oq8" | "qwen3.6-oq8" | "linear-bf16" | "bf16" => "qwen36-oq8",
@@ -302,12 +305,14 @@ impl Row {
         }
     }
 
-    /// These CLI readers use the profile as their invalid-environment fallback.
+    /// These readers use the profile as their invalid-environment fallback.
     /// Other readers fall back to their compiled default after an invalid value.
     fn invalid_env_uses_profile(&self) -> bool {
         matches!(
             self.key,
-            "serve.max_tok_s"
+            "acceleration.qwen4_moe_decode"
+                | "acceleration.qwen4_encode_ahead"
+                | "serve.max_tok_s"
                 | "serve.idle_unload_secs"
                 | "serve.auto_yield"
                 | "serve.auto_yield_dynamic"

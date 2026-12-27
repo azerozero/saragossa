@@ -25,7 +25,7 @@
 //! the original error propagates, restoration is not guaranteed. Any
 //! invalidated session must reset before reusing its buffers.
 
-use super::session::{FlashNextSession, MtpInput};
+use super::session::{FlashNextSession, MtpInput, VerifyAhead};
 use crate::qwen4_generation::{accepted_prefix, suffix::SuffixDraft, GenerationMode};
 use crate::{InferError, Result};
 
@@ -166,8 +166,9 @@ fn generate_ar_streaming(
     // in the generation, like the first cycle of the speculative path.
     let started = std::time::Instant::now();
     let mut current = *last;
+    let mut steps = session.ar_steps(false, true, true);
     while out.tokens.len() < max_tokens {
-        let step = session.step(current, false, true)?;
+        let step = steps.step(current, out.tokens.len() + 1 < max_tokens)?;
         if out.tokens.is_empty() {
             out.first_step = started.elapsed();
         }
@@ -334,6 +335,9 @@ pub(crate) fn generate_speculative_streaming(
     if let Some(profile) = &mut session.draft_profile {
         profile.clear();
     }
+    // NOTE: Use the requested mode, even if a deeper or hybrid generation
+    // has room for only one proposal. Compact heads keep their existing path.
+    let fold_moe = depth == 1 && options.suffix.is_none() && session.draft_head.is_none();
     let mut cycle = 0;
     while out.tokens.len() < max_tokens {
         #[cfg(test)]
@@ -363,12 +367,26 @@ pub(crate) fn generate_speculative_streaming(
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
         let proposal = suffix.as_mut().and_then(|tree| tree.propose(y, limit));
-        let (drafts, clean) = if let Some(drafts) = proposal {
-            (drafts, None)
+        let (drafts, clean, prepared) = if let Some(drafts) = proposal {
+            (drafts, None, None)
         } else if mtp {
-            let (drafts, clean) =
-                options.mtp_chain(session, &h, y, depth.min(limit), cycle, out.tokens.len())?;
-            (drafts, Some(clean))
+            let d = depth.min(limit);
+            #[cfg(test)]
+            if options.fail_verify_cycle == Some(cycle) {
+                session.fail_verify_row = Some(d);
+            }
+            // The draft submission also records the two-row verifier.
+            let chain = session.with_moe_decode(fold_moe, |s| {
+                options.mtp_chain(s, &h, y, d, cycle, out.tokens.len())
+            });
+            #[cfg(test)]
+            if options.fail_verify_cycle == Some(cycle) && !matches!(&chain, Ok((_, _, None))) {
+                // NOTE: A prepared error must survive until verification.
+                // Disarm before any accidental retry can hit the same hook.
+                session.fail_verify_row = None;
+            }
+            let (drafts, clean, prepared) = chain?;
+            (drafts, Some(clean), prepared)
         } else {
             // No match: keep the solo AR kernels and skip row captures.
             #[cfg(test)]
@@ -393,12 +411,14 @@ pub(crate) fn generate_speculative_streaming(
         let mut rows = vec![y];
         rows.extend_from_slice(&drafts);
         #[cfg(test)]
-        if options.fail_verify_cycle == Some(cycle) {
+        if clean.is_none() && options.fail_verify_cycle == Some(cycle) {
             session.fail_verify_row = Some(rows.len() - 1);
         }
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
-        let verified = session.verify_readback(&rows, mtp);
+        // A stale recording falls back to encoding the verifier here.
+        let verified =
+            session.with_moe_decode(fold_moe, |s| s.verify_after_draft(&rows, mtp, prepared));
         #[cfg(test)]
         let verify = phase_started.elapsed();
         #[cfg(test)]
@@ -553,7 +573,7 @@ impl SpecOptions<'_> {
         d: usize,
         cycle: usize,
         emitted: usize,
-    ) -> Result<(Vec<usize>, usize)> {
+    ) -> Result<(Vec<usize>, usize, Option<VerifyAhead>)> {
         let base_rows = session
             .mtp_rows()
             .ok_or_else(|| InferError::Config("MTP head missing".to_string()))?;
@@ -569,22 +589,27 @@ impl SpecOptions<'_> {
         let logits = self.draft_vocab.is_some();
         #[cfg(not(test))]
         let logits = false;
+        let mut prepared = None;
         for i in 0..d.max(1) {
             let step = if i == 0 {
-                session.mtp_draft(MtpInput::Host(h), y, logits)
+                session.mtp_draft(MtpInput::Host(h), y, logits, d == 1)
             } else {
                 match session.mtp_hidden_buffer().cloned() {
-                    Some(previous) => {
-                        session.mtp_draft(MtpInput::Resident(&previous), drafts[i - 1], logits)
-                    }
+                    Some(previous) => session.mtp_draft(
+                        MtpInput::Resident(&previous),
+                        drafts[i - 1],
+                        logits,
+                        false,
+                    ),
                     None => Err(InferError::Config("MTP head missing".to_string())),
                 }
             };
-            let step = match step {
+            let (step, recording) = match step {
                 Ok(step) => step,
                 Err(error) => return Err(restore_mtp(session, Some(clean), error)),
             };
             if i == 0 {
+                prepared = recording;
                 if let Err(error) = session.mtp_snapshot_raw() {
                     return Err(restore_mtp(session, Some(clean), error));
                 }
@@ -611,7 +636,7 @@ impl SpecOptions<'_> {
                 );
             }
         }
-        Ok((drafts, clean))
+        Ok((drafts, clean, prepared))
     }
 }
 

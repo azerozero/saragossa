@@ -19,6 +19,8 @@ qwen4_qsa_onepass = false
 qwen4_prefill_dn_pipelined = false
 qwen4_prefill_moe_seg = false
 qwen4_qsa_indexed_ar = false
+qwen4_moe_decode = false
+qwen4_encode_ahead = false
 moe_shared_u8 = false
 qwen4_hc_boundary = false
 na_exact = \"off\"
@@ -60,6 +62,8 @@ dense_bf16_la_ba_gemm = true
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AccelerationSection {
+    /// Record the next Flash-Next AR step or depth-one verifier before waiting.
+    pub qwen4_encode_ahead: Option<bool>,
     /// Non-exact Qwen4 prefill projections and cooperative experts.
     pub qwen4_prefill_fast: Option<bool>,
     /// Cooperative bf16 routed experts, independently overridable.
@@ -76,6 +80,8 @@ pub struct AccelerationSection {
     pub qwen4_prefill_moe_seg_variant: Option<String>,
     /// Read selected K/V rows in place on sparse AR steps.
     pub qwen4_qsa_indexed_ar: Option<bool>,
+    /// Fold MoE for eligible Flash-Next greedy and depth-one steps.
+    pub qwen4_moe_decode: Option<bool>,
     /// Fuse eligible u8 shared experts across all executors when explicitly set.
     pub moe_shared_u8: Option<bool>,
     /// Two-dispatch hyper-connection boundaries for resident single-token steps.
@@ -172,6 +178,12 @@ impl AccelerationSection {
     pub(super) fn rows(&self) -> Vec<Row> {
         let flags = [
             (
+                "acceleration.qwen4_encode_ahead",
+                "SARAGOSSA_QWEN4_ENCODE_AHEAD",
+                "true",
+                self.qwen4_encode_ahead,
+            ),
+            (
                 "acceleration.qwen4_prefill_fast",
                 "SARAGOSSA_QWEN4_PREFILL_FAST",
                 if cfg!(gpu_metal) && qwen4_prefill_fast_value(None) {
@@ -216,6 +228,12 @@ impl AccelerationSection {
                 "SARAGOSSA_QWEN4_QSA_INDEXED_AR",
                 "true",
                 self.qwen4_qsa_indexed_ar,
+            ),
+            (
+                "acceleration.qwen4_moe_decode",
+                "SARAGOSSA_QWEN4_MOE_DECODE",
+                "true",
+                self.qwen4_moe_decode,
             ),
             (
                 "acceleration.moe_shared_u8",

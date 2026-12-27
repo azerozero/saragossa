@@ -77,6 +77,11 @@ thread_local! {
     static LAST_TOPK_INDICES: std::cell::RefCell<Option<metal::Buffer>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+pub(super) fn record_topk(indices: &BufferRef) {
+    LAST_TOPK_INDICES.with(|slot| *slot.borrow_mut() = Some(indices.to_owned()));
+}
+
 /// Takes the index buffer of the last top-k encoded on this thread.
 #[cfg(test)]
 pub(crate) fn take_last_topk_indices() -> Option<metal::Buffer> {
@@ -1137,7 +1142,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         ensure_valid_top_k(topk, count)?;
         #[cfg(test)]
-        LAST_TOPK_INDICES.with(|slot| *slot.borrow_mut() = Some(indices_buffer.to_owned()));
+        record_topk(indices_buffer);
         #[cfg(test)]
         if let Some(forced) = FORCED_TOPK.with(|slot| slot.borrow_mut().take()) {
             if forced.len() != topk || forced.iter().any(|&e| e as usize >= count) {

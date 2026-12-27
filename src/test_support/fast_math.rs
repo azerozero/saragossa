@@ -51,6 +51,7 @@ const SITES: &[(&str, &[&str])] = &[
     ("src/metal_backend/moe_shared/shared_u8.rs", &[GLOBAL]),
     ("src/metal_backend/mtp_control.rs", &[GLOBAL]),
     ("src/metal_backend/na_exact.rs", &[PRECISE]),
+    ("src/metal_backend/ops/moe/decode.rs", &[GLOBAL]),
     // Standalone helper, segmented NA, NA, Steel, causal, NAX, matmul, top-k.
     (
         "src/metal_backend/pipelines.rs",

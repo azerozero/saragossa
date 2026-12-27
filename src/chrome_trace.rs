@@ -289,7 +289,8 @@ pub(crate) mod flash {
             let Some(path) = path else {
                 return Self::default();
             };
-            let decode = counters || runtime_flags::decode_profile_enabled();
+            let sections = !counters && runtime_flags::trace_gpu_sections();
+            let decode = sections || counters || runtime_flags::decode_profile_enabled();
             let prefill = decode || runtime_flags::qwen4_prefill_profile();
             let mut first = false;
             let sink = OUTPUT
@@ -307,11 +308,14 @@ pub(crate) mod flash {
                     }
                 })
                 .as_ref();
+            if sink.is_some() && sections {
+                paths::enable_sections();
+            }
             Self {
                 header: sink.filter(|_| first),
                 prefill: sink.filter(|_| prefill),
                 decode: sink.filter(|_| decode),
-                sections: !counters && runtime_flags::trace_gpu_sections(),
+                sections,
             }
         }
 
@@ -426,17 +430,44 @@ pub(crate) mod flash {
             }
         }
 
+        /// Decode diagnostics need only the blocking tail. Read GPU timestamps
+        /// only when a Chrome trace also needs the completed command.
+        #[cfg(gpu_metal)]
+        pub(crate) fn blocking_wait(self, command: &CommandBufferRef) -> Result<Duration> {
+            self.blocking_wait_with(command, None)
+        }
+
+        #[cfg(gpu_metal)]
+        pub(crate) fn blocking_wait_with(
+            self,
+            command: &CommandBufferRef,
+            work: Option<&mut dyn FnMut() -> bool>,
+        ) -> Result<Duration> {
+            if self.active().is_some() {
+                return self.measured(command, work).map(|(wait, _)| wait);
+            }
+            Ok(match work {
+                Some(work) => {
+                    metal_backend::commit_and_wait_with_measured::<true>(command, work, false)?
+                        .1
+                        .elapsed
+                }
+                None => metal_backend::commit_and_wait_measured::<true>(command, false)?.elapsed,
+            })
+        }
+
         #[cfg(gpu_metal)]
         pub(crate) fn measured(
             self,
             command: &CommandBufferRef,
             work: Option<&mut dyn FnMut() -> bool>,
         ) -> Result<(Duration, u64)> {
+            let submit = self.active().is_some();
             let wait = match work {
                 Some(work) => {
-                    metal_backend::commit_and_wait_with_measured::<true>(command, work)?.1
+                    metal_backend::commit_and_wait_with_measured::<true>(command, work, submit)?.1
                 }
-                None => metal_backend::commit_and_wait_measured::<true>(command)?,
+                None => metal_backend::commit_and_wait_measured::<true>(command, submit)?,
             };
             let (start, end) = wait
                 .gpu

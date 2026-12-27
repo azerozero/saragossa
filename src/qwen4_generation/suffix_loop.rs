@@ -17,7 +17,8 @@ const PROMPT: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4,
 #[derive(Default)]
 struct FlashNextSession {
     trace: crate::chrome_trace::flash::Tracing,
-    compact: Option<DraftVocab>,
+    draft_head: Option<DraftVocab>,
+    fold_requests: usize,
     committed: Vec<usize>,
     pending: Vec<usize>,
     history: Option<Vec<(Vec<f32>, usize)>>,
@@ -33,6 +34,29 @@ enum MtpInput<'a> {
     Resident(&'a [f32]),
 }
 
+struct ArSteps<'a> {
+    session: &'a mut FlashNextSession,
+    logits: bool,
+    capture: bool,
+    fold: bool,
+}
+
+impl ArSteps<'_> {
+    fn step(&mut self, token: usize, _more: bool) -> Result<Row> {
+        if self.fold {
+            self.session.greedy_step(token, self.logits, self.capture)
+        } else {
+            self.session.step(token, self.logits, self.capture)
+        }
+    }
+}
+
+// The CPU oracle tracks the draft's handoff without recording any GPU work.
+struct VerifyAhead {
+    position: usize,
+    anchor: usize,
+}
+
 #[derive(Default)]
 struct Row {
     argmax: u32,
@@ -42,6 +66,19 @@ struct Row {
 }
 
 impl FlashNextSession {
+    fn with_moe_decode<T>(
+        &mut self,
+        eligible: bool,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.fold_requests += usize::from(eligible);
+        run(self)
+    }
+
+    fn greedy_step(&mut self, token: usize, logits: bool, capture: bool) -> Result<Row> {
+        self.with_moe_decode(true, |s| s.step(token, logits, capture))
+    }
+
     fn capacity(&self) -> usize {
         PROMPT.len() + 9
     }
@@ -90,6 +127,15 @@ impl FlashNextSession {
         }
     }
 
+    fn ar_steps(&mut self, logits: bool, capture: bool, fold: bool) -> ArSteps<'_> {
+        ArSteps {
+            session: self,
+            logits,
+            capture,
+            fold,
+        }
+    }
+
     fn step(&mut self, token: usize, _: bool, capture: bool) -> Result<Row> {
         let mut row = self.row(token, 0);
         row.layers = capture.then(|| vec![row.residual.clone()]);
@@ -109,6 +155,20 @@ impl FlashNextSession {
 
     fn verify(&mut self, tokens: &[usize]) -> Result<Vec<Row>> {
         self.verify_readback(tokens, true)
+    }
+
+    fn verify_after_draft(
+        &mut self,
+        tokens: &[usize],
+        capture: bool,
+        prepared: Option<VerifyAhead>,
+    ) -> Result<Vec<Row>> {
+        if let Some(command) = prepared {
+            assert_eq!(tokens.len(), 2);
+            assert_eq!(command.position, self.position());
+            assert_eq!(command.anchor, tokens[0]);
+        }
+        self.verify_readback(tokens, capture)
     }
 
     fn verify_readback(&mut self, tokens: &[usize], capture: bool) -> Result<Vec<Row>> {
@@ -139,12 +199,22 @@ impl FlashNextSession {
         Ok(Row::default()) // Always miss so d1 appends one anchor per step.
     }
 
-    fn mtp_draft(&mut self, input: MtpInput<'_>, token: usize, logits: bool) -> Result<Row> {
+    fn mtp_draft(
+        &mut self,
+        input: MtpInput<'_>,
+        token: usize,
+        logits: bool,
+        prepare_verify: bool,
+    ) -> Result<(Row, Option<VerifyAhead>)> {
         let mut row = self.mtp_step(input, token, logits, false)?;
-        if let Some(map) = self.compact.as_ref().filter(|_| !logits) {
+        if let Some(map) = self.draft_head.as_ref().filter(|_| !logits) {
             row.argmax = map.global(u32::from(token == 91))?;
         }
-        Ok(row)
+        let prepared = prepare_verify.then_some(VerifyAhead {
+            position: self.position(),
+            anchor: token,
+        });
+        Ok((row, prepared))
     }
 
     fn mtp_hidden_buffer(&self) -> Option<&[f32; 2]> {
@@ -282,7 +352,7 @@ fn suffix_and_hybrid_match_ar_and_rebuild_the_d1_history() -> Result<()> {
 fn hybrid_verifies_full_vocab_then_chains_compact_mtp_like_plain_mtp() -> Result<()> {
     let run = |suffix| -> Result<_> {
         let mut session = FlashNextSession {
-            compact: Some(DraftVocab::from_ranked(vec![91, 92], 100, 92)?),
+            draft_head: Some(DraftVocab::from_ranked(vec![91, 92], 100, 92)?),
             history: Some(Vec::new()),
             ..Default::default()
         };
@@ -303,6 +373,39 @@ fn hybrid_verifies_full_vocab_then_chains_compact_mtp_like_plain_mtp() -> Result
     assert_eq!(hybrid.accepted, [2, 2]);
     assert!(hybrid.cycles[0].suffix && !hybrid.cycles[1].suffix);
     assert_eq!(rebuilt, history);
+    Ok(())
+}
+
+#[test]
+fn moe_decode_uses_requested_depth_even_for_a_short_last_cycle() -> Result<()> {
+    for (depth, suffix, compact, fold) in [
+        (0, false, false, true),
+        (1, false, false, true),
+        (2, false, false, false),
+        (1, false, true, false),
+        (0, true, false, false),
+        (1, true, false, false),
+    ] {
+        let mut session = FlashNextSession {
+            history: (depth > 0).then(Vec::new),
+            draft_head: compact
+                .then(|| DraftVocab::from_ranked(vec![91, 92], 100, 92))
+                .transpose()?,
+            ..Default::default()
+        };
+        let options = SpecOptions {
+            suffix: suffix.then_some(crate::runtime_flags::DEFAULT_SUFFIX_PARAMS),
+            ..Default::default()
+        };
+        let run = generate_speculative(&mut session, PROMPT, 3, depth, &[], &options)?;
+        assert_eq!(run.tokens.len(), 3);
+        assert!(run.cycles.iter().all(|c| c.depth <= 1));
+        assert_eq!(
+            session.fold_requests > 0,
+            fold,
+            "depth={depth} suffix={suffix} compact={compact}"
+        );
+    }
     Ok(())
 }
 

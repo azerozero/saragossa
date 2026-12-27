@@ -5,7 +5,7 @@
 
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 
-use crate::chrome_trace::flash::Stage;
+use crate::chrome_trace::{flash::Stage, paths::Encoding};
 use crate::metal_backend::{EncoderEndGuard, KernelTiming};
 use crate::Result;
 
@@ -117,10 +117,26 @@ impl<'a> Encoders<'a> {
         let Some(mut timer) = slot.take_if(|_| trace.sections_enabled()) else {
             return Self::single(command);
         };
-        // This driver records the current buffer synchronously before submit.
-        timer.reset("serial");
+        timer.reset(Encoding::Serial);
         Self {
             sections: Some(timer),
+            ..Self::empty(command)
+        }
+    }
+
+    pub(super) fn recorded(
+        command: &'a CommandBufferRef,
+        guard: Option<EncoderEndGuard<'a>>,
+        slot: &mut Option<Box<KernelTiming>>,
+        mode: Encoding,
+    ) -> Self {
+        let mut sections = slot.take();
+        if let Some(timer) = &mut sections {
+            timer.reset(mode);
+        }
+        Self {
+            guard,
+            sections,
             ..Self::empty(command)
         }
     }
@@ -129,6 +145,10 @@ impl<'a> Encoders<'a> {
         if let Some(timing) = &mut self.sections {
             timing.finish_moe(rows);
         }
+    }
+
+    pub(crate) fn clear_layer(&mut self) {
+        self.layer = None;
     }
 
     pub(crate) fn layer(&mut self, index: usize) {

@@ -279,7 +279,7 @@ pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
 /// Under `SARAGOSSA_RUST_DECODE_PROFILE`, counts the command buffer and times the
 /// wait. Outside profiling: strictly the old behavior (commit+wait+ensure).
 pub(crate) fn commit_and_wait(command_buffer: &metal::CommandBufferRef) -> Result<()> {
-    commit_and_wait_measured::<false>(command_buffer).map(|_| ())
+    commit_and_wait_measured::<false>(command_buffer, false).map(|_| ())
 }
 
 /// Timestamps remain absent on the ordinary, unmeasured path.
@@ -295,10 +295,11 @@ pub(crate) struct MeasuredWait {
 #[inline]
 pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
     command_buffer: &metal::CommandBufferRef,
+    trace_submit: bool,
 ) -> Result<MeasuredWait> {
     use std::sync::atomic::Ordering::Relaxed;
     let submit_and_wait = || -> Result<MeasuredWait> {
-        let submit = MEASURE.then(std::time::Instant::now);
+        let submit = trace_submit.then(std::time::Instant::now);
         crate::thermal_guard::commit(command_buffer)?;
         let started = MEASURE.then(std::time::Instant::now);
         command_buffer.wait_until_completed();
@@ -351,7 +352,8 @@ pub(crate) fn commit_and_wait_with(
     command_buffer: &metal::CommandBufferRef,
     work: &mut dyn FnMut() -> bool,
 ) -> Result<bool> {
-    commit_and_wait_with_measured::<false>(command_buffer, work).map(|(keep_going, _)| keep_going)
+    commit_and_wait_with_measured::<false>(command_buffer, work, false)
+        .map(|(keep_going, _)| keep_going)
 }
 
 /// The overlap callback runs before the wait and is never charged to it.
@@ -359,6 +361,7 @@ pub(crate) fn commit_and_wait_with(
 pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
     command_buffer: &metal::CommandBufferRef,
     work: &mut dyn FnMut() -> bool,
+    trace_submit: bool,
 ) -> Result<(bool, MeasuredWait)> {
     use std::sync::atomic::Ordering::Relaxed;
     let components = commit_components_enabled();
@@ -369,7 +372,7 @@ pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
         commit_nonblocking(command_buffer)?;
     }
     let drain = DrainOnDrop(Some(|| command_buffer.wait_until_completed()));
-    let submission = MEASURE.then(|| (started, started.elapsed()));
+    let submission = trace_submit.then(|| (started, started.elapsed()));
     #[cfg(feature = "devtools")]
     crate::runtime_flags::pairwise::mark(crate::runtime_flags::pairwise::Hit::Overlap);
     let keep_going = work();

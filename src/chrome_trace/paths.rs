@@ -3,6 +3,25 @@
 
 use serde_json::{json, Value};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static SECTIONS: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn enable_sections() {
+    SECTIONS.store(true, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn enabled() -> bool {
+    SECTIONS.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Encoding {
+    #[default]
+    Serial,
+    Ahead,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Paths {
@@ -13,7 +32,7 @@ pub(crate) struct Paths {
     pub(crate) attention: Option<&'static str>,
     pub(crate) moe: Option<&'static str>,
     pub(crate) hc: Option<&'static str>,
-    pub(crate) encode: &'static str,
+    pub(crate) encode: Encoding,
 }
 
 const QMV: u8 = 1;
@@ -24,7 +43,7 @@ thread_local! {
     static OPEN: Cell<Option<Paths>> = const { Cell::new(None) };
 }
 
-pub(crate) fn begin(encode: &'static str) {
+pub(crate) fn begin(encode: Encoding) {
     OPEN.set(Some(Paths {
         encode,
         ..Paths::default()
@@ -37,6 +56,9 @@ pub(crate) fn finish() -> Paths {
 
 #[inline]
 pub(crate) fn record(edit: impl FnOnce(&mut Paths)) {
+    if !enabled() {
+        return;
+    }
     if let Some(mut paths) = OPEN.get() {
         edit(&mut paths);
         OPEN.set(Some(paths));
@@ -91,7 +113,7 @@ impl Paths {
 
     pub(super) fn args(self, layer: Option<usize>, launches: u64, mode: &str) -> Value {
         let mut args = json!({"layer":layer, "launches":launches, "sampling_mode":mode,
-                              "encode":self.encode});
+                              "encode":match self.encode { Encoding::Serial => "serial", Encoding::Ahead => "ahead" }});
         for (key, value) in [
             ("ple", self.ple),
             ("delta", self.delta),
@@ -129,7 +151,8 @@ mod tests {
     #[test]
     fn only_observed_paths_belong_to_the_current_section() {
         record(|p| p.moe = Some("legacy7"));
-        begin("serial");
+        enable_sections();
+        begin(Encoding::Serial);
         dispatch("affine_qmv_fast_aligned_u6_gs64_f32");
         dispatch("qmm_na_fused_tiled_u8_gs64");
         dispatch("topk8_softmax_256_f32");
@@ -139,10 +162,12 @@ mod tests {
         assert_eq!(args["topk"], "single");
         assert_eq!(args["encode"], "serial");
         assert!(args.get("moe").is_none());
-        begin("serial");
+        enable_sections();
+        begin(Encoding::Serial);
         dispatch("dense_matmul_rhs_t_f32");
         assert_eq!(finish().args(None, 1, "stage_boundary")["matmul"], "simd");
-        begin("serial");
+        enable_sections();
+        begin(Encoding::Serial);
         assert!(finish()
             .args(None, 1, "stage_boundary")
             .get("matmul")

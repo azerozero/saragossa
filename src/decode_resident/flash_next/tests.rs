@@ -3,13 +3,21 @@
 #[cfg(feature = "devtools")]
 pub(super) mod abba;
 #[cfg(feature = "devtools")]
+mod decode_abba;
+#[cfg(feature = "devtools")]
+mod decode_defaults;
+#[cfg(feature = "devtools")]
 mod dn_measure;
 mod draft_head;
+#[cfg(feature = "devtools")]
+mod encode_ahead;
 mod hc_decode;
 mod hc_down;
 mod hc_fast;
 #[cfg(feature = "devtools")]
 mod layer_limit;
+#[cfg(feature = "devtools")]
+mod moe_decode;
 mod moe_fast;
 #[cfg(feature = "devtools")]
 mod moe_seg_ttft;
@@ -1995,8 +2003,13 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
         plan_only: false,
     })?;
     let ckpt = Qwen4ExpCheckpoint::open(dst.path())?;
-    let plan = load_plan(&ckpt);
+    let plan = crate::runtime_flags::with_qwen4_encode_ahead(false, || load_plan(&ckpt));
+    let candidate = crate::runtime_flags::with_qwen4_encode_ahead(true, || load_plan(&ckpt));
     assert_eq!(plan.len(), 3 + ckpt.config.layer_kinds.len());
+    assert!(plan
+        .iter()
+        .map(|s| (s.resident, s.transient))
+        .eq(candidate.iter().map(|s| (s.resident, s.transient))));
     let injection_bytes = (ckpt.config.hc_count * ckpt.config.hc_width() * 2) as u64;
     for (index, stage) in plan[3..].iter().enumerate() {
         let (packed, affine_meta, floats) =
@@ -2020,7 +2033,7 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
         before += stage.resident;
     }
     assert!(peak > total, "no transient peak: {peak} ≤ {total}");
-    let simulate = |cap: u64| -> Result<()> {
+    let simulate = |plan: &[super::weights::LoadStage], cap: u64| -> Result<()> {
         let current = Arc::new(AtomicU64::new(0));
         let probe = Arc::clone(&current);
         let guard = MemoryGuard::from_limits(
@@ -2033,17 +2046,20 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
             },
             Arc::new(move || Some(probe.load(Ordering::Relaxed))),
         );
-        for stage in &plan {
+        for stage in plan {
             stage.check(Some(&guard))?;
             current.fetch_add(stage.resident, Ordering::Relaxed);
         }
         Ok(())
     };
-    assert!(
-        matches!(simulate(total), Err(InferError::MemoryGuard(_))),
-        "ceiling at the final resident accepted despite the peak"
-    );
-    simulate(peak)
+    for stages in [&plan, &candidate] {
+        assert!(
+            matches!(simulate(stages, total), Err(InferError::MemoryGuard(_))),
+            "ceiling at the final resident accepted despite the peak"
+        );
+        simulate(stages, peak)?;
+    }
+    Ok(())
 }
 
 /// GPU profile per brick after a 1024-token context (128 greedy steps).
@@ -2327,7 +2343,6 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                         parts.top_k,
                         true,
                         None,
-                        #[cfg(feature = "devtools")]
                         None,
                     )?;
                 }
@@ -2356,7 +2371,6 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                     parts.top_k,
                     true,
                     None,
-                    #[cfg(feature = "devtools")]
                     None,
                 )?;
                 for (row, single) in x_rows.iter().zip(&singles) {
@@ -7025,11 +7039,16 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         );
     }
     session.verify_batched = Some(true);
+    // NOTE: Profile the same eligible calls as greedy AR and depth-one
+    // verification. DFlash and wider verify windows keep the legacy path.
+    let ar_step = |session: &mut FlashNextSession, token| {
+        session.with_moe_decode(!dflash, |s| s.step(token, false, false))
+    };
     // Prefill's last token produces the pending greedy token at exactly the
     // requested context length. FAST is allowed only on the prefill prefix.
     let seed = session.without_profiling(|session| {
         session.prefill(prefix)?;
-        Ok(session.step(last, false, false)?.argmax as usize)
+        Ok(ar_step(session, last)?.argmax as usize)
     })?;
     let checkpoint = session.checkpoint(Some(&guard))?;
     let tokens = session.without_profiling(|session| {
@@ -7037,7 +7056,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         let mut tokens = Vec::with_capacity(max_rows);
         for _ in 0..max_rows {
             tokens.push(next);
-            next = session.step(next, false, false)?.argmax as usize;
+            next = ar_step(session, next)?.argmax as usize;
         }
         Ok(tokens)
     })?;
@@ -7046,7 +7065,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
     let mut next = seed;
     let started = Instant::now();
     for _ in 0..steps {
-        next = session.step(next, false, false)?.argmax as usize;
+        next = ar_step(&mut session, next)?.argmax as usize;
     }
     let wall = started.elapsed();
     let ar = print_decode_verify_profile(
@@ -7058,9 +7077,14 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         None,
     )?;
     for rows in sizes {
+        let verify = |session: &mut FlashNextSession| {
+            session.with_moe_decode(!dflash && rows == 2, |s| {
+                s.verify_readback(&tokens[..rows], false)
+            })
+        };
         session.restore(&checkpoint)?;
         session.without_profiling(|session| {
-            session.verify_readback(&tokens[..rows], false)?;
+            verify(session)?;
             session.accept(rows - 1)
         })?;
         session.profiler_mut().ok_or("missing profiler")?.clear();
@@ -7068,7 +7092,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         for _ in 0..steps {
             session.restore(&checkpoint)?;
             let started = Instant::now();
-            session.verify_readback(&tokens[..rows], false)?;
+            verify(&mut session)?;
             wall += started.elapsed();
             session.accept(rows - 1)?;
         }

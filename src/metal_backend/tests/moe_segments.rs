@@ -81,24 +81,33 @@ fn moe_seg_cpu_routes_cover_both_sides_of_each_tile() {
 }
 
 fn experts(ex: &MetalExecutor, n: usize, k: usize, seed: u32) -> Result<StackedAffineBuffers> {
-    // All three weights have a nonzero view offset and independent packed codes.
+    // NOTE: Keep every view distinct so offset swaps are observable.
+    let start = match seed {
+        5 => 16,
+        11 => 64,
+        _ => 112,
+    };
+    let [po, so, bo] = [start, start + 16, start + 32];
     let mut state = seed;
-    let packed = (0..4 + E * n * k / 8)
+    let packed = (0..po / 4 + E * n * k / 8)
         .map(|_| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             state ^ state.rotate_left(13)
         })
         .collect::<Vec<_>>();
     let mut rng = DeterministicF32::new(u64::from(seed));
-    let scales = rng.fill(8 + E * n * k / 64, 0.002, 0.004);
-    let biases = scales.iter().map(|s| -7.5 * s).collect::<Vec<_>>();
+    let mut scales = vec![0.0; so / 2];
+    let mut biases = vec![0.0; bo / 2];
+    let values = rng.fill(E * n * k / 64, 0.002, 0.004);
+    biases.extend(values.iter().map(|s| -7.5 * s));
+    scales.extend(values);
     Ok(StackedAffineBuffers {
         packed: ex.weight_buffer_from_u32(&packed)?,
-        packed_offset: 16,
+        packed_offset: po as u64,
         scales: ex.weight_buffer_from_f32_as_bf16(&scales)?,
-        scales_offset: 16,
+        scales_offset: so as u64,
         biases: ex.weight_buffer_from_f32_as_bf16(&biases)?,
-        biases_offset: 16,
+        biases_offset: bo as u64,
         experts: E,
         out_dim: n,
         in_dim: k,
@@ -109,7 +118,7 @@ fn experts(ex: &MetalExecutor, n: usize, k: usize, seed: u32) -> Result<StackedA
     })
 }
 
-fn weights(ex: &MetalExecutor) -> Result<MetalMoeSharedWeights> {
+pub(super) fn weights(ex: &MetalExecutor) -> Result<MetalMoeSharedWeights> {
     let dense = |out_dim, in_dim, values: &[f32]| -> Result<_> {
         Ok(MetalLinearWeightBuffers::Dense {
             rhs: ex.buffer_from_slice(values, "seg dense")?,
@@ -138,22 +147,29 @@ fn weights(ex: &MetalExecutor) -> Result<MetalMoeSharedWeights> {
     })
 }
 
-fn with_shared_u8(
+pub(super) fn with_shared_u8(
     ex: &MetalExecutor,
     mut w: MetalMoeSharedWeights,
 ) -> Result<MetalMoeSharedWeights> {
     let mut rng = DeterministicF32::new(0x5128);
-    let mut projection = |out_dim, in_dim| -> Result<_> {
+    let mut projection = |out_dim, in_dim, po: usize| -> Result<_> {
         let data = rng.fill(out_dim * in_dim, -0.02, 0.02);
         let dense = Tensor::from_vec(vec![out_dim, in_dim], data)?;
         let raw = AffineQuantizedTensor::quantize(&dense, 128, 8)?;
+        let (so, bo) = (po + 16, po + 32);
+        let mut packed = vec![GUARD; po / 4];
+        packed.extend_from_slice(raw.packed_data());
+        let mut scales = vec![0.0; so / 2];
+        scales.extend_from_slice(&raw.scales_f32());
+        let mut biases = vec![0.0; bo / 2];
+        biases.extend_from_slice(&raw.biases_f32());
         Ok(MetalLinearWeightBuffers::AffineQuantized {
-            packed: ex.weight_buffer_from_u32(raw.packed_data())?,
-            packed_offset: 0,
-            scales: ex.weight_buffer_from_f32_as_bf16(&raw.scales_f32())?,
-            scales_offset: 0,
-            biases: ex.weight_buffer_from_f32_as_bf16(&raw.biases_f32())?,
-            biases_offset: 0,
+            packed: ex.weight_buffer_from_u32(&packed)?,
+            packed_offset: po as u64,
+            scales: ex.weight_buffer_from_f32_as_bf16(&scales)?,
+            scales_offset: so as u64,
+            biases: ex.weight_buffer_from_f32_as_bf16(&biases)?,
+            biases_offset: bo as u64,
             out_dim,
             in_dim,
             packed_cols: in_dim / 4,
@@ -168,9 +184,9 @@ fn with_shared_u8(
         out_dim: 1,
         in_dim: H,
     };
-    w.shared_gate_proj = projection(I, H)?;
-    w.shared_up_proj = projection(I, H)?;
-    w.shared_down_proj = projection(H, I)?;
+    w.shared_gate_proj = projection(I, H, 160)?;
+    w.shared_up_proj = projection(I, H, 208)?;
+    w.shared_down_proj = projection(H, I, 256)?;
     Ok(w)
 }
 
@@ -325,20 +341,7 @@ fn run(
             let guard = EncoderEndGuard::new(enc);
             let mut owned = Vec::new();
             ex.encode_moe_shared_rows_coop(
-                enc,
-                &mut owned,
-                input,
-                None,
-                &out,
-                rows,
-                H,
-                weights,
-                8,
-                true,
-                true,
-                None,
-                #[cfg(feature = "devtools")]
-                None,
+                enc, &mut owned, input, None, &out, rows, H, weights, 8, true, true, None, None,
             )?;
             guard.end();
             commit_and_wait(cb)

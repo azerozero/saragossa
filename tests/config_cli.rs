@@ -154,7 +154,25 @@ fn print_tracks_qwen4_fast_default_presets_and_overrides() -> std::io::Result<()
 }
 
 #[test]
+fn greedy_help_lists_encode_ahead_with_the_default_switches() -> std::io::Result<()> {
+    let output = cli().args(["qwen4-greedy", "--help"]).output()?;
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.lines().any(|line| line
+        .trim_start()
+        .starts_with("SARAGOSSA_QWEN4_ENCODE_AHEAD ")));
+    assert!(help.contains("--set acceleration.qwen4_encode_ahead=false"));
+    Ok(())
+}
+
+#[test]
 fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
+    let help = cli().args(["qwen4-greedy", "--help"]).output()?;
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).lines().any(|line| {
+        line.trim_start().starts_with("SARAGOSSA_QWEN4_MOE_DECODE ")
+            && line.contains("Three-dispatch MoE")
+    }));
     let output = run(&["print"]);
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
@@ -170,20 +188,42 @@ fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
     for line in [
         "acceleration.qwen4_prefill_moe_seg_variant = bm32  # default",
         "acceleration.qwen4_qsa_indexed_ar = true  # default",
+        "acceleration.qwen4_moe_decode = true  # default",
         "acceleration.moe_shared_u8 = true for Flash-Next, false elsewhere  # default",
         "acceleration.qwen4_hc_boundary = true  # default",
+        "acceleration.qwen4_encode_ahead = true  # default",
     ] {
         assert!(text.contains(line), "{text}");
+    }
+    for value in [None, Some("invalid")] {
+        let mut cmd = command();
+        cmd.args(["print", "--profile", "exact"]);
+        if let Some(value) = value {
+            cmd.env("SARAGOSSA_QWEN4_ENCODE_AHEAD", value);
+        }
+        let output = cmd.output()?;
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        for key in ["qwen4_moe_decode", "qwen4_encode_ahead"] {
+            assert!(
+                text.contains(&format!("acceleration.{key} = false  # preset exact")),
+                "{text}"
+            );
+        }
     }
     let output = command()
         .args(["print", "--profile", "fast"])
         .env("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT", "base")
+        .env("SARAGOSSA_QWEN4_MOE_DECODE", "0")
         .env("SARAGOSSA_RUST_MOE_SHARED_U8", "0")
+        .env("SARAGOSSA_QWEN4_ENCODE_AHEAD", "0")
         .output()?;
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("acceleration.qwen4_prefill_moe_seg_variant = base  # env"));
+    assert!(text.contains("acceleration.qwen4_moe_decode = false  # env"));
     assert!(text.contains("acceleration.moe_shared_u8 = false  # env"));
+    assert!(text.contains("acceleration.qwen4_encode_ahead = false  # env"));
     Ok(())
 }
 

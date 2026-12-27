@@ -398,8 +398,9 @@ impl MetalExecutor {
     /// Reuses the single-row structure instead of the generic batched prefill
     /// path: per-row parallel top-k, fused shared gate+up+SwiGLU (up to
     /// [`crate::runtime_flags::moe_verify_shared_fused_max_rows`] rows) and a
-    /// one-dispatch combine of residual + routed + shared, so 8 dispatches per
-    /// layer instead of 11. Levels of
+    /// one-dispatch combine of residual + routed + shared. A fused u8 scalar
+    /// takes the reference from eight launches to seven. Eligible depth-one
+    /// pairs can use three launches before entering this fallback. Levels of
     /// [`crate::runtime_flags::moe_verify_tail_level`]: 0 delegates to
     /// [`Self::encode_moe_shared_buffers_rows`]. `rows == 1` delegates to the
     /// single-row path.
@@ -412,10 +413,6 @@ impl MetalExecutor {
         clippy::too_many_arguments,
         reason = "batched mirror of the MoE weights (router + experts + shared expert)"
     )]
-    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
-    // clippy calls it needless, and only under some feature sets, so `expect`
-    // would be unfulfilled elsewhere.
-    #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode_moe_shared_buffers_verify_rows<'encoder>(
         &self,
         encoder: &'encoder ComputeCommandEncoderRef,
@@ -429,11 +426,10 @@ impl MetalExecutor {
         top_k: usize,
         flash_next_verify: bool,
         mut pool: Option<&mut ScratchPool>,
-        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+        mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let level = crate::runtime_flags::moe_verify_tail_level();
         if rows <= 1 || level == 0 {
-            #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "generic MoE (merged)")?;
             return self.encode_moe_shared_buffers_rows(
                 encoder,
@@ -459,7 +455,6 @@ impl MetalExecutor {
             self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool.as_deref_mut())?;
         let gather = self.allocate_moe_gather_rows_scratch(total_topk, inter_dim, pool)?;
 
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "router/top-k")?;
         let router_out_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -493,7 +488,6 @@ impl MetalExecutor {
             rows * top_k,
         )?;
         if level == 1 {
-            #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "routed expert (merged)")?;
             // Ablation: top-k only, the rest follows the generic batched path.
             let mut routed_phase = MoeRoutedSharedPhase {
@@ -512,7 +506,6 @@ impl MetalExecutor {
                 swiglu_label: "moe shared verify rows swiglu",
             };
             self.encode_moe_shared_routed_phase(&mut routed_phase)?;
-            #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
             self.encode_moe_shared_rows_expert_phase(
                 encoder,
@@ -525,7 +518,6 @@ impl MetalExecutor {
                 shared_inter_dim,
                 out_dim,
             )?;
-            #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "combine")?;
             return self.encode_moe_shared_rows_combine_phase(
                 encoder,
@@ -564,7 +556,6 @@ impl MetalExecutor {
             if rows >= MOE_SLOT_ORDER_MIN_ROWS && crate::runtime_flags::moe_slot_order_enabled() {
                 // NOTE: Match encode_moe_slot_order's availability check so
                 // its None fallback does not create an empty profile encoder.
-                #[cfg(feature = "devtools")]
                 let encoder = if self.moe_g_fill_u32.is_some()
                     && self.moe_g_histogram.is_some()
                     && self.moe_g_offsets.is_some()
@@ -584,9 +575,7 @@ impl MetalExecutor {
             } else {
                 None
             };
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "routed gate/up (may fuse SwiGLU)")?;
-        #[cfg(feature = "devtools")]
         {
             routed_phase.encoder = encoder;
         }
@@ -607,7 +596,6 @@ impl MetalExecutor {
         let routed_fused =
             ordered_gate_up || self.encode_moe_shared_routed_gate_up_phase(&mut routed_phase)?;
         if !routed_fused {
-            #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "activation")?;
             self.encode_swiglu(
                 encoder,
@@ -618,7 +606,6 @@ impl MetalExecutor {
                 checked_len(total_topk, inter_dim, "moe shared verify rows swiglu")?,
             )?;
         }
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
         self.encode_moe_shared_rows_gate_up(
             encoder,
@@ -635,7 +622,6 @@ impl MetalExecutor {
                 SharedGateUp::Rows
             },
         )?;
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "routed down")?;
         let mut routed_phase = MoeRoutedSharedPhase {
             encoder,
@@ -668,7 +654,6 @@ impl MetalExecutor {
         if !ordered_down {
             self.encode_moe_shared_routed_down_phase(&mut routed_phase)?;
         }
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
         let projected_shared_down_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -684,7 +669,6 @@ impl MetalExecutor {
                 "shared expert verify rows down outputs {projected_shared_down_dim}, expected {out_dim}"
             )));
         }
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "combine")?;
         #[cfg(all(test, feature = "devtools"))]
         crate::metal_backend::row_trace::experts(

@@ -2188,7 +2188,6 @@ impl MetalExecutor {
                                 false,
                                 false,
                                 None,
-                                #[cfg(feature = "devtools")]
                                 None,
                             )
                         },

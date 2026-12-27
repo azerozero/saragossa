@@ -10,6 +10,9 @@ use crate::{chrome_trace::flash::Stage, Result};
 
 pub(super) trait CycleProfile: Sized {
     #[inline]
+    fn begin_verify(&mut self, _recorded: Option<std::time::Duration>) {}
+
+    #[inline]
     fn span<T>(&mut self, _label: &'static str, run: impl FnOnce(&mut Self) -> T) -> T {
         run(self)
     }

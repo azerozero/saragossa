@@ -368,7 +368,7 @@ fn hc_decode_counts_only_interior_ple_boundaries() {
     assert_eq!(expected_dispatches(4, 5), (8, 8));
 }
 
-fn assert_step(got: &StepOutput, expected: &StepOutput) {
+pub(super) fn assert_step(got: &StepOutput, expected: &StepOutput) {
     assert_eq!(got.argmax, expected.argmax);
     assert!(got.routing.is_some());
     assert_eq!(got.routing, expected.routing);

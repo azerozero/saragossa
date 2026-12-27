@@ -121,11 +121,16 @@ fn cli(dir: &Path, action: &str, test: &str) -> Command {
     let mut cmd = command(dir);
     cmd.args([action, "--bin", "./probe", "--test", test, "--out", "run"]);
     if action == "abba" {
+        let key = if test.contains("::moe_decode::") {
+            "SARAGOSSA_QWEN4_MOE_DECODE"
+        } else {
+            "SARAGOSSA_QWEN4_PREFILL_MOE_SEG"
+        };
         cmd.args([
             "--arm",
-            "B=SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1",
+            &format!("B={key}=1"),
             "--arm",
-            "A=SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0",
+            &format!("A={key}=0"),
             "--seed",
             "42",
             "--len",
@@ -170,6 +175,37 @@ fn one_ticket_per_block_for_both_session_policies() {
         assert_eq!(schedule[1]["n"], schedule[2]["n"]);
         assert!(!cli(dir, "abba", test).output().unwrap().status.success());
     }
+}
+
+#[test]
+fn moe_decode_results_keep_their_own_clock() -> Result<(), Box<dyn std::error::Error>> {
+    for mode in ["ar", "mtp1"] {
+        let test =
+            format!("decode_resident::flash_next::tests::moe_decode::moe_decode_{mode}_abba");
+        let temp = fixture();
+        let dir = temp.path();
+        let result = cli(dir, "abba", &test).output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: Value = serde_json::from_str(&read(dir, "run/results.json"))?;
+        for n in ["4", "5"] {
+            let takes = report["cells"][n]["takes"]
+                .as_array()
+                .ok_or("missing takes")?;
+            assert_eq!(takes.len(), 18);
+            assert!(takes
+                .iter()
+                .all(|t| t["decode_ns"].is_u64() && t.get("ttft_ns").is_none()));
+            assert_eq!(report["summary"][n]["b"]["median_ns"], 100.0);
+        }
+        let wrong = fixture();
+        fs::write(wrong.path().join("wrong-clock"), "")?;
+        assert!(!cli(wrong.path(), "abba", &test).output()?.status.success());
+    }
+    Ok(())
 }
 
 #[test]
@@ -728,6 +764,47 @@ fn admission_pauses_the_timeout_and_measurement_restarts_it() {
             assert!(read(dir, "run/failure.json").contains("slow timed out after 1s"));
         }
     }
+}
+
+#[test]
+fn decode_resume_rechecks_the_whole_generated_stream() -> std::io::Result<()> {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("late-signal"), "")?;
+    let result = command(dir)
+        .args([
+            "abba",
+            "--bin",
+            "./probe",
+            "--test",
+            "tests::decode_abba::qwen4_decode_ar_abba",
+            "--out",
+            "run",
+            "--len",
+            "4",
+            "--ids",
+            "p4.ids",
+            "--blocks",
+            "3",
+            "--arm",
+            "A=SARAGOSSA_QWEN4_ENCODE_AHEAD=0",
+            "--arm",
+            "B=SARAGOSSA_QWEN4_ENCODE_AHEAD=1",
+        ])
+        .output()?;
+    assert!(!result.status.success());
+    assert_eq!(report(dir, "partial")["valid_jobs"], 1);
+    assert_eq!(read(dir, "slots").lines().count(), 1);
+    fs::remove_file(dir.join("late-signal"))?;
+    fs::write(dir.join("changed-tail"), "")?;
+    assert!(!resume(dir).status.success());
+    assert!(read(dir, "run/failure.json").contains("decode token stream mismatch"));
+    assert_eq!(report(dir, "partial")["valid_jobs"], 1);
+    assert!(!dir.join("run/results.json").exists());
+    fs::remove_file(dir.join("changed-tail"))?;
+    assert!(resume(dir).status.success());
+    assert_eq!(report(dir, "results")["valid_jobs"], 3);
+    Ok(())
 }
 
 #[test]

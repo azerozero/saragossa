@@ -3,6 +3,33 @@
 use super::*;
 
 #[test]
+fn encode_ahead_is_implicit_outside_exact_and_accepts_overrides() {
+    let key = "SARAGOSSA_QWEN4_ENCODE_AHEAD";
+    for preset in [None, Some("fast"), Some("throughput"), Some("low-mem")] {
+        let config = Resolved::resolve(preset, &[]).expect("invariant: built-in preset");
+        assert!(!config.profile.env_entries().contains_key(key));
+        assert!(config
+            .report_with(&|_| None)
+            .contains("acceleration.qwen4_encode_ahead = true  # default"));
+    }
+    for enabled in [true, false] {
+        let config = Resolved::resolve(
+            Some("exact"),
+            &[format!("acceleration.qwen4_encode_ahead={enabled}")],
+        )
+        .expect("invariant: boolean override");
+        let value = config
+            .profile
+            .env_entries()
+            .remove(key)
+            .expect("invariant: explicit choice");
+        assert_eq!(value, enabled.to_string());
+        assert_eq!(super::super::env_flag_value(&value), Some(enabled));
+    }
+    assert!(Resolved::resolve(None, &["acceleration.qwen4_encode_ahead=2".into()]).is_err());
+}
+
+#[test]
 fn speculation_parses_and_validates() {
     for mode in ["off", "auto", "mtp", "dflash"] {
         let profile = Profile::parse(&format!(
@@ -390,6 +417,72 @@ fn load_reports_missing_file() {
 }
 
 #[test]
+fn moe_decode_keeps_the_implicit_default_outside_exact() {
+    let name = "SARAGOSSA_QWEN4_MOE_DECODE";
+    for preset in [None, Some("fast"), Some("low-mem"), Some("throughput")] {
+        let resolved = Resolved::resolve(preset, &[]).expect("invariant: built-in profile");
+        assert!(!resolved.profile.env_entries().contains_key(name));
+        assert!(resolved
+            .report_with(&|_| None)
+            .contains("acceleration.qwen4_moe_decode = true  # default"));
+    }
+    for value in ["true", "false"] {
+        let resolved = Resolved::resolve(None, &[format!("acceleration.qwen4_moe_decode={value}")])
+            .expect("invariant: supported MoE override");
+        assert_eq!(resolved.profile.env_entries()[name], value);
+    }
+}
+
+#[test]
+fn moe_decode_invalid_env_warns_once_and_preserves_the_profile() -> std::io::Result<()> {
+    const CHILD: &str = "SARAGOSSA_TEST_MOE_DECODE_PROFILE";
+    const NAME: &str = "SARAGOSSA_QWEN4_MOE_DECODE";
+    if let Ok(arm) = std::env::var(CHILD) {
+        let preset = (arm != "default").then_some("exact");
+        let resolved = Resolved::resolve(preset, &[]).expect("invariant: built-in preset");
+        assert!(resolved.install());
+        let (expected, line) = match arm.as_str() {
+            "default" => (None, "true  # default"),
+            "exact" => (Some(false), "false  # preset exact"),
+            _ => (Some(true), "true  # env SARAGOSSA_QWEN4_MOE_DECODE"),
+        };
+        for _ in 0..2 {
+            assert_eq!(super::super::qwen4_moe_decode_override(), expected);
+            assert_eq!(super::super::qwen4_encode_ahead(), expected.unwrap_or(true));
+            assert!(resolved
+                .report()
+                .contains(&format!("acceleration.qwen4_moe_decode = {line}\n")));
+        }
+        return Ok(());
+    }
+
+    // Each child installs a fresh profile and reads the process cache.
+    for (arm, value, warnings) in [("default", "yes", 1), ("exact", "2", 1), ("on", " On ", 0)] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "runtime_flags::profile::tests::moe_decode_invalid_env_warns_once_and_preserves_the_profile",
+                "--nocapture",
+            ])
+            .env(CHILD, arm)
+            .env(NAME, value)
+            .env("RETI_QWEN4_MOE_DECODE", "1")
+            .env("SARAGOSSA_QWEN4_ENCODE_AHEAD", value)
+            .env("RETI_QWEN4_ENCODE_AHEAD", "1")
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{arm}: {stderr}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert_eq!(
+            stderr.matches("invalid SARAGOSSA_QWEN4_MOE_DECODE").count(),
+            warnings,
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
     let exact = Resolved::resolve(Some("exact"), &[]).expect("invariant: exact preset");
     let flags = exact.profile.env_entries();
@@ -401,6 +494,8 @@ fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
         "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
         "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
         "SARAGOSSA_QWEN4_QSA_INDEXED_AR",
+        "SARAGOSSA_QWEN4_MOE_DECODE",
+        "SARAGOSSA_QWEN4_ENCODE_AHEAD",
         "SARAGOSSA_RUST_MOE_SHARED_U8",
         "SARAGOSSA_QWEN4_HC_BOUNDARY",
         "SARAGOSSA_RUST_DENSE_BF16_GEMM_X1",

@@ -2137,19 +2137,7 @@ impl DecodeResidentState {
             );
         }
         executor.encode_moe_shared_buffers_verify_rows(
-            encoder,
-            owned,
-            input,
-            residual,
-            layer_out,
-            rows,
-            hidden,
-            moe,
-            top_k,
-            false,
-            None,
-            #[cfg(feature = "devtools")]
-            None,
+            encoder, owned, input, residual, layer_out, rows, hidden, moe, top_k, false, None, None,
         )
     }
 
