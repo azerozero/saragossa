@@ -16,7 +16,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn root() -> &'static Path {
+pub(crate) fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("invariant: xtask is a workspace member")
@@ -95,6 +95,8 @@ pub struct Job {
     pub n: usize,
     pub prompt: Option<String>,
     pub mode: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metal: Option<crate::metal::Metal>,
     pub artifact: Option<Artifact>,
     pub timeout_secs: u64,
     pub expected_first: Option<u32>,
@@ -601,7 +603,12 @@ pub fn worker() -> Result<()> {
         ensure!(Some(prompt(path, job.n)?) == job.prompt, "prompt changed");
     }
     gate("rest")?;
-    let takes = run_tests(&job, artifact)?;
+    let takes = if let Some(metal) = &job.metal {
+        metal.record(&job, &artifact.path)?;
+        Vec::new()
+    } else {
+        run_tests(&job, artifact)?
+    };
     gate("end")?;
     ensure!(
         model_files(&job.flags)? == artifact.model_files && artifact.binaries_match()?,

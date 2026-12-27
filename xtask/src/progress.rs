@@ -34,7 +34,7 @@ pub struct Progress {
 
 #[derive(Serialize, Deserialize)]
 pub struct Accepted {
-    stem: String,
+    pub stem: String,
     pub takes: Vec<Take>,
     pub sensors: Vec<serde_json::Value>,
 }
@@ -261,7 +261,8 @@ impl Progress {
                     return Ok(());
                 }
                 Attempt::Excluded(mut exclusion) => {
-                    let admission = exclusion.is_admission();
+                    let admission = exclusion.is_admission()
+                        || (job.metal.is_some() && exclusion.phase == "start");
                     if admission {
                         if let Some(used) = self.retry_counts.get_mut(&index) {
                             // Move the evidence out of the retry namespace

@@ -71,6 +71,12 @@ assert os.environ['GPU_LOCK_HELD'] == 'fake'
 from pathlib import Path
 if Path('veto').exists(): sys.exit(3)
 phase = sys.argv[1]
+if phase == 'slot':
+    if Path('deny-start').exists(): sys.exit(3)
+    Path('started').touch()
+    print('XTASK_READY', flush=True)
+    if sys.stdin.readline() == 'end\n':
+        Path('closed').touch()
 if phase == 'rest' and Path('no-ac').exists():
     print('XTASK_GATE_FAULT {"phase":"rest","error":"sensor_error"}')
     print('XTASK_GATE_FAULT {"phase":"rest","on_ac":false}')
@@ -992,5 +998,180 @@ fn interruption_reaches_the_probe_group_and_records_the_signal() {
             .unwrap()
             .status
             .success());
+    }
+}
+
+fn metal_cli(dir: &Path) -> Command {
+    script(
+        dir,
+        "saragossa",
+        "raise AssertionError('unexpected target execution')",
+    );
+    script(
+        dir,
+        "xcrun",
+        "import os, sys\nassert sys.argv[1] == 'xctrace'\nos.execvp('xctrace', sys.argv[1:])",
+    );
+    script(dir, "xctrace", include_str!("xctrace.py"));
+    script(
+        dir,
+        "xcode-select",
+        r#"
+from pathlib import Path
+import plistlib
+p = Path("Applications/Instruments.app/Contents/Packages/GPU.instrdst/Contents/Templates/Metal System Trace.tracetemplate")
+p.parent.mkdir(parents=True, exist_ok=True)
+uid = plistlib.UID
+p.write_bytes(plistlib.dumps({"$top":{"templateRunCommand":uid(0)}, "$objects":[
+    {"_recordingControlState":uid(1)}, {"state":uid(2),"switchAttributes":uid(2)},
+    {"NS.keys":[uid(3)],"NS.objects":[uid(4)]}, "shaderprofiler", False]}, fmt=plistlib.FMT_BINARY))
+print(Path.cwd() / 'Developer')
+"#,
+    );
+    fs::create_dir(dir.join("model")).unwrap();
+    fs::write(dir.join("model/config.json"), "{}").unwrap();
+    let mut cmd = command(dir);
+    cmd.env("SARAGOSSA_QWEN4EXP_DIR", "model")
+        .env("SARAGOSSA_TRACE_GPU_SECTIONS", "inherited")
+        .args([
+            "profile",
+            "--metal",
+            "--bin",
+            "./saragossa",
+            "--len",
+            "4",
+            "--ids",
+            "p4.ids",
+            "--tokens",
+            "2",
+            "--out",
+            "run",
+            "--owner",
+            "tester",
+            "--prio",
+            "25",
+        ]);
+    cmd
+}
+
+#[test]
+fn metal_records_direct_launch_inside_gate_and_exports_decode_only() {
+    for (mode, flags, expected) in [
+        ("", vec![], "encoder ms/step"),
+        (
+            "1",
+            vec!["--sections", "--shader-timeline"],
+            "sampled ms/step",
+        ),
+        (
+            "dispatch",
+            vec!["--dispatch", "--untraced-ms", "1.5"],
+            "= +0.500000 ms/step",
+        ),
+        (
+            "dispatch",
+            vec!["--dispatch", "--abba", "abba.json", "--abba-arm", "B"],
+            "= +0.250000 ms/step",
+        ),
+    ] {
+        let temp = fixture();
+        let dir = temp.path();
+        if flags.contains(&"--abba") {
+            let abba = serde_json::json!({
+                "status":"passed","options":{"tests":["probe::moe_decode_ar_abba"]},
+                "cells":{"4":{"takes":[{"position":{"arm":"B","warm":false},
+                    "dispatch":{"tokens":128}, "decode_ns":160000000}]},"8":{}},
+                "summary":{"4":{"b":{"median_ns":160000000}}}
+            });
+            fs::write(dir.join("abba.json"), abba.to_string()).unwrap();
+        }
+        let output = metal_cli(dir)
+            .args(&flags)
+            .env("FAKE_MODE", mode)
+            .env(
+                "FAKE_SHADER",
+                if flags.contains(&"--shader-timeline") {
+                    "1"
+                } else {
+                    ""
+                },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(read(dir, "tickets").trim(), "run --owner tester --prio 25");
+        assert!(dir.join("closed").exists());
+        assert!(read(dir, "run/top.txt").contains(expected));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+        let doc: Value = serde_json::from_str(&read(dir, "run/decode.json")).unwrap();
+        let steps: Vec<_> = doc["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["ph"] == "X" && e["pid"] == 3)
+            .map(|e| e["args"]["decode_step"].as_u64().unwrap())
+            .collect();
+        assert_eq!(steps, [0, 1]);
+    }
+}
+
+#[test]
+fn metal_fails_closed_and_can_repeat_export_without_a_second_gpu_ticket() {
+    for fail in [
+        "deny-start",
+        "bad-record",
+        "bad-export",
+        "short",
+        "no-counters",
+    ] {
+        let temp = fixture();
+        let dir = temp.path();
+        fs::write(dir.join(fail), "").unwrap();
+        let output = metal_cli(dir)
+            .arg("--dispatch")
+            .env("FAKE_MODE", "dispatch")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{fail}");
+        assert!(!dir.join("run/results.json").exists());
+        assert_eq!(dir.join("recorded").exists(), fail != "deny-start");
+        if fail == "bad-export" {
+            fs::remove_file(dir.join(fail)).unwrap();
+            let output = command(dir)
+                .args(["resume", "run/partial.json"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(read(dir, "tickets").lines().count(), 1);
+            assert!(read(dir, "run/top.txt").contains("exact kernel sum"));
+        }
+    }
+}
+
+#[test]
+fn metal_rejects_conflicting_options_and_bad_prompts_before_admission() {
+    for args in [
+        vec!["--sections", "--dispatch"],
+        vec!["--mode", "1"],
+        vec!["--top", "0"],
+        vec!["--untraced-ms", "2"],
+        vec![],
+    ] {
+        let temp = fixture();
+        let dir = temp.path();
+        let mut cmd = metal_cli(dir);
+        if args.is_empty() {
+            fs::write(dir.join("p4.ids"), "1, 2").unwrap();
+        }
+        assert!(!cmd.args(args).output().unwrap().status.success());
+        assert!(!dir.join("tickets").exists());
     }
 }
