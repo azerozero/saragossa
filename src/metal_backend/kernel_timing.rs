@@ -12,7 +12,7 @@ use metal::{
 use crate::{InferError, Result};
 
 use super::{byte_len, decode_profile_thread_dispatches, EncoderEndGuard};
-use crate::chrome_trace::GpuSection;
+use crate::chrome_trace::{paths, GpuSection};
 
 const COUNTER_ERROR_VALUE: u64 = u64::MAX;
 
@@ -29,6 +29,56 @@ struct SamplePair {
     end: usize,
     layer: Option<usize>,
     launches: u64,
+    paths: paths::Paths,
+}
+
+fn tag_moe(
+    pairs: &mut [SamplePair],
+    layer: Option<usize>,
+    current: u64,
+    rows: bool,
+) -> &'static str {
+    let count = pairs
+        .iter()
+        .rev()
+        .take_while(|p| p.layer == layer && matches!(p.label, "MoE" | "shared expert"))
+        .count();
+    let start = pairs.len() - count;
+    let group = &mut pairs[start..];
+    let launches = current + group.iter().map(|p| p.launches).sum::<u64>();
+    let path = if rows {
+        "rows"
+    } else if launches == 7 {
+        "legacy7"
+    } else {
+        "legacy"
+    };
+    for pair in group {
+        pair.paths.moe = Some(path);
+    }
+    path
+}
+
+#[test]
+fn moe_paths_cover_only_the_current_routed_and_shared_groups() {
+    let pair = |label, layer, launches| SamplePair {
+        label,
+        layer: Some(layer),
+        launches,
+        start: 0,
+        end: 1,
+        paths: paths::Paths::default(),
+    };
+    let mut pairs = [
+        pair("MoE", 0, 3),
+        pair("MoE", 1, 2),
+        pair("shared expert", 1, 3),
+    ];
+    assert_eq!(tag_moe(&mut pairs, Some(1), 2, false), "legacy7");
+    assert_eq!(pairs[0].paths.moe, None);
+    assert!(pairs[1..].iter().all(|p| p.paths.moe == Some("legacy7")));
+    assert_eq!(tag_moe(&mut pairs, Some(1), 1, false), "legacy");
+    assert_eq!(tag_moe(&mut pairs, Some(1), 2, true), "rows");
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,6 +96,7 @@ pub(crate) struct KernelTiming {
     mode: SamplingMode,
     pairs: Vec<SamplePair>,
     open: Option<SamplePair>,
+    encoding: &'static str,
     dispatch_clock: Option<(Instant, u64)>,
     /// Sections encoded without timestamps once the buffer is full.
     dropped: usize,
@@ -127,6 +178,7 @@ impl KernelTiming {
             mode,
             pairs: Vec::new(),
             open: None,
+            encoding: "",
             dispatch_clock: None,
             dropped: 0,
         })
@@ -150,6 +202,7 @@ impl KernelTiming {
             end,
             layer: None,
             launches: 0,
+            paths: paths::Paths::default(),
         };
         self.next_sample = end + 1;
         Some(pair)
@@ -183,7 +236,8 @@ impl KernelTiming {
         self.pairs.push(pair);
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self, encoding: &'static str) {
+        self.encoding = encoding;
         self.pairs.clear();
         self.open = None;
         self.next_sample = 0;
@@ -232,6 +286,7 @@ impl KernelTiming {
         } else {
             *guard = Some(EncoderEndGuard::new(self.stage_encoder(command, pair)));
         }
+        paths::begin(self.encoding);
         self.open = Some(pair);
     }
 
@@ -246,8 +301,18 @@ impl KernelTiming {
         } else if let Some(live) = guard.take() {
             live.end();
         }
+        pair.paths = paths::finish();
         pair.launches = decode_profile_thread_dispatches().wrapping_sub(pair.launches);
         self.push_pair(pair);
+    }
+
+    /// One resident MoE call spans alternating routed and shared sections.
+    /// Only call the legacy path seven launches when all seven were emitted.
+    pub(crate) fn finish_moe(&mut self, rows: bool) {
+        let Some(open) = self.open else { return };
+        let launches = decode_profile_thread_dispatches().wrapping_sub(open.launches);
+        let path = tag_moe(&mut self.pairs, open.layer, launches, rows);
+        paths::record(|p| p.moe = Some(path));
     }
 
     pub(crate) fn truncated(&self) -> bool {
@@ -318,6 +383,7 @@ impl KernelTiming {
                 name: pair.label,
                 layer: pair.layer,
                 launches: pair.launches,
+                paths: pair.paths,
                 start,
                 end,
             })

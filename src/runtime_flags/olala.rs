@@ -6,7 +6,7 @@ use crate::Result;
 
 /// Fast-kernel levers, each with its exact oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[cfg_attr(any(gpu_metal, test), derive(serde::Serialize))]
 pub(crate) struct OlalaFast {
     /// Store lossless bf16 weights or the checkpoint's affine buffers.
     pub(crate) weights: bool,
@@ -20,12 +20,12 @@ pub(crate) struct OlalaFast {
     /// Tiled rank-4 Mamba prefill with SIMD output dots.
     pub(crate) scan: bool,
     /// Only inherited Xp levers may fall back. Keep origin out of v4 manifests.
-    #[cfg_attr(test, serde(skip))]
+    #[cfg_attr(any(gpu_metal, test), serde(skip))]
     pub(crate) default_scan: bool,
-    #[cfg_attr(test, serde(skip))]
+    #[cfg_attr(any(gpu_metal, test), serde(skip))]
     pub(crate) default_attention_tiled: bool,
     /// Both fusions share an origin. Only a positive list can request either.
-    #[cfg_attr(test, serde(skip))]
+    #[cfg_attr(any(gpu_metal, test), serde(skip))]
     pub(crate) default_decode: bool,
     /// Multi-row MoE tree sums and grouped experts, plus MIMO output.
     /// The `reductions` list entry also enables all three single-row levers.
@@ -38,10 +38,16 @@ pub(crate) struct OlalaFast {
     pub(crate) experts: bool,
     /// Fixed-order single-token expert reduction. Inactive fusions stay
     /// absent from the registered v4 manifests.
-    #[cfg_attr(test, serde(skip_serializing_if = "std::ops::Not::not"))]
+    #[cfg_attr(
+        any(gpu_metal, test),
+        serde(skip_serializing_if = "std::ops::Not::not")
+    )]
     pub(crate) moe_decode: bool,
     /// Single-token rank-4 mixer with sequential Xp dots and cache stores.
-    #[cfg_attr(test, serde(skip_serializing_if = "std::ops::Not::not"))]
+    #[cfg_attr(
+        any(gpu_metal, test),
+        serde(skip_serializing_if = "std::ops::Not::not")
+    )]
     pub(crate) mamba_decode: bool,
     /// Multi-row bf16 routed experts on NAX.
     pub(crate) grouped_experts: Option<TiledPrecision>,

@@ -107,7 +107,7 @@ type SeedVisitor<'a> = dyn FnMut(&FlashNextSession, &BufferRef, &[usize]) -> Res
 /// Cooperative MoE follows FAST unless `SARAGOSSA_QWEN4_PREFILL_COOP` overrides
 /// it. Eligible FAST chunks use compact BM32, with grouped MoE as the fallback.
 /// Without cooperative kernels the row gather stays in use.
-fn prefill_coop_enabled(fast: bool) -> bool {
+pub(in crate::decode_resident::flash_next) fn prefill_coop_enabled(fast: bool) -> bool {
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     ON.get_or_init(|| {
         crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_COOP")
@@ -727,6 +727,7 @@ impl FlashNextSession {
         mut visit: Option<&mut ResidualVisitor<'_, P>>,
         profile: &mut P,
     ) -> Result<()> {
+        let _observation = self.trace.observe();
         let seed = visit.is_some();
         let embedding_bytes = (self.ckpt.config.hidden * std::mem::size_of::<f32>()) as u64;
         let extra_bytes = |rows: usize| {
@@ -1599,6 +1600,7 @@ impl FlashNextSession {
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
             }
+            encoders.finish_moe(rows > 1);
             #[cfg(feature = "devtools")]
             let encoder = encoders.at(Brick::Moe)?;
             post_dispatch_barrier(encoder);

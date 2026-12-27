@@ -285,6 +285,7 @@ pub(crate) fn commit_and_wait(command_buffer: &metal::CommandBufferRef) -> Resul
 /// Timestamps remain absent on the ordinary, unmeasured path.
 #[derive(Default)]
 pub(crate) struct MeasuredWait {
+    pub(crate) submission: Option<(std::time::Instant, std::time::Duration)>,
     pub(crate) started: Option<std::time::Instant>,
     pub(crate) elapsed: std::time::Duration,
     pub(crate) gpu: Option<(f64, f64)>,
@@ -296,20 +297,22 @@ pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
     command_buffer: &metal::CommandBufferRef,
 ) -> Result<MeasuredWait> {
     use std::sync::atomic::Ordering::Relaxed;
-    let wait = || {
+    let submit_and_wait = || -> Result<MeasuredWait> {
+        let submit = MEASURE.then(std::time::Instant::now);
+        crate::thermal_guard::commit(command_buffer)?;
         let started = MEASURE.then(std::time::Instant::now);
         command_buffer.wait_until_completed();
-        MeasuredWait {
+        Ok(MeasuredWait {
+            submission: submit.zip(started).map(|(from, to)| (from, to - from)),
             started,
             gpu: None,
             elapsed: started.map_or(std::time::Duration::ZERO, |start| start.elapsed()),
-        }
+        })
     };
     if commit_components_enabled() {
         let label = COMMIT_LABEL.with(std::cell::Cell::get);
         let started = std::time::Instant::now();
-        crate::thermal_guard::commit(command_buffer)?;
-        let elapsed = wait();
+        let elapsed = submit_and_wait()?;
         record_commit_component(label, started.elapsed().as_secs_f64());
         duty_pause(command_buffer);
         ensure_completed(command_buffer.status())?;
@@ -318,8 +321,7 @@ pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
     let elapsed = if decode_profile_enabled() {
         DECODE_PROFILE_CB.fetch_add(1, Relaxed);
         let started = std::time::Instant::now();
-        crate::thermal_guard::commit(command_buffer)?;
-        let mut elapsed = wait();
+        let mut elapsed = submit_and_wait()?;
         DECODE_PROFILE_WAIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         let (start, end) = command_buffer_gpu_times(command_buffer);
         DECODE_PROFILE_GPU_NS.fetch_add(((end - start).max(0.0) * 1e9) as u64, Relaxed);
@@ -328,8 +330,7 @@ pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
         }
         elapsed
     } else {
-        crate::thermal_guard::commit(command_buffer)?;
-        wait()
+        submit_and_wait()?
     };
     duty_pause(command_buffer);
     ensure_completed(command_buffer.status())?;
@@ -368,6 +369,7 @@ pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
         commit_nonblocking(command_buffer)?;
     }
     let drain = DrainOnDrop(Some(|| command_buffer.wait_until_completed()));
+    let submission = MEASURE.then(|| (started, started.elapsed()));
     #[cfg(feature = "devtools")]
     crate::runtime_flags::pairwise::mark(crate::runtime_flags::pairwise::Hit::Overlap);
     let keep_going = work();
@@ -391,6 +393,7 @@ pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
     Ok((
         keep_going,
         MeasuredWait {
+            submission,
             started: MEASURE.then_some(wait_started),
             elapsed,
             gpu: None,

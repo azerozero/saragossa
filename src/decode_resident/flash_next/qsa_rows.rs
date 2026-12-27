@@ -330,6 +330,7 @@ impl IndexRows {
         selected: &BufferRef,
     ) {
         let c = self.idx.compress as u32;
+        crate::chrome_trace::paths::record(|p| p.topk = Some("rows"));
         encoder.set_compute_pipeline_state(&kernels.index_topk_rows);
         encoder.set_buffer(0, Some(scores), 0);
         encoder.set_buffer(1, Some(selected), 0);
@@ -657,9 +658,11 @@ impl QsaRowsLayer<'_> {
                 None,
                 false,
             )? {
+                crate::chrome_trace::paths::record(|p| p.attention = Some("steel"));
                 return Ok(());
             }
         }
+        crate::chrome_trace::paths::record(|p| p.attention = Some("dense rows"));
         self.kv.encode_attention_decode_rows_chunked(
             encoder,
             self.arena.rows_kernels()?,
@@ -1016,6 +1019,7 @@ impl SparseRows<'_> {
                 );
             }
             let pipeline = if self.is_verify {
+                crate::chrome_trace::paths::record(|p| p.attention = Some("indexed rows"));
                 &self.kernels.attention_indexed
             } else {
                 self.kernels.attention_indexed_rows(d, gqa)

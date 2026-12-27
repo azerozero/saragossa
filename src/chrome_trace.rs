@@ -10,6 +10,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod metadata;
+#[cfg(gpu_metal)]
+pub(crate) use metadata::declined;
+pub(crate) mod paths;
+
 const HOST: &str = "host Instant";
 const GPU: &str = "Metal GPUStartTime";
 
@@ -17,6 +22,7 @@ pub(crate) struct GpuSection {
     pub(crate) name: &'static str,
     pub(crate) layer: Option<usize>,
     pub(crate) launches: u64,
+    pub(crate) paths: paths::Paths,
     pub(crate) start: u64,
     pub(crate) end: u64,
 }
@@ -39,6 +45,7 @@ struct Writer {
     host_origin: Instant,
     id: usize,
     next_tid: usize,
+    snapshot: Option<metadata::Snapshot>,
 }
 
 impl Writer {
@@ -51,6 +58,7 @@ impl Writer {
             host_origin: Instant::now(),
             id: NEXT_WRITER.fetch_add(1, Ordering::Relaxed),
             next_tid: 1,
+            snapshot: None,
         })
     }
 
@@ -122,7 +130,7 @@ impl Writer {
             return Ok(());
         };
         let mut bytes = Vec::new();
-        if next > 1 {
+        if next > 1 || self.snapshot.is_some() {
             bytes.push(b',');
         }
         if tid == next {
@@ -189,7 +197,7 @@ impl Writer {
                 &json!({
                     "ph":"X", "pid":2, "tid":tid, "name":section.name, "cat":"GPU section",
                     "ts":ts + offset as f64 / 1e3, "dur":ns as f64 / 1e3,
-                    "args":{"layer":section.layer,"launches":section.launches,"sampling_mode":mode}
+                    "args":section.paths.args(section.layer, section.launches, mode)
                 }),
             )?;
         }
@@ -235,6 +243,7 @@ pub(crate) mod flash {
     pub(super) struct Sink {
         writer: Mutex<Option<Writer>>,
         failed: AtomicBool,
+        pub(super) nax_seen: AtomicBool,
     }
 
     impl Sink {
@@ -242,11 +251,12 @@ pub(crate) mod flash {
             Self {
                 writer: Mutex::new(Some(writer)),
                 failed: AtomicBool::new(false),
+                nax_seen: AtomicBool::new(false),
             }
         }
 
         #[cold]
-        fn write(&self, emit: impl FnOnce(&mut Writer) -> io::Result<()>) {
+        pub(super) fn write(&self, emit: impl FnOnce(&mut Writer) -> io::Result<()>) {
             let Ok(mut writer) = self.writer.lock() else {
                 if !self.failed.swap(true, Ordering::Relaxed) {
                     stderrln!("warning: disabling Chrome trace: writer lock poisoned");
@@ -263,33 +273,43 @@ pub(crate) mod flash {
 
     #[derive(Clone, Copy, Default)]
     pub(crate) struct Tracing {
+        pub(super) header: Option<&'static Sink>,
         prefill: Option<&'static Sink>,
         decode: Option<&'static Sink>,
         sections: bool,
     }
 
     impl Tracing {
-        pub(crate) fn configured(path: Option<&Path>, counters: bool) -> Self {
+        pub(crate) fn configured(
+            path: Option<&Path>,
+            counters: bool,
+            snapshot: impl FnOnce() -> serde_json::Value,
+        ) -> Self {
             static OUTPUT: OnceLock<Option<Sink>> = OnceLock::new();
             let Some(path) = path else {
                 return Self::default();
             };
             let decode = counters || runtime_flags::decode_profile_enabled();
             let prefill = decode || runtime_flags::qwen4_prefill_profile();
-            if !prefill {
-                return Self::default();
-            }
+            let mut first = false;
             let sink = OUTPUT
-                .get_or_init(|| match Writer::create(path) {
-                    Ok(writer) => Some(Sink::new(writer)),
-                    Err(error) => {
-                        stderrln!("warning: cannot create Chrome trace: {error}");
-                        None
+                .get_or_init(|| {
+                    match Writer::create(path).and_then(|mut writer| {
+                        first = true;
+                        writer.start_snapshot(snapshot())?;
+                        Ok(writer)
+                    }) {
+                        Ok(writer) => Some(Sink::new(writer)),
+                        Err(error) => {
+                            stderrln!("warning: cannot create Chrome trace: {error}");
+                            None
+                        }
                     }
                 })
                 .as_ref();
             Self {
-                prefill: sink,
+                header: sink.filter(|_| first),
+                prefill: sink.filter(|_| prefill),
                 decode: sink.filter(|_| decode),
                 sections: !counters && runtime_flags::trace_gpu_sections(),
             }
@@ -298,6 +318,7 @@ pub(crate) mod flash {
         #[cfg(test)]
         pub(super) fn with_sink(sink: &'static Sink) -> Self {
             Self {
+                header: Some(sink),
                 prefill: Some(sink),
                 decode: Some(sink),
                 sections: false,
@@ -422,6 +443,9 @@ pub(crate) mod flash {
                 .unwrap_or_else(|| metal_backend::command_buffer_gpu_times(command));
             if let Some(sink) = self.active() {
                 sink.write(|writer| {
+                    if let Some((since, elapsed)) = wait.submission {
+                        writer.host(self.stage, "submit", since, elapsed)?;
+                    }
                     if let Some(since) = wait.started {
                         writer.host(self.stage, "wait", since, wait.elapsed)?;
                     }
@@ -448,6 +472,7 @@ mod tests {
             name,
             layer,
             launches,
+            paths: paths::Paths::default(),
             start,
             end,
         };
@@ -539,8 +564,11 @@ mod tests {
         const CHILD: &str = "SARAGOSSA_TEST_SECTION_SWITCH";
         if let Some(value) = std::env::var_os(CHILD) {
             let enabled = value == "1";
-            let trace =
-                flash::Tracing::configured(crate::runtime_flags::chrome_trace_path(), false);
+            let trace = flash::Tracing::configured(
+                crate::runtime_flags::chrome_trace_path(),
+                false,
+                || json!({}),
+            );
             assert!(!trace.prefill("prefill chunk").sections_enabled());
             assert_eq!(trace.decode("AR step").sections_enabled(), enabled);
             assert!(trace.decode("AR step").start().is_some());
@@ -563,7 +591,8 @@ mod tests {
                 )
                 .status()?;
             assert!(status.success());
-            assert_eq!(std::fs::read(path)?, br#"{"traceEvents":[]}"#);
+            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            assert_eq!(doc["traceEvents"][0]["name"], "accelerations");
         }
         Ok(())
     }
@@ -572,8 +601,18 @@ mod tests {
     fn path_alone_does_not_activate_profiling() -> io::Result<()> {
         const CHILD: &str = "SARAGOSSA_TEST_CHROME_PATH_ONLY";
         if std::env::var_os(CHILD).is_some() {
-            let tracing =
-                flash::Tracing::configured(crate::runtime_flags::chrome_trace_path(), false);
+            let tracing = flash::Tracing::configured(
+                crate::runtime_flags::chrome_trace_path(),
+                false,
+                || json!({}),
+            );
+            assert!(tracing.header.is_some());
+            let second = flash::Tracing::configured(
+                crate::runtime_flags::chrome_trace_path(),
+                false,
+                || unreachable!(),
+            );
+            assert!(second.header.is_none());
             assert!(tracing.prefill("prefill chunk").start().is_none());
             assert!(tracing.decode("AR step").start().is_none());
             return Ok(());
@@ -592,7 +631,9 @@ mod tests {
             .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "0")
             .status()?;
         assert!(status.success());
-        assert!(!path.exists());
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        assert_eq!(doc["traceEvents"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["traceEvents"][0]["name"], "accelerations");
         Ok(())
     }
 
@@ -629,7 +670,7 @@ mod tests {
         assert!(path.is_none());
         assert!(!crate::runtime_flags::trace_gpu_sections());
         for counters in [false, true] {
-            let tracing = flash::Tracing::configured(path, counters);
+            let tracing = flash::Tracing::configured(path, counters, || unreachable!());
             for stage in [tracing.prefill("prefill chunk"), tracing.decode("AR step")] {
                 assert!(!stage.sections_enabled());
                 let start = stage.start();

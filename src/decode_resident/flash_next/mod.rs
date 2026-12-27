@@ -4,6 +4,7 @@
 //! without the Qwen layer orchestrator: Flash-Next has no `input_norm`
 //! or `post_attention_norm`, but has 4-stream hyper-connections.
 
+mod accelerations;
 mod attention;
 mod cycle_profile;
 mod dflash;
@@ -116,6 +117,7 @@ pub fn greedy_qwen4_ids(
     )?;
     let load = started.elapsed();
     let started = std::time::Instant::now();
+    session.trace.request(prompt, 0);
     session.prefill(prefix)?;
     let prefill = started.elapsed();
     let started = std::time::Instant::now();

@@ -7211,6 +7211,19 @@ fn qwen4_gpu_sections_identity_synthetic() -> DiagResult {
     // the identity comparison and must retain the ordinary GPU spans.
     let on = read("1.json")?;
     let events = on["traceEvents"].as_array().ok_or("missing events")?;
+    let snapshots: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "accelerations")
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+    assert!(snapshots[0]["args"]["device"].is_string());
+    assert!(snapshots[0]["args"]["nax_available"].is_boolean());
+    for event in events.iter().filter(|e| e["cat"] == "GPU section") {
+        assert_eq!(event["args"]["encode"], "serial");
+        if event["name"] == "MoE" || event["name"] == "shared expert" {
+            assert!(event["args"]["moe"].is_string());
+        }
+    }
     assert_eq!(
         events
             .iter()
@@ -7313,7 +7326,7 @@ fn qwen4_chrome_trace_synthetic() -> DiagResult {
                 .count(),
             count
         );
-        for lane in ["encode", "staging", "wait"] {
+        for lane in ["encode", "staging", "submit", "wait"] {
             assert_eq!(
                 spans()
                     .filter(|e| e["pid"] == 1 && e["cat"] == lane)
@@ -7339,6 +7352,12 @@ fn qwen4_chrome_trace_synthetic() -> DiagResult {
     assert!(status.success());
     let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let events = trace["traceEvents"].as_array().ok_or("missing events")?;
+    let snapshot = events
+        .iter()
+        .find(|e| e["name"] == "accelerations")
+        .ok_or("missing snapshot")?;
+    assert_eq!(snapshot["args"]["mtp_depth"]["value"], 1);
+    assert!(snapshot["args"]["prompt_sha256"].is_string());
     for (stage, lane) in [
         ("prefill MTP verify", "wait"),
         ("prefill MTP commit", "accept"),

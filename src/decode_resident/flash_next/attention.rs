@@ -406,6 +406,9 @@ pub(crate) fn encode_qsa_core(
         )?,
         None => None,
     };
+    if selection.is_none() {
+        crate::chrome_trace::paths::record(|p| p.attention = Some("dense"));
+    }
     match selection {
         Some(selection) => selection.encode(
             kernels,
@@ -772,10 +775,12 @@ impl<'a> SelectedKv<'a> {
                 count,
             )?
         {
+            crate::chrome_trace::paths::record(|p| p.attention = Some("indexed"));
             #[cfg(test)]
             crate::metal_backend::trace_dispatch_path("qsa_indexed_single", 1, idx.keep, visible);
             return Ok(());
         }
+        crate::chrome_trace::paths::record(|p| p.attention = Some("gather"));
         #[cfg(test)]
         crate::metal_backend::trace_dispatch_path("qsa_gather", 1, idx.keep, visible);
         let kv_dim = kv.kv_dim();

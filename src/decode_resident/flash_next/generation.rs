@@ -278,6 +278,7 @@ impl FlashNextGenerator {
             });
         }
 
+        self.session.trace.request(prompt, 0);
         self.session.begin_prompt(false)?;
         let started = Instant::now();
         // Match qwen4-greedy's chunking and final prompt step exactly.

@@ -44,7 +44,7 @@ macro_rules! step_stage {
 }
 
 pub(super) mod dflash;
-mod prefill;
+pub(super) mod prefill;
 mod prefix;
 mod rebuild;
 
@@ -346,7 +346,7 @@ pub(crate) struct FlashNextSession {
     pub(super) reused_prefix_tokens: usize,
     /// Initial (zero) DeltaNet states, for [`Self::reset`].
     initial_linear: Vec<Option<LinearAttentionMetalState>>,
-    trace: Tracing,
+    pub(super) trace: Tracing,
     sections: Option<Box<KernelTiming>>,
     /// Per-block GPU profile (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
     #[cfg(feature = "devtools")]
@@ -694,7 +694,9 @@ impl FlashNextSession {
         let counters = super::profile::profile_requested();
         #[cfg(not(feature = "devtools"))]
         let counters = false;
-        let trace = Tracing::configured(ckpt.trace_path, counters);
+        let trace = Tracing::configured(ckpt.trace_path, counters, || {
+            super::accelerations::snapshot(&executor, &kernels, &ckpt, draft_head.as_ref())
+        });
         let sections = if trace.decode("AR step").sections_enabled() {
             match KernelTiming::new(executor.device(), c.layer_kinds.len()) {
                 Ok(timer) => Some(Box::new(timer)),
@@ -1154,6 +1156,7 @@ impl FlashNextSession {
     ) -> Result<PendingVerify> {
         let c = &self.ckpt.config;
         let rows = tokens.len();
+        let _observation = self.trace.observe();
         let trace = match phase {
             VerifyPhase::Prefill => self.trace.prefill("prefill MTP verify"),
             VerifyPhase::Decode if self.mtp.is_some() => self.trace.decode("MTP verify"),
@@ -2339,6 +2342,7 @@ impl FlashNextSession {
             })
             .collect();
         let ple_step = self.ple_state.step;
+        let _observation = self.trace.observe();
         let trace = if head {
             self.trace.decode("AR step")
         } else {
@@ -2648,6 +2652,7 @@ impl FlashNextSession {
         reduced: bool,
         trace: Stage,
     ) -> Result<MtpOutput> {
+        let _observation = self.trace.observe();
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -3476,6 +3481,7 @@ impl LayerEncoder<'_> {
                 stages.as_mut().map(|hook| hook as &mut _),
             )?;
         }
+        encoders.finish_moe(false);
         #[cfg(test)]
         let encoder = encoders.at(Brick::Moe)?;
         #[cfg(test)]

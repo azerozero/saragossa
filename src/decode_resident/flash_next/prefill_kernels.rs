@@ -120,7 +120,7 @@ fn compile_qsa_onepass(device: &Device, source: &str, name: &str) -> Result<Comp
 /// The cooperative tensor lane layout requires Apple family 10. Metal 4
 /// alone also admits older GPUs that emulate the matrix operations.
 #[expect(unsafe_code, reason = "metal-rs 0.33 lacks MTLGPUFamilyApple10")]
-fn supports_qsa_nax(device: &Device) -> bool {
+pub(super) fn supports_qsa_nax(device: &Device) -> bool {
     use metal::objc::runtime::{Sel, BOOL, YES};
     use metal::objc::Message;
 

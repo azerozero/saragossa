@@ -153,6 +153,10 @@ impl<'a> Site<'a> {
         combine: Option<(&BufferRef, &BufferRef)>,
     ) {
         let dims = self.dims;
+        crate::chrome_trace::paths::record(|p| {
+            p.hc = Some("boundary");
+            p.qmv();
+        });
         encoder.set_compute_pipeline_state(&self.kernels.down);
         encoder.set_buffer(0, Some(h), 0);
         self.down.bind(encoder);
@@ -204,6 +208,10 @@ impl<'a> Site<'a> {
     ) {
         let dims = self.dims;
         let inject = self.weights.inject.as_deref();
+        crate::chrome_trace::paths::record(|p| {
+            p.hc = Some("boundary");
+            p.qmv();
+        });
         encoder.set_compute_pipeline_state(&self.kernels.mix);
         encoder.set_buffer(0, Some(&scratch.down_partial), 0);
         self.up.bind(encoder);

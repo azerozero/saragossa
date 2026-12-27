@@ -14,6 +14,10 @@ pub(crate) mod olala;
 pub(crate) mod pairwise;
 
 mod profile;
+#[cfg(all(test, gpu_metal))]
+pub(crate) use profile::acceleration_keys;
+#[cfg(gpu_metal)]
+pub(crate) use profile::switch_source;
 pub use profile::{
     AccelerationSection, ModelEntry, Profile, ProfileError, Resolved, ServeSection,
     SpeculationSection, HOT_KEYS, PRESETS,
@@ -433,6 +437,8 @@ pub(crate) fn build_default_kernel<T>(
     }
     match build() {
         Err(crate::InferError::Metal(error)) if setting.is_none() => {
+            #[cfg(gpu_metal)]
+            crate::chrome_trace::declined(switch);
             warned.call_once(|| {
                 stderrln!("saragossa: {error}. Falling back to {switch}=0");
             });
@@ -636,7 +642,7 @@ impl MoeSegVariant {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Base => "base",
             Self::Single => "single",
@@ -3581,9 +3587,12 @@ pub(crate) fn shared_ops() -> SharedOps {
     static OPS: OnceLock<SharedOps> = OnceLock::new();
     // NOTE: The eight Olala-only switches default to on after bitwise identity
     // on M5; the arena switch also changes other resident models, so it stays off.
-    *OPS.get_or_init(|| {
-        read_shared_ops(|name| env_flag(name, name != "SARAGOSSA_OPS_ARENA_COMPILE"))
-    })
+    *OPS.get_or_init(shared_ops_settings)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn shared_ops_settings() -> SharedOps {
+    read_shared_ops(|name| env_flag(name, name != "SARAGOSSA_OPS_ARENA_COMPILE"))
 }
 
 #[cfg(gpu_metal)]
@@ -3722,7 +3731,11 @@ pub(crate) fn olala_fast_linear() -> Option<TiledPrecision> {
 
 /// Precision of the left operand in a tiled NAX product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(serde::Serialize), serde(rename_all = "lowercase"))]
+#[cfg_attr(
+    any(gpu_metal, test),
+    derive(serde::Serialize),
+    serde(rename_all = "lowercase")
+)]
 pub(crate) enum TiledPrecision {
     Fast,
     Precise,

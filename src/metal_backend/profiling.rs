@@ -229,6 +229,7 @@ thread_local! {
 }
 
 pub(crate) fn trace_dispatch_path(kernel: &str, batch: usize, out_dim: usize, in_dim: usize) {
+    crate::chrome_trace::paths::dispatch(kernel);
     #[cfg(test)]
     OFFSET_TEST_DISPATCHES.with(|trace| {
         if let Some(trace) = trace.borrow_mut().as_mut() {

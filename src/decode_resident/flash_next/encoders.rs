@@ -117,10 +117,17 @@ impl<'a> Encoders<'a> {
         let Some(mut timer) = slot.take_if(|_| trace.sections_enabled()) else {
             return Self::single(command);
         };
-        timer.reset();
+        // This driver records the current buffer synchronously before submit.
+        timer.reset("serial");
         Self {
             sections: Some(timer),
             ..Self::empty(command)
+        }
+    }
+
+    pub(crate) fn finish_moe(&mut self, rows: bool) {
+        if let Some(timing) = &mut self.sections {
+            timing.finish_moe(rows);
         }
     }
 

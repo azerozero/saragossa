@@ -71,6 +71,7 @@ pub(super) fn encode_topk(
     match variant {
         #[cfg(test)]
         DecodeTopk::Oracle => {
+            crate::chrome_trace::paths::record(|p| p.topk = Some("single"));
             encoder.set_compute_pipeline_state(&kernels.index_topk);
             encoder.set_buffer(0, Some(scores), 0);
             encoder.set_buffer(1, Some(selected), 0);
@@ -78,6 +79,7 @@ pub(super) fn encode_topk(
             dispatch(encoder, 1, 1024);
         }
         DecodeTopk::B => {
+            crate::chrome_trace::paths::record(|p| p.topk = Some("grouped"));
             let groups = count.div_ceil(SLICE);
             encoder.set_buffer(0, Some(scores), 0);
             encoder.set_buffer(1, Some(selected), 0);

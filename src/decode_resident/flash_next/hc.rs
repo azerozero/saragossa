@@ -52,7 +52,7 @@ pub(crate) type HcScratch = HcRowsScratch;
 pub(crate) const DOWN_CHUNKS: usize = 8;
 
 /// Kill switch: `SARAGOSSA_QWEN4_HC_DOWN_OB=0` restores the rows8 kernel.
-fn hc_down_ob_enabled() -> bool {
+pub(super) fn hc_down_ob_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_HC_DOWN_OB", true))
@@ -138,6 +138,7 @@ impl<'a> HcDecode<'a> {
             .zip(next_norm)
             .filter(|_| hc_combine_norm_supported(dims))
         {
+            crate::chrome_trace::paths::record(|p| p.hc = Some("combine/norm"));
             encode_combine_norm(
                 &fusion.combine_norm,
                 encoder,
@@ -158,6 +159,7 @@ impl<'a> HcDecode<'a> {
                 counts.set((combine + 1, down));
             });
         } else {
+            crate::chrome_trace::paths::record(|p| p.hc = Some("combine"));
             encode_hc_combine(kernels, encoder, scratch, dims, h, f, out);
         }
     }
@@ -337,6 +339,10 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
                 let mut tiles = out_dim.div_ceil(8);
                 let fused = decode.fused.zip(inject).filter(|_| single);
                 if let Some((fusion, weight)) = fused {
+                    crate::chrome_trace::paths::record(|p| {
+                        p.hc = Some("down/inject");
+                        p.qmv();
+                    });
                     encoder.set_compute_pipeline_state(&fusion.down_inject);
                     encoder.set_buffer(7, Some(weight), 0);
                     encoder.set_buffer(8, Some(&scratch.inject), 0);
@@ -344,6 +350,10 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
                     tiles += dims.hc * (INJECT_CHUNKS / DOWN_CHUNKS);
                     separate_inject = None;
                 } else {
+                    crate::chrome_trace::paths::record(|p| {
+                        p.hc = Some("split-k");
+                        p.qmv();
+                    });
                     encoder.set_compute_pipeline_state(&kernels.qmv_u8_splitk);
                 }
                 encoder.set_buffer(0, Some(&scratch.normed), 0);
