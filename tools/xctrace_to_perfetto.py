@@ -3,9 +3,11 @@
 import argparse
 from collections import defaultdict
 import heapq
+from itertools import islice
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -15,8 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from metal_trace_export import KERNEL_FIELDS, parse_xml, select_run, table_xpath, xml_elements
 from perf_io import atomic_outputs, check_outputs, InputBudget, LimitExceeded
 
-SCHEMAS = ("metal-gpu-execution-intervals", "gpu-execution-intervals", "metal-gpu-intervals")
-TRACK = "Metal kernels (xctrace)"
+ENCODERS = "metal-gpu-intervals"
+SCHEMAS = (ENCODERS, "metal-gpu-execution-intervals", "gpu-execution-intervals")
 LABELS = (*KERNEL_FIELDS, "pipeline-name", "pipeline-state", "pipeline", "pipeline-label", "pso-label",
           "label", "event-label", "formatted-label")
 
@@ -36,17 +38,52 @@ def export(trace, directory, number=None):
     table = directory / "gpu.xml"
     xpath = table_xpath(run, base, schema)
     subprocess.run([*command, str(table), "--xpath", xpath], check=True)
-    return table, schema
+    return table, schema, run
 
 
-def intervals(path, process=None, schema=None):
+def process_pids(run, process):
+    """Resolve recorded executables and the launch helper within one run."""
+    pids = set()
+    if not process or run is None:
+        return pids
+    for entry in run.findall("./processes/process"):
+        if process in (entry.get("name"), Path(entry.get("path", "")).name):
+            pid = entry.get("pid", "")
+            if pid.isdecimal():
+                pids.add(pid)
+    for target in run.findall("./info/target/process[@type='launched']"):
+        pid = target.get("pid", "")
+        if not pid.isdecimal():
+            continue
+        name = target.get("name", "")
+        if process in (name, Path(target.get("path", "")).name):
+            pids.add(pid)
+        if not re.fullmatch(r"python(?:[0-9.]+)?", name, re.I):
+            continue
+        # metal_trace_record.py registers the process group, then execs
+        # COMMAND in place. Instruments can retain the pre-exec name.
+        try:
+            args = shlex.shlex(target.get("arguments", ""), posix=True)
+            args.whitespace_split = True
+            args.commenters = ""
+            argv = list(islice(args, 7))
+        except ValueError:
+            continue
+        if (len(argv) == 7 and argv[:2] == ["-I", "-B"]
+                and Path(argv[2]).name == "metal_trace_record.py" and argv[3] == "--target"
+                and Path(argv[6]).name == process):
+            pids.add(pid)
+    return pids
+
+
+def intervals(path, process=None, schema=None, run=None):
     with path.open("rb") as stream:
         elements = xml_elements(stream, InputBudget(192), 4_000_000, rows=300_000,
                                 references=500_000, detach=True)
-        yield from read_intervals(elements, process, schema)
+        yield from read_intervals(elements, process, schema, process_pids(run, process))
 
 
-def read_intervals(elements, process, schema):
+def read_intervals(elements, process, schema, pids=()):
     """Resolve Instruments id/ref cells and column mnemonics, retaining raw ns."""
     refs, columns = {}, []
 
@@ -80,7 +117,19 @@ def read_intervals(elements, process, schema):
                     return value
         return ""
 
+    def identity(fields):
+        display = label(fields, "process", "process-name")
+        match = re.fullmatch(r"(.*) \(([0-9]+)\)", display)
+        name, pid = match.groups() if match else (display, "")
+        if "process" in fields:
+            child = fields["process"][0].find("pid")
+            if child is not None:
+                pid = (resolve(child).text or "").strip() or pid
+        return name, pid
+
     nodes = schemas = 0
+    seen = set()
+    emitted = False
     for elem in elements:
         if elem.tag == "node":
             nodes += 1
@@ -102,7 +151,11 @@ def read_intervals(elements, process, schema):
             name, unit = columns[i] if i < len(columns) else ("", None)
             fields[(name or cell.tag).lower()] = resolve(cell), unit
         elem.clear()
-        if process and label(fields, "process", "process-name").split(" (")[0] != process:
+        app, pid = identity(fields)
+        display = f"{app} ({pid})" if pid else app
+        if display:
+            seen.add(display)
+        if process and process not in (app, pid, display) and pid not in pids:
             continue
         channel = label(fields, "channel-name", "gpu-channel-name")
         if channel and "compute" not in channel.lower():
@@ -114,16 +167,31 @@ def read_intervals(elements, process, schema):
             continue
         buffer_start = nanoseconds(fields, "command-buffer-start", "command-buffer-start-time",
                                    "cmdbuffer-start")
-        yield start, duration, name, buffer_start
+        args = {}
+        if app:
+            args["process"] = app
+        if pid:
+            args["pid"] = pid
+        for key in ("cmdbuffer-id", "encoder-id", "gpu-submission-id"):
+            value = label(fields, key)
+            if value:
+                args[key] = value
+        emitted = True
+        yield start, duration, name, buffer_start, args
     if nodes != 1 or (schema is not None and schemas != 1):
         raise ValueError("expected one Instruments node with the selected schema")
+    if not emitted:
+        target = f" for --process {process!r}" if process else ""
+        found = ", ".join(sorted(seen)) or "<none>"
+        raise ValueError(f"No labelled GPU compute intervals with raw start and duration in ns{target}. "
+                         f"Processes found: {found}. Use an exact name or PID.")
 
 
-def convert(table, output, merge=None, top=20, process=None, schema=None):
-    rows = sorted(intervals(table, process, schema), key=lambda row: row[0])
-    if not rows:
-        raise ValueError("No labelled GPU compute intervals with raw start and duration in ns. "
-                         "Check the process filter and the recording in Instruments.")
+def convert(table, output, merge=None, top=20, process=None, schema=None, run=None):
+    rows = sorted(intervals(table, process, schema, run), key=lambda row: row[0])
+    track, category = "Metal encoders (xctrace)", "Metal encoder"
+    if schema and schema != ENCODERS:
+        track, category = "Metal execution (xctrace)", "Metal"
     document = {"traceEvents": []}
     anchor = 0
     origin = rows[0][0]
@@ -135,7 +203,8 @@ def convert(table, output, merge=None, top=20, process=None, schema=None):
                       if e.get("pid") == 2 and e.get("ph") == "X" and e.get("cat") not in ("GPU section", "GPU untracked")
                       and isinstance(e.get("ts"), (float, int))), default=None)
         if anchor is None:
-            raise ValueError("No GPU command buffer in the Chrome trace")
+            raise ValueError("No GPU command buffer in the Chrome trace. Omit --merge for a "
+                             "standalone trace or capture with SARAGOSSA_TRACE_GPU_SECTIONS=1.")
         # Some Xcode versions expose only the first compute interval.
         if rows[0][3] is not None and rows[0][3] <= origin:
             origin = rows[0][3]
@@ -145,16 +214,16 @@ def convert(table, output, merge=None, top=20, process=None, schema=None):
     events = document["traceEvents"]
     totals = defaultdict(lambda: [0, 0])
     ends = []
-    for start, duration, name, _ in rows:
-        # Keep overlapping dispatches visible, even when they cross in Perfetto.
+    for start, duration, name, _, args in rows:
+        # Keep overlapping intervals visible, even when they cross in Perfetto.
         if ends and ends[0][0] <= start:
             _, lane = heapq.heappop(ends)
         else:
             lane = len(ends)
             events.append({"ph": "M", "pid": 3, "tid": lane + 1, "name": "thread_name",
-                           "args": {"name": TRACK}})
+                           "args": {"name": track}})
         heapq.heappush(ends, (start + duration, lane))
-        events.append({"ph": "X", "cat": "Metal", "pid": 3, "tid": lane + 1, "name": name,
+        events.append({"ph": "X", "cat": category, "pid": 3, "tid": lane + 1, "name": name, "args": args,
                        "ts": anchor + (start - origin) / 1000, "dur": duration / 1000})
         totals[name][0] += duration
         totals[name][1] += 1
@@ -163,7 +232,7 @@ def convert(table, output, merge=None, top=20, process=None, schema=None):
         stream.write("\n")
     if any("Compute Command" in name for name in totals):
         print("Warning: generic compute command labels can cover multiple kernels.", file=sys.stderr)
-    print("   total ms    count  pipeline / label")
+    print("   total ms     rows  label")
     for name in sorted(totals, key=lambda n: (-totals[n][0], n))[:top]:
         ns, count = totals[name]
         print(f"{ns / 1e6:11.6f} {count:8}  {name}")
@@ -174,7 +243,7 @@ def main():
     parser.add_argument("trace", type=Path)
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--merge", type=Path, help="existing SARAGOSSA_TRACE_CHROME file")
-    parser.add_argument("--process", help="exact process name, without PID")
+    parser.add_argument("--process", help="exact process name, launch executable name, PID or 'name (PID)'")
     parser.add_argument("--run", type=int, help="Instruments run number from the TOC")
     parser.add_argument("--top", type=int, default=20)
     args = parser.parse_args()
@@ -183,8 +252,8 @@ def main():
     try:
         check_outputs([args.trace] + ([args.merge] if args.merge else []), args.output)
         with tempfile.TemporaryDirectory() as tmp:
-            table, schema = export(args.trace, Path(tmp), args.run)
-            convert(table, args.output, args.merge, args.top, args.process, schema)
+            table, schema, run = export(args.trace, Path(tmp), args.run)
+            convert(table, args.output, args.merge, args.top, args.process, schema, run)
     except (OSError, ValueError, LimitExceeded, ET.ParseError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Conversion failed: {error}\n")
 
