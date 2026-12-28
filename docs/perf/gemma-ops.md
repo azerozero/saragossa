@@ -27,6 +27,20 @@ They need no model or environment settings. The dense test records the
 GEGLU down projection. The parallel test also checks the scaled router
 scores and IDs, the two normalized branches and their sum before final
 normalization. Both check rotated Q/K, V, valid KV, output and dispatches.
+The 16-wide heads use a query scalar of 256 to exercise Q scaling.
+
+`decoder::gemma_ops::gemma_decode_witness_synthetic` sets the switches
+on its own executor, one at a time and together. It checks which plans
+each token visits and compares logits and valid KV bit for bit with all
+switches off. The third token in a two-key window must ignore key 0.
+`decode_resident::tests::gemma_decode_tails_synthetic` checks the dense
+and parallel tails against their arithmetic oracles with shared projections
+and RMS enabled. Attention runs before those tails.
+
+The synthetic projection checks exercise dense weights. Only the private
+checkpoint replay covers the Gemma quantized projection entries
+(`gemma_standalone`, `gemma_owned` and `gemma_resident`). Quantized
+MoE expert fixtures use a separate dispatch path.
 
 For an isolated replay, compare the frozen pre-migration witness, the
 candidate with switches unset and the candidate with all switches on.
@@ -46,9 +60,9 @@ The per-op path must issue none.
 
 The resident limit remains 4100 by default. A positive
 `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS` overrides it.
-One token beyond the limit, resident prefill must decline before
-embedding. Ordinary dispatch can then use per-op. An execution error
-after admission must propagate.
+At the limit plus one, resident prefill declines before embedding by
+returning `Ok(None)`. Ordinary dispatch then falls back to per-op prefill,
+as on `main`. An execution error after admission still propagates.
 
 ## Independent quality gate
 
