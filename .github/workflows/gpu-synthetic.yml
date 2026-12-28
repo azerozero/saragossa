@@ -137,6 +137,8 @@ jobs:
             metal_backend::byte_helpers::tests::shared_rows_transfers_preserve_bits_and_bounds
             metal_backend::tests::native_bf16_file_load_writes_directly_into_storage
             metal_backend::tests::sibling_arithmetic::causal_prefill_scores
+            metal_backend::tests::sibling_arithmetic::causal_prefill_dense_d128
+            metal_backend::tests::sibling_arithmetic::windowed_prefill_dense_d256
             metal_backend::tests::sibling_arithmetic::bm32_shared
             metal_backend::tests::sibling_arithmetic::dense_router_dot
             metal_backend::tests::rows_exact_matmul_formats
@@ -233,6 +235,8 @@ jobs:
             metal_backend::transfer::tests::shared_rows_staging_preserves_bytes_across_chunks
             metal_backend::tests::shared_rows_affine_fill_preserves_values_and_errors
             metal_backend::tests::sibling_arithmetic::windowed_prefill_scores
+            metal_backend::tests::sibling_arithmetic::windowed_prefill_dense_d128
+            metal_backend::tests::sibling_arithmetic::causal_prefill_dense_d256
             metal_backend::tests::sibling_arithmetic::u8_down_shared
             metal_backend::tests::sibling_arithmetic::topk_softcap
             metal_backend::tests::rows_exact_norms_and_prologue

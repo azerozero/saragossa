@@ -65,20 +65,70 @@ fn trace_prefill(
     Ok(())
 }
 
+struct Prefill<'a> {
+    ex: &'a MetalExecutor,
+    qkv: [Buffer; 3],
+    d: usize,
+    window: Option<u32>,
+    scale: [f32; 2],
+}
+
+impl Prefill<'_> {
+    fn pipelines(&self) -> [&ComputePipelineState; 3] {
+        let ex = self.ex;
+        if self.window.is_some() {
+            [
+                &ex.windowed_attention_prefill_f32,
+                &ex.windowed_attention_prefill_mid_f32,
+                &ex.windowed_attention_prefill_long_f32,
+            ]
+        } else {
+            [
+                &ex.causal_attention_prefill_f32,
+                &ex.causal_attention_prefill_mid_f32,
+                &ex.causal_attention_prefill_long_f32,
+            ]
+        }
+    }
+
+    fn run(
+        &self,
+        pipeline: &ComputePipelineState,
+        seq: u32,
+        rows: u32,
+        trace: Option<&Buffer>,
+    ) -> Result<Vec<u32>> {
+        // Only dispatch the common prefix. This exercises the length guards
+        // without a quadratic 2049-row fallback on the virtual CI GPU.
+        let len = rows as usize * self.d;
+        let out = self
+            .ex
+            .buffer_from_slice(&vec![f32::NAN; len], "sibling_attention")?;
+        rows_exact_cb(self.ex, |enc| {
+            enc.set_compute_pipeline_state(pipeline);
+            for (slot, buffer) in self.qkv.iter().enumerate() {
+                enc.set_buffer(slot as u64, Some(buffer), 0);
+            }
+            enc.set_buffer(3, Some(&out), 0);
+            let dims = [seq, 1, 1, self.d as u32, self.window.unwrap_or(seq)];
+            let dims = &dims[..if self.window.is_some() { 5 } else { 4 }];
+            set_u32_bytes(enc, 4, dims, "dims")?;
+            set_f32_bytes(enc, 5, &self.scale, "scale")?;
+            if let Some(trace) = trace {
+                enc.set_buffer(6, Some(trace), 0);
+            }
+            enc.dispatch_thread_groups(MTLSize::new(1, rows.into(), 1), MTLSize::new(256, 1, 1));
+            Ok(())
+        })?;
+        let words = read_u32_buffer(&out, len)?;
+        if trace.is_none() {
+            assert!(words.iter().all(|&x| f32::from_bits(x).is_finite()));
+        }
+        Ok(words)
+    }
+}
+
 fn prefill(ex: &MetalExecutor, window: Option<u32>) -> Result<()> {
-    let (short, mid, long) = if window.is_some() {
-        (
-            &ex.windowed_attention_prefill_f32,
-            &ex.windowed_attention_prefill_mid_f32,
-            &ex.windowed_attention_prefill_long_f32,
-        )
-    } else {
-        (
-            &ex.causal_attention_prefill_f32,
-            &ex.causal_attention_prefill_mid_f32,
-            &ex.causal_attention_prefill_long_f32,
-        )
-    };
     for (d, scale) in [
         (128, [f32::from_bits(0x3db5_04f3), 1.0]),
         (128, [0.0; 2]),
@@ -94,44 +144,24 @@ fn prefill(ex: &MetalExecutor, window: Option<u32>) -> Result<()> {
         // Repeat the pair with the first key evicted by a two-key window.
         q[2 * d] = 1.0;
         k[2 * d] = 2048.0;
-        let q = ex.buffer_from_slice(&q, "sibling_q")?;
-        let k = ex.buffer_from_slice(&k, "sibling_k")?;
-        let v = ex.buffer_from_slice(&v, "sibling_v")?;
+        let input = Prefill {
+            ex,
+            qkv: [
+                ex.buffer_from_slice(&q, "sibling_q")?,
+                ex.buffer_from_slice(&k, "sibling_k")?,
+                ex.buffer_from_slice(&v, "sibling_v")?,
+            ],
+            d,
+            window,
+            scale,
+        };
+        let [short, mid, long] = input.pipelines();
         let run = |pipeline: &ComputePipelineState,
                    seq: u32,
                    trace: Option<&Buffer>|
          -> Result<Vec<u32>> {
-            // Only dispatch the common prefix. This exercises the length guards
-            // without a quadratic 2049-row fallback on the virtual CI GPU.
-            let rows = seq.min(3);
-            let len = rows as usize * d;
-            let out = ex.buffer_from_slice(&vec![f32::NAN; len], "sibling_attention")?;
-            rows_exact_cb(ex, |enc| {
-                enc.set_compute_pipeline_state(pipeline);
-                enc.set_buffer(0, Some(&q), 0);
-                enc.set_buffer(1, Some(&k), 0);
-                enc.set_buffer(2, Some(&v), 0);
-                enc.set_buffer(3, Some(&out), 0);
-                let dims = [seq, 1, 1, d as u32, window.unwrap_or(seq)];
-                set_u32_bytes(
-                    enc,
-                    4,
-                    &dims[..if window.is_some() { 5 } else { 4 }],
-                    "dims",
-                )?;
-                set_f32_bytes(enc, 5, &scale, "scale")?;
-                if let Some(trace) = trace {
-                    enc.set_buffer(6, Some(trace), 0);
-                }
-                enc.dispatch_thread_groups(
-                    MTLSize::new(1, rows.into(), 1),
-                    MTLSize::new(256, 1, 1),
-                );
-                Ok(())
-            })?;
-            let words = read_u32_buffer(&out, len)?;
+            let words = input.run(pipeline, seq, seq.min(3), trace)?;
             if trace.is_none() {
-                assert!(words.iter().all(|&x| f32::from_bits(x).is_finite()));
                 assert!((0.5..0.6).contains(&f32::from_bits(words[d])));
             }
             Ok(words)
@@ -174,6 +204,63 @@ fn windowed_prefill_scores() -> Result<()> {
         prefill(ex, Some(2))?;
         prefill(ex, Some(2049))
     })
+}
+
+// Exercise the entire dot tree and the ordered sum of weighted V rows.
+// The same buffers feed both pipelines. Neither can see the extra key at
+// 2048, and a 31-key window evicts its first key at query position 31.
+fn dense_prefill(d: usize, window: Option<u32>) -> Result<()> {
+    const ROWS: u32 = 64;
+    both_modes(|ex| {
+        let mut rng = crate::DeterministicSampler::new(0x5eed_2049);
+        let mut random = |name| {
+            let values: Vec<_> = (0..2049 * d)
+                .map(|_| 2.0 * rng.next_unit_f32() - 1.0)
+                .collect();
+            ex.buffer_from_slice(&values, name)
+        };
+        let input = Prefill {
+            ex,
+            qkv: [random("dense_q")?, random("dense_k")?, random("dense_v")?],
+            d,
+            window,
+            scale: [0.0; 2], // Use the kernels' default rsqrt(d).
+        };
+        let [_, mid, long] = input.pipelines();
+        let stored = input.run(mid, 2048, ROWS, None)?;
+        let recomputed = input.run(long, 2049, ROWS, None)?;
+        for pos in 0..ROWS as usize {
+            let row = pos * d..(pos + 1) * d;
+            let reference = &stored[row.clone()];
+            assert!(reference.iter().any(|&x| f32::from_bits(x) != 0.0));
+            same(&format!("mid/long pos={pos}"), reference, &recomputed[row])?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "synthetic Metal dense causal prefill d128"]
+fn causal_prefill_dense_d128() -> Result<()> {
+    dense_prefill(128, None)
+}
+
+#[test]
+#[ignore = "synthetic Metal dense causal prefill d256"]
+fn causal_prefill_dense_d256() -> Result<()> {
+    dense_prefill(256, None)
+}
+
+#[test]
+#[ignore = "synthetic Metal dense windowed prefill d128"]
+fn windowed_prefill_dense_d128() -> Result<()> {
+    dense_prefill(128, Some(31))
+}
+
+#[test]
+#[ignore = "synthetic Metal dense windowed prefill d256"]
+fn windowed_prefill_dense_d256() -> Result<()> {
+    dense_prefill(256, Some(31))
 }
 
 // Include 3.0 and adjacent words so a small change in fast::exp(-0.42)
