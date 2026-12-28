@@ -14,6 +14,9 @@ the noise recalibrated on the long prompt, top-1 fails at 4100. This does not
 show a defect specific to resident and does not justify relaxing the top-1
 guard.
 
+The [shared Metal operation tests](gemma-ops.md) track bit identity
+against a frozen engine separately from this numerical gate.
+
 On the maintainer's decision, `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4` is
 **ON by default up to 4100 tokens inclusive**, chat envelope included;
 **beyond that, dispatch uses per-op**. The `=0` kill-switch restores per-op at
