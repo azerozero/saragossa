@@ -158,7 +158,8 @@ fn gemma4_long_prefill_reference_logits() -> crate::golden::external::TestResult
 fn capture_long_logits(reference: bool) -> crate::golden::external::TestResult {
     use std::io::Write;
 
-    let dest = std::env::var_os("SARAGOSSA_TEST_PREFILL_LOGITS").ok_or("missing logits path")?;
+    let dest = crate::runtime_flags::env_var_os_exact("SARAGOSSA_TEST_PREFILL_LOGITS")
+        .ok_or("missing logits path")?;
     assert!(crate::runtime_flags::metal_flags::metal_fast_math_enabled());
     let (model, prompt) = model_and_prompt(3000 - 13)?;
     assert_eq!(prompt.len(), 3000, "including the chat envelope");
