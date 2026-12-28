@@ -69,19 +69,37 @@ stay on the CPU; the GPU campaign above is not rerun.
 For a cold, single-block text prefill of 2049–4100 tokens, the 26B-A4B
 model's 25 sliding layers have a 1024-token window and use
 `windowed_attention_prefill_long_f32` at d256. Its five global layers use
-the unchanged d512 kernel. The [rounding change](greedy-identity.md#long-prefill-rounding-on-metal)
-can affect default fast math. A unit score scale can mask the difference
-seen with a non-exact d128 scale.
+the unchanged d512 kernel.
 
-The ignored `gemma4_long_prefill_logits` test uses ordinary AR dispatch
-with a 3000-token chat prompt. It requires zero reused tokens, checks both
-dispatch counts and saves the full final-row logits. Set `SARAGOSSA_GEMMA4_DIR`
+The ignored `gemma4_long_prefill_logits` test checks routing and measures
+drift. Gemma 4 uses `scale = 1.0`, so scaling a finite dot is exact. The
+normalized weight still rounds before the V multiply when materialized.
+The [two-key d128 witness](greedy-identity.md#long-prefill-rounding-on-metal)
+uses a non-exact scale to isolate score rounding.
+
+On the final row of the 3000-token prompt, main (`8859d7f3`) and the
+threadgroup implementation (B) both predicted token 2003. Their maximum
+absolute logit difference was 0.379703 and KL(main ‖ B) was 0.00116276
+nats. KL(reference ‖ main) was 0.033 nats and KL(reference ‖ B) was
+0.043 nats. The reference divergences were roughly 30× the divergence
+between kernels. This single row cannot rank main and B for accuracy.
+
+The Gemma test uses ordinary AR dispatch with the same chat prompt.
+It requires zero reused tokens, checks both dispatch counts and saves
+the full final-row logits. Set `SARAGOSSA_GEMMA4_DIR`
 to the 4-bit checkpoint and `SARAGOSSA_TEST_PREFILL_LOGITS` to a new file
 per revision (262144 little-endian f32 values). Check that prompt ID hashes
 match. The local comparison flags a maximum absolute logit difference above
 1e-3, full-vocabulary KL(main ‖ candidate) above 1e-8 nats or a next-token
 top-1 change. These single-position checks are separate from the 128-position
 MLX qualification below.
+
+For the same prompt and final position, `gemma4_long_prefill_reference_logits`
+writes a separate file in the same format. It runs per-op f32 CPU attention
+in all layers and rejects either long Metal route. Projections still use
+Metal. Compare full-vocabulary KL(reference ‖ candidate), maximum absolute
+logit difference and top-k set overlap. Differences elsewhere in per-op
+and resident execution can affect this comparison.
 
 The ignored `long_prefill_abba` benchmark directly dispatches one head
 over all 4096 rows for causal and windowed attention at d128 and d256.
