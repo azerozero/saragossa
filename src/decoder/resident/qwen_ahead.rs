@@ -311,6 +311,7 @@ fn check_ahead(model: &CausalDecoder, prompt: &[usize]) -> Result<()> {
     for (enabled, route) in [
         (ops.linear, "qwen_resident"),
         (ops.norm, "qwen_norm"),
+        (ops.scan, "qwen_scan"),
         (ops.moe, "qwen_moe"),
     ] {
         assert_eq!(trace.visited.contains(route), enabled, "{route}");

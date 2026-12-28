@@ -328,6 +328,8 @@ jobs:
                    grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/sections.log"
                  done) ;;
               *::mtp_fixed_depths_match_ar_synthetic)
+                # Run the original non-Qwen fixture in the ordinary suite too.
+                suite+=("$test")
                 # Keep the calibrated two-channel sign fixture in f32.
                 SARAGOSSA_OPS_SHADOW=1 SARAGOSSA_OPS_QWEN_LINEAR=1 SARAGOSSA_OPS_QWEN_NORM=1 \
                   SARAGOSSA_RUST_QWEN_EMBED_BF16=0 run_oracles "$test" ;;

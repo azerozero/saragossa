@@ -307,14 +307,16 @@ fn both_shards_route_the_expected_batches() {
 
 #[test]
 fn qwen_decoder_oracles_have_isolated_ops_flags() {
-    for (test, required) in [
+    for (test, required, extra) in [
         (
             "mtp_fixed_depths_match_ar_synthetic",
             "SARAGOSSA_OPS_SHADOW=1",
+            "SARAGOSSA_RUST_QWEN_EMBED_BF16=0",
         ),
         (
             "qwen_ahead_wrap_stop_and_rejection_synthetic",
             "SARAGOSSA_OPS_QWEN_ENCODE_AHEAD=1",
+            "SARAGOSSA_OPS_QWEN_SCAN=1",
         ),
     ] {
         let arm = GPU_WORKFLOW
@@ -324,6 +326,7 @@ fn qwen_decoder_oracles_have_isolated_ops_flags() {
             .0;
         for flag in [
             required,
+            extra,
             "SARAGOSSA_OPS_QWEN_LINEAR=1",
             "SARAGOSSA_OPS_QWEN_NORM=1",
         ] {
@@ -331,6 +334,9 @@ fn qwen_decoder_oracles_have_isolated_ops_flags() {
                 arm.split_whitespace().any(|word| word == flag),
                 "{test} missing {flag}"
             );
+        }
+        if test == "mtp_fixed_depths_match_ar_synthetic" {
+            assert!(arm.lines().any(|line| line.trim() == r#"suite+=("$test")"#));
         }
         assert!(arm.trim_end().ends_with(r#"run_oracles "$test""#), "{test}");
     }
