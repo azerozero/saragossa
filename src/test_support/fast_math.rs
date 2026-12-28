@@ -70,11 +70,16 @@ const SITES: &[(&str, &[&str])] = &[
     ("src/metal_backend/sparse_tests.rs", &[GLOBAL]),
     ("src/metal_backend/tests/dn_tiles.rs", &[GLOBAL]),
     ("src/metal_backend/tests/kernel_safety.rs", &[GLOBAL]),
+    ("src/metal_backend/tests/long_prefill_bench.rs", &[GLOBAL]),
     ("src/metal_backend/tests/micro.rs", &[GLOBAL]),
     ("src/metal_backend/tests/na_exact.rs", &[PRECISE]),
     ("src/metal_backend/tests/na_gemm_delta.rs", &[GLOBAL; 2]),
     ("src/metal_backend/tests/na_gemm_u8.rs", &[GLOBAL; 2]),
     ("src/metal_backend/tests/rows_exact.rs", &[GLOBAL]),
+    (
+        "src/metal_backend/tests/sibling_arithmetic.rs",
+        &[GLOBAL; 2],
+    ),
     ("src/tts_codec_gpu.rs", &[GLOBAL]),
     ("src/tts_codec_gpu/prefix.rs", &[PRECISE]),
 ];

@@ -136,6 +136,11 @@ jobs:
             metal_backend::shared_rows::identity_tests::private_buffers_have_distinct_identities_and_exclusive_claims
             metal_backend::byte_helpers::tests::shared_rows_transfers_preserve_bits_and_bounds
             metal_backend::tests::native_bf16_file_load_writes_directly_into_storage
+            metal_backend::tests::sibling_arithmetic::causal_prefill_scores
+            metal_backend::tests::sibling_arithmetic::causal_prefill_dense_d128
+            metal_backend::tests::sibling_arithmetic::windowed_prefill_dense_d256
+            metal_backend::tests::sibling_arithmetic::bm32_shared
+            metal_backend::tests::sibling_arithmetic::dense_router_dot
             metal_backend::tests::rows_exact_matmul_formats
             metal_backend::tests::rows_exact_linear_block
             metal_backend::tests::qwen_two_row_linear_precise_synthetic
@@ -229,6 +234,11 @@ jobs:
             metal_backend::shared_rows::identity_tests::liveness_registry_gates_writes_beyond_live_views
             metal_backend::transfer::tests::shared_rows_staging_preserves_bytes_across_chunks
             metal_backend::tests::shared_rows_affine_fill_preserves_values_and_errors
+            metal_backend::tests::sibling_arithmetic::windowed_prefill_scores
+            metal_backend::tests::sibling_arithmetic::windowed_prefill_dense_d128
+            metal_backend::tests::sibling_arithmetic::causal_prefill_dense_d256
+            metal_backend::tests::sibling_arithmetic::u8_down_shared
+            metal_backend::tests::sibling_arithmetic::topk_softcap
             metal_backend::tests::rows_exact_norms_and_prologue
             metal_backend::tests::rows_exact_linear_stages
             metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
@@ -337,6 +347,14 @@ jobs:
                 SARAGOSSA_OPS_QWEN_ENCODE_AHEAD=1 SARAGOSSA_OPS_QWEN_LINEAR=1 \
                   SARAGOSSA_OPS_QWEN_NORM=1 SARAGOSSA_OPS_QWEN_SCAN=1 SARAGOSSA_OPS_QWEN_MOE=1 \
                   run_oracles "$test" ;;
+              metal_backend::tests::sibling_arithmetic::*)
+                # Each oracle builds fresh fast and precise executors. Require
+                # both arms even if libtest accepts an empty selection.
+                log="$RUNNER_TEMP/${test##*::}.log"
+                run_oracles "$test" --nocapture 2>&1 | tee "$log"
+                for mode in fast precise; do
+                  grep -F "sibling $mode ok" "$log"
+                done ;;
               decoder::tests::mtp_bf16_*) bf16+=("$test") ;;
               *::moe_decode_default_bitwise|*::qwen4_decode_defaults_fallback_synthetic)
                 (unset SARAGOSSA_QWEN4_MOE_DECODE RETI_QWEN4_MOE_DECODE

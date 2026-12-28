@@ -24,6 +24,62 @@ compiled function bodies found no change with fast math (the default).
 The synthetic two-row 35B regression compares both outputs and the final
 convolution and SSM states bit for bit against solo decode.
 
+## Long prefill rounding on Metal
+
+The causal and sliding-window f32 fallbacks for head dimensions up to 256
+recompute each score three times. Short and mid store the scaled scores
+and normalized weights. The long kernels use the same dot tree and key
+order. Lane zero publishes the scaled final sum and normalized weight
+through separate threadgroup f32 slots. A barrier separates each store
+from its readers. The next reduction waits for all readers before either
+slot can be overwritten, saving a trailing barrier in each of the first
+two passes. This costs eight extra bytes of threadgroup storage.
+
+On the two-key d128 witness, both long kernels on `8859d7f3` returned
+`0x3f05a737` at word 128 against `0x3f05a74f` for short in both modes
+(24 ULP). Fast AIR showed a separate multiply and subtract. On device the
+first difference was the winning key's shifted score (`0xb6c34000`
+versus zero), consistent with contraction during lowering.
+
+On the 64 dense rows common to all three kernels, main (`8859d7f3`)
+also diverged in the accumulated V output for both masks. Mid and long
+differed at d128 in both math modes and at d256 only in fast mode. At
+d256 the scale is exactly 1/16, so score scaling alone cannot explain
+the difference. The threadgroup implementation (B) matched short and mid
+bit for bit on every sparse and dense case in both modes. Against f64
+attention, mean KL over the dense context coordinates was about 1e-16
+nats for both main and B.
+
+In the [4096-row ABBA benchmark](gemma4-prefill.md#long-windowed-fallback),
+fast-math GPU time changed by the following amounts relative to main.
+
+| Long fallback | d128 | d256 |
+| --- | ---: | ---: |
+| Causal | −2.5% | −3.7% |
+| Windowed | −1.7% | −2.5% |
+
+Separate ablations on main increased time by about 6% for a forced
+thread-local score store and reload alone and 2% for the weight alone.
+These device measurements preceded the explicit ordering of the last
+add and scale in B. Fast AIR shows one f32 add feeding one multiply
+in all three passes of both kernels, with no extra barrier.
+
+For a dense accuracy capture, select one math mode with
+`SARAGOSSA_TEST_SIBLING_MODE` and give each test a new
+`SARAGOSSA_TEST_DENSE_CAPTURE` path. The file contains four row-major
+64 × d arrays in little-endian order, first CPU f64 attention and then
+short, mid and long f32 outputs. They share the original seeded inputs.
+Use absolute error and RMSE on the context vectors. A KL or top-k
+comparison over their coordinates is a diagnostic, not a token metric.
+
+The relevant length is the number of query rows in a single dispatch,
+after chunking and prefix reuse. Above 2048 rows, Qwen3 4B and 235B can
+reach the causal fallback without d128 NAX. Qwen3.5 122B can reach it
+when both d256 NAX and Steel are unavailable. The default online kernels cover Qwen3
+30B, Qwen3.6 35B and Qwen3.8 27B when acceleration is unavailable.
+Flash-Next uses separate attention. [Gemma 4 sliding layers](gemma4-prefill.md#long-windowed-fallback)
+reach the windowed fallback directly.
+
 ## Current limits
 
 The bf16 qmv kernel with 256-wide blocks (`dense_qmv_rhs_bf16_stage_f32`,

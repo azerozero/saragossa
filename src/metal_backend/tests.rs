@@ -11,10 +11,13 @@ mod dense_bf16;
 mod dn_prefill;
 #[cfg(feature = "devtools")]
 pub(crate) mod dn_tiles;
+#[cfg(feature = "devtools")]
+mod long_prefill_bench;
 mod micro;
 mod moe_decode_fast;
 mod moe_segments;
 mod qwen_ops;
+mod sibling_arithmetic;
 
 pub(crate) fn folded_weights(ex: &MetalExecutor) -> Result<MetalMoeSharedWeights> {
     moe_segments::with_shared_u8(ex, moe_segments::weights(ex)?)

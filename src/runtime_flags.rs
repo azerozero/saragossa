@@ -2896,8 +2896,9 @@ pub(super) fn prefill_chunk_size() -> usize {
 /// at 6.3k/8.8k tokens; 30B one near-tie at ~4k — margin 0.0084 vs 0.46, equivalent
 /// text — identical ids at 9.2k). Measured gain: 27B @8k 48→268 tok/s
 /// (×5.6), 30B @9k real 13→306 (×23); the 32k regime becomes usable.
-/// Kill-switch: `SARAGOSSA_RUST_PREFILL_ATTN_BATCH_LONG=0` (byte-identical
-/// long fallback).
+/// With `SARAGOSSA_RUST_PREFILL_ATTN_BATCH_LONG=0`, the three-pass long
+/// fallback matched short and mid bit for bit on the tested rows in both
+/// fast and precise math modes.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_attn_batch_long_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();

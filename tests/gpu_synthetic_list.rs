@@ -153,6 +153,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("affine_offsets_fast_kernels_bit_exact", "na"),
     ("affine_offsets_natural_selection_and_standalone", "na"),
     ("qwen4_qsa_onepass_oracle", "family10"),
+    ("long_prefill_abba", "bench"),
     ("moe_gather_overlap_cost_bench", "bench"),
     ("na_exact_error_and_cost", "bench"),
     ("qwen4_qsa_onepass_32k_microbench", "bench"),
