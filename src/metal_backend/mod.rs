@@ -304,6 +304,7 @@ fn affine_biases_offset(weight: &AffineQuantizedTensor) -> Result<NSUInteger> {
     )
 )]
 pub struct MetalExecutor {
+    pub(crate) qwen_ops: crate::runtime_flags::QwenOps,
     kernel_profile: crate::KernelProfile,
     rope_frequencies: rope::RopeFrequencyCache,
     device: Device,
