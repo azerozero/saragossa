@@ -109,6 +109,15 @@ impl MetalExecutor {
             hidden,
             eps,
         )?;
+        #[cfg(test)]
+        ops::shadow::save(
+            self,
+            encoder,
+            &[
+                ("dense branch", dense_out, hidden_len),
+                ("expert branch", moe_out, hidden_len),
+            ],
+        )?;
         self.encode_add_scaled(encoder, owned, dense_out, moe_out, ffn_out, 1.0, hidden_len)?;
         self.encode_rms_norm_rows(
             encoder,

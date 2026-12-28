@@ -87,6 +87,8 @@ mod flint_oracle_tests;
 pub(crate) fn resident_decode_steps_for_test() -> usize {
     resident::RESIDENT_DECODE_STEPS.with(std::cell::Cell::get)
 }
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+mod gemma_ops;
 #[cfg(test)]
 mod layer_plan_tests;
 #[cfg(all(test, gpu_metal, feature = "devtools"))]

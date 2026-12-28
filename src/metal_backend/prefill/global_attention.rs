@@ -47,6 +47,10 @@ impl MetalExecutor {
                     ..
                 },
             ) => {
+                #[cfg(test)]
+                if spec.value_norm {
+                    ops::shadow::layer(layer_index);
+                }
                 let kv_chunk_len = checked_len(spec.seq, *kv_dim, "resident kv morceau")?;
                 // Buffer row where the chunk is written: the absolute position
                 // (RoPE, causality) stays `chunk.start`. A bounded layer that
@@ -183,6 +187,14 @@ impl MetalExecutor {
                         chunk.start,
                         rope_positions,
                     )?;
+                    #[cfg(test)]
+                    if spec.value_norm && !kv_only {
+                        ops::shadow::save(self, encoder, &[
+                            ("rotated Q", &q_rope_buffer, spec.seq * q_dim),
+                            ("rotated K", &k_rope_buffer, kv_chunk_len),
+                            ("normalized V", &v_buffer, kv_chunk_len),
+                        ])?;
+                    }
                     if *bf16_store {
                         // Same `bfloat(x)` as the NAX or mirror conversion:
                         // K/V read identically.

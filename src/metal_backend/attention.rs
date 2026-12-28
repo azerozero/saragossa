@@ -1501,6 +1501,10 @@ impl MetalExecutor {
             None,
             true,
         )? {
+            #[cfg(test)]
+            if spec.value_norm {
+                trace_dispatch_path("tiled attention", spec.seq, spec.q_heads, spec.head_dim);
+            }
             return Ok(());
         }
         // The short kernel `causal_attention_prefill_f32` stays frozen for seq <=
@@ -1619,6 +1623,31 @@ impl MetalExecutor {
             ),
             MTLSize::new(tg_width, 1, 1),
         );
+        #[cfg(test)]
+        if spec.value_norm {
+            let kernel = [
+                (
+                    &self.causal_attention_prefill_f32,
+                    "causal_attention_prefill_f32",
+                ),
+                (
+                    &self.causal_attention_prefill_mid_f32,
+                    "causal_attention_prefill_mid_f32",
+                ),
+                (
+                    &self.causal_attention_prefill_long_f32,
+                    "causal_attention_prefill_long_f32",
+                ),
+                (
+                    &self.causal_attention_prefill_long_d512_f32,
+                    "causal_attention_prefill_long_d512_f32",
+                ),
+            ]
+            .into_iter()
+            .find(|(p, _)| std::ptr::eq(*p, pipeline))
+            .map_or("batched attention", |(_, name)| name);
+            trace_dispatch_path(kernel, spec.seq, spec.q_heads, spec.head_dim);
+        }
         let long_d512 = std::ptr::eq(pipeline, &self.causal_attention_prefill_long_d512_f32);
         if long_d512 && crate::runtime_flags::trace_prefill_enabled() {
             stderrln!(
@@ -1712,6 +1741,8 @@ impl MetalExecutor {
             MTLSize::new(FULL_ATTN_PREFILL_TG_WIDTH, 1, 1),
         );
         #[cfg(test)]
+        // The long-prefill oracle counts one (sequence, head width, window)
+        // trace per sliding layer. The Gemma replay hashes that same trace.
         if std::ptr::eq(pipeline, &self.windowed_attention_prefill_long_f32) {
             trace_dispatch_path(
                 "windowed_attention_prefill_long_f32",
@@ -1719,6 +1750,13 @@ impl MetalExecutor {
                 spec.head_dim,
                 window,
             );
+        } else if spec.value_norm {
+            let kernel = if std::ptr::eq(pipeline, &self.windowed_attention_prefill_f32) {
+                "windowed_attention_prefill_f32"
+            } else {
+                "windowed_attention_prefill_mid_f32"
+            };
+            trace_dispatch_path(kernel, spec.seq, spec.q_heads, spec.head_dim);
         }
         post_dispatch_barrier(encoder);
         Ok(())

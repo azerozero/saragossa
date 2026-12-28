@@ -58,6 +58,8 @@ impl MetalExecutor {
                 "prefill Gemma dense down outputs {down_dim}, expected {hidden}"
             )));
         }
+        #[cfg(test)]
+        ops::shadow::save(self, encoder, &[("dense down", down, rows * hidden)])?;
         self.encode_rms_norm_rows(
             encoder,
             down,

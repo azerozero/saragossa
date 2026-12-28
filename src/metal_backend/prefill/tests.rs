@@ -1,4 +1,5 @@
 use super::*;
+mod gemma_ops;
 pub(super) use crate::test_support::metal_executor as test_executor;
 
 #[test]
