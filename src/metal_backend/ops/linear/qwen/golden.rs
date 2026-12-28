@@ -15,6 +15,7 @@
 //! No current selector participates in generating these expectations.
 
 use super::*;
+use crate::metal_backend::matmul_select::affine_min_dim;
 use std::collections::BTreeSet;
 
 fn affine_choices(format: &str, layout: LinearLayout) -> Result<[String; 4]> {
@@ -52,14 +53,15 @@ fn affine_choices(format: &str, layout: LinearLayout) -> Result<[String; 4]> {
             |shape, precision, policy, prefer, owned| {
                 assert_eq!(owned.is_some(), matches!(entry, Entry::Owned(_)));
                 assert_eq!(shape.out_dim, n);
-                // No row-exact scope. The control had both tiled u8
-                // pipelines and disabled skinny, NA exact and dequant.
-                shape.select_affine::<false>(
+                // Supply all optional pipelines, including skinny and NA
+                // exact. The real predicates must exclude them on this trace.
+                shape.select_affine_with_pipelines(
                     precision,
                     policy,
                     prefer,
-                    || QMM_NA_U4_DEFAULT_MIN_DIM,
-                    |kernel| kernel == Kernel::QmmNaFusedTiledU8,
+                    owned,
+                    || affine_min_dim(QMM_NA_U4_DEFAULT_MIN_DIM, &[], owned),
+                    |_| true,
                 )
             },
         );
@@ -67,8 +69,40 @@ fn affine_choices(format: &str, layout: LinearLayout) -> Result<[String; 4]> {
     }))
 }
 
+// Runtime settings are cached for the process. A fresh libtest child
+// exercises the real predicates without inheriting overrides or changing
+// other tests' environment. Fail on a stale test filter as well.
+fn isolated(profile: &str, qmm8: bool) -> bool {
+    const CHILD: &str = "OPS7_GOLDEN_CHILD";
+    if crate::runtime_flags::env_var_exact(CHILD).as_deref() == Some(profile) {
+        ops::shadow::qwen_witness_policy().expect("invariant: isolated golden policy");
+        return true;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("invariant: libtest thread name");
+    let output =
+        std::process::Command::new(std::env::current_exe().expect("invariant: libtest executable"))
+            .args(["--exact", name, "--nocapture"])
+            .env_clear()
+            .env(CHILD, profile)
+            .env("OPS7_PROFILE", profile)
+            .env("SARAGOSSA_RUST_QMM8", if qmm8 { "1" } else { "0" })
+            .output()
+            .expect("invariant: launch isolated libtest");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+        "{name}: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[test]
 fn historical_projection_choices_without_device() -> Result<()> {
+    if !isolated("exact", false) {
+        return Ok(());
+    }
     let mut cases = BTreeSet::new();
     for line in include_str!("3abdd4f7.txt")
         .lines()
@@ -125,6 +159,9 @@ fn historical_projection_choices_without_device() -> Result<()> {
 
 #[test]
 fn historical_bf16_prefill_floor_without_device() {
+    if !isolated("default", false) {
+        return;
+    }
     // Additional boundary cases from 3abdd4f7 matmul.rs (the captured
     // N=64 never opens x1). Default GEMM settings, scoped dense prefill.
     for (scope, m, k, n, x1) in [
@@ -139,4 +176,47 @@ fn historical_bf16_prefill_floor_without_device() {
         assert_eq!(bf16_x1(Some(&()), layout).is_some(), x1, "{layout:?}");
         assert!(bf16_x1::<()>(None, layout).is_none());
     }
+}
+
+#[test]
+fn historical_affine_capability_boundaries_without_device() -> Result<()> {
+    if !isolated("default", true) {
+        return Ok(());
+    }
+    // Positive controls for the same predicates that decline in exact.
+    let u4 = AffinePrecision {
+        bits: 4,
+        group_size: 64,
+    };
+    let choose = |m, k, n, floor| {
+        LinearLayout::rhs_t(m, k, n).select_affine_with_pipelines(
+            u4,
+            LinearPolicy::Fast,
+            false,
+            None,
+            || floor,
+            |_| true,
+        )
+    };
+    let floor = QMM_NA_U4_DEFAULT_MIN_DIM;
+    assert_eq!(floor, 2048);
+    assert_eq!(choose(7, 512, 64, floor), Kernel::Skinny);
+    assert_eq!(choose(17, 512, 64, floor), Kernel::Skinny);
+    with_qmm_skinny_min_batch_override(usize::MAX, || {
+        assert_eq!(choose(17, 512, 64, floor), Kernel::Qmm8);
+    });
+    with_na_exact_variant(Some('b'), || {
+        assert_eq!(choose(31, 512, 64, floor), Kernel::Skinny);
+        assert_eq!(choose(32, 512, 64, floor), Kernel::QmmNaExact);
+    });
+    assert_eq!(choose(32, 2048, 1984, floor), Kernel::FastQmvU4);
+    assert_eq!(choose(32, 1536, 2048, floor), Kernel::FastQmvU4);
+    assert_eq!(choose(32, 2048, 2048, floor), Kernel::QmmNaFusedTiledU4);
+    let w = crate::metal_backend::tests::test_affine_random_u4(64, 512, 21)?;
+    let registered = [w.weight_id()];
+    assert_eq!(affine_min_dim(floor, &registered, None), floor);
+    assert_eq!(affine_min_dim(floor, &[], Some(&w)), floor);
+    assert_eq!(affine_min_dim(floor, &registered, Some(&w)), 0);
+    assert_eq!(choose(32, 512, 64, 0), Kernel::QmmNaFusedTiledU4);
+    Ok(())
 }

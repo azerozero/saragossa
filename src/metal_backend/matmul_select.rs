@@ -137,30 +137,10 @@ impl MetalExecutor {
         }
     }
 
-    /// NA u4 GEMM floor for `weight`: zero for a weight opened by
-    /// [`Self::allow_qmm_na_u4_x3_weight`], otherwise the executor floor.
-    /// The test override wins over both.
-    #[inline]
-    fn qmm_na_u4_min_dim_for(&self, weight: &AffineQuantizedTensor) -> usize {
-        #[cfg(test)]
-        if let Some(min_dim) = super::flags::qmm_na_u4_min_dim_test_override() {
-            return min_dim;
-        }
-        if self.qmm_na_u4_x3_weights.contains(&weight.weight_id()) {
-            0
-        } else {
-            self.qmm_na_u4_min_dim
-        }
-    }
-
     /// Effective NA u4 GEMM floor (test override included).
     #[inline]
     pub(super) fn qmm_na_u4_min_dim(&self) -> usize {
-        #[cfg(test)]
-        if let Some(min_dim) = super::flags::qmm_na_u4_min_dim_test_override() {
-            return min_dim;
-        }
-        self.qmm_na_u4_min_dim
+        affine_min_dim(self.qmm_na_u4_min_dim, &self.qmm_na_u4_x3_weights, None)
     }
 
     #[inline]
@@ -223,23 +203,76 @@ impl MetalExecutor {
         if let Some(kernel) = OFFSET_TEST_KERNEL.with(Cell::get) {
             return kernel;
         }
-        let LinearLayout {
+        let AffinePrecision { group_size, bits } = precision;
+        layout.select_affine_with_pipelines(
+            precision,
+            policy,
+            prefer_fast_affine,
+            owned,
+            || affine_min_dim(self.qmm_na_u4_min_dim, &self.qmm_na_u4_x3_weights, owned),
+            |kernel| {
+                use AffineMatmulKernel::*;
+                match kernel {
+                    QmmNaExact => self.na_gemm_coop_qb_tiled.is_some(),
+                    Skinny => self.qmm_skinny_available(bits),
+                    QmmNaFusedTiledU4 => self.qmm_na_fused_tiled_u4_available(group_size),
+                    QmmNaFusedTiledU4Align64 => {
+                        self.qmm_na_fused_tiled_u4_align64_available(group_size)
+                    }
+                    QmmNaFusedTiledUb => self.qmm_na_fused_tiled_ub_pipeline(bits).is_some(),
+                    QmmNaFusedTiledU8 => self.qmm_na_fused_tiled_available(group_size),
+                    QmmNaU8Gs128 => self.na_gemm_coop_qb_gs128.is_some(),
+                    QmmNaDequant => self.na_gemm_bf16.is_some(),
+                    _ => false,
+                }
+            },
+        )
+    }
+}
+
+/// Only a registered owned weight can go below the executor floor.
+/// A test override takes precedence over both.
+#[inline]
+pub(super) fn affine_min_dim(
+    floor: usize,
+    registered: &[u64],
+    owned: Option<&AffineQuantizedTensor>,
+) -> usize {
+    #[cfg(test)]
+    if let Some(min_dim) = super::flags::qmm_na_u4_min_dim_test_override() {
+        return min_dim;
+    }
+    if owned.is_some_and(|w| registered.contains(&w.weight_id())) {
+        0
+    } else {
+        floor
+    }
+}
+
+impl LinearLayout {
+    /// Only pipeline presence needs a device. Keep the same lazy flag,
+    /// shape and weight checks for the CPU replay and the executor.
+    #[inline]
+    pub(super) fn select_affine_with_pipelines(
+        self,
+        precision: AffinePrecision,
+        policy: LinearPolicy,
+        prefer_fast_affine: bool,
+        owned: Option<&AffineQuantizedTensor>,
+        min_dim: impl FnOnce() -> usize,
+        has_pipeline: impl Fn(AffineMatmulKernel) -> bool,
+    ) -> AffineMatmulKernel {
+        let Self {
             rows,
             in_dim,
             out_dim,
-        } = layout;
+        } = self;
         let AffinePrecision { group_size, bits } = precision;
-        let min_dim = || {
-            owned.map_or_else(
-                || self.qmm_na_u4_min_dim(),
-                |w| self.qmm_na_u4_min_dim_for(w),
-            )
-        };
-        layout.select_affine::<false>(precision, policy, prefer_fast_affine, min_dim, |kernel| {
+        self.select_affine::<false>(precision, policy, prefer_fast_affine, min_dim, |kernel| {
             use AffineMatmulKernel::*;
             match kernel {
                 QmmNaExact => {
-                    self.na_gemm_coop_qb_tiled.is_some()
+                    has_pipeline(kernel)
                         && match owned {
                             Some(w) => super::na_exact::can_use_na_exact(rows, in_dim, w),
                             None => super::na_exact::can_use_na_exact_buffers(
@@ -247,28 +280,18 @@ impl MetalExecutor {
                             ),
                         }
                 }
-                Skinny => self.qmm_skinny_available(bits),
-                // The diagnostic qmm8 switch historically checks row-exact
-                // independently of strict verification.
+                // The diagnostic qmm8 switch checks row-exact independently
+                // of strict verification. Its pipeline is mandatory.
                 Qmm8 => qmm8_enabled() && (policy == LinearPolicy::Fast || !row_exact_scope()),
-                QmmNaFusedTiledU4 => self.qmm_na_fused_tiled_u4_available(group_size),
-                QmmNaFusedTiledU4Align64 => {
-                    self.qmm_na_fused_tiled_u4_align64_available(group_size)
-                }
-                QmmNaFusedTiledUb => self.qmm_na_fused_tiled_ub_pipeline(bits).is_some(),
-                QmmNaFusedTiledU8 => self.qmm_na_fused_tiled_available(group_size),
-                QmmNaU8Gs128 => self.na_gemm_coop_qb_gs128.is_some(),
                 QmmNaDequant => {
-                    self.na_gemm_bf16.is_some()
+                    has_pipeline(kernel)
                         && owned.is_some_and(|w| can_use_qmm_na_dequant(rows, in_dim, w))
                 }
-                _ => false,
+                _ => has_pipeline(kernel),
             }
         })
     }
-}
 
-impl LinearLayout {
     /// Device-independent precedence. Standalone projections have no
     /// optional pipelines and do not support the additional QMV variants.
     #[inline]
