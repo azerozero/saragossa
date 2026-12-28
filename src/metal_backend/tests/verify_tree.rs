@@ -33,9 +33,10 @@ fn gather_rows(data: &[f32], cols: usize, rows: &[usize]) -> Vec<f32> {
 /// state stays intact after the tree scan.
 #[test]
 fn linear_attn_tree_kernels_match_chain_per_path() -> Result<()> {
-    let Some(executor) = test_executor()? else {
+    let Some(mut executor) = test_executor()? else {
         return Ok(());
     };
+    executor.qwen_ops = crate::runtime_flags::QwenOps::resolve();
     let spec = LinearAttentionStepSpec {
         num_key_heads: 2,
         num_value_heads: 4,
