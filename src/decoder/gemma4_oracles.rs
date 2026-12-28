@@ -136,6 +136,53 @@ fn model_and_prompt(tokens: usize) -> Result<(CausalDecoder, Vec<usize>)> {
     Ok((model, prompt))
 }
 
+/// Capture the next-token distribution through ordinary cold AR dispatch.
+/// A successful load or a long d512 trace alone cannot witness sliding attention.
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "local Gemma 4 26B-A4B long prefill, run under the GPU lock"]
+fn gemma4_long_prefill_logits() -> crate::golden::external::TestResult {
+    use std::io::Write;
+
+    let dest = std::env::var_os("SARAGOSSA_TEST_PREFILL_LOGITS").ok_or("missing logits path")?;
+    assert!(crate::runtime_flags::metal_flags::metal_fast_math_enabled());
+    let (model, prompt) = model_and_prompt(3000 - 13)?;
+    assert_eq!(prompt.len(), 3000, "including the chat envelope");
+    let mut logits = Vec::new();
+    crate::MetalExecutor::take_long_d512_dispatches_for_test();
+    let paths = crate::metal_backend::capture_dispatch_paths(|| {
+        let (_, state, reused) = model.prefill_cache_state_reused(&prompt)?;
+        assert_eq!(reused, 0);
+        logits = model.logits_from_final_state(&state)?.data().to_vec();
+        Ok(())
+    })?;
+    let sliding: Vec<_> = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with("windowed_attention_prefill_long_f32 "))
+        .collect();
+    let global = crate::MetalExecutor::take_long_d512_dispatches_for_test();
+    assert_eq!(
+        sliding,
+        ["windowed_attention_prefill_long_f32 M=3000 N=256 K=1024"; 25]
+    );
+    assert_eq!(global, [(3000, 512); 5]);
+    eprintln!("prefill route {} calls={}", sliding[0], sliding.len());
+    eprintln!("prefill route causal_attention_prefill_long_d512_f32 seq=3000 d=512 calls=5");
+    assert_eq!(logits.len(), 262_144);
+    assert!(logits.iter().all(|x| x.is_finite()));
+    let bytes: Vec<_> = logits.into_iter().flat_map(f32::to_le_bytes).collect();
+    std::fs::File::create_new(dest)?.write_all(&bytes)?;
+    eprintln!(
+        "prefill witness fast rows={} reused=0 sliding={} global={} ids={}",
+        prompt.len(),
+        sliding.len(),
+        global.len(),
+        crate::test_support::abba::prompt_hash(&prompt)
+    );
+    Ok(())
+}
+
 fn resident_tokens(
     model: &CausalDecoder,
     mut cache: CausalDecoderCache,

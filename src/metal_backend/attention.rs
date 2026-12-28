@@ -1711,6 +1711,15 @@ impl MetalExecutor {
             ),
             MTLSize::new(FULL_ATTN_PREFILL_TG_WIDTH, 1, 1),
         );
+        #[cfg(test)]
+        if std::ptr::eq(pipeline, &self.windowed_attention_prefill_long_f32) {
+            trace_dispatch_path(
+                "windowed_attention_prefill_long_f32",
+                spec.seq,
+                spec.head_dim,
+                window,
+            );
+        }
         post_dispatch_barrier(encoder);
         Ok(())
     }

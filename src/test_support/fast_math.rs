@@ -70,6 +70,7 @@ const SITES: &[(&str, &[&str])] = &[
     ("src/metal_backend/sparse_tests.rs", &[GLOBAL]),
     ("src/metal_backend/tests/dn_tiles.rs", &[GLOBAL]),
     ("src/metal_backend/tests/kernel_safety.rs", &[GLOBAL]),
+    ("src/metal_backend/tests/long_prefill_bench.rs", &[GLOBAL]),
     ("src/metal_backend/tests/micro.rs", &[GLOBAL]),
     ("src/metal_backend/tests/na_exact.rs", &[PRECISE]),
     ("src/metal_backend/tests/na_gemm_delta.rs", &[GLOBAL; 2]),
