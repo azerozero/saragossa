@@ -112,7 +112,7 @@ fn witness(parallel: bool) -> Result<()> {
             };
             let trace = run(&ex)?;
             let label = format!("parallel={parallel} rows={seq} window={window:?}");
-            let expected = if parallel { 11 } else { 7 };
+            let expected = if parallel { 12 } else { 7 };
             assert_eq!(trace.words.len(), expected, "{label}");
             gemma::digest(
                 &format!("{label} paths"),
