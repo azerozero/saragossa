@@ -2,10 +2,36 @@
 //! different V projection must be ignored when a global layer shares raw K.
 use super::*;
 use crate::metal_backend::ops::shadow::{self, gemma};
+use crate::runtime_flags::{self as flags, GemmaOps};
+
+fn check_routes(trace: &shadow::Capture<Vec<String>>, ops: GemmaOps, masked: bool) {
+    for (name, enabled) in [
+        ("gemma_dense", ops.linear),
+        ("gemma_norm", ops.norm),
+        ("gemma_rotary", ops.norm),
+        ("gemma_value", ops.norm),
+        ("gemma_window", ops.window && masked),
+        ("gemma_causal", ops.window && !masked),
+    ] {
+        assert_eq!(trace.visited.contains(name), enabled, "{name} {ops:?}");
+    }
+    let kernel = if masked {
+        "windowed_attention_prefill"
+    } else {
+        "causal_attention_prefill"
+    };
+    assert!(
+        trace.output.iter().any(|path| path.starts_with(kernel)),
+        "missing {kernel}"
+    );
+}
 
 fn witness(parallel: bool) -> Result<()> {
     gemma::policy()?;
-    let ex = MetalExecutor::new()?;
+    let mut ex = MetalExecutor::new()?;
+    let selected = GemmaOps::resolve();
+    // CI needs no process flags. Private replays can also isolate one arm.
+    let compare = flags::ops_shadow() || flags::env_var_exact("OPS8_PROFILE").is_none();
     const H: usize = 16;
     const EPS: f32 = 1e-6;
     let input_norm = deterministic_norm(H, 11)?;
@@ -110,7 +136,10 @@ fn witness(parallel: bool) -> Result<()> {
                     Ok(paths)
                 })
             };
+            ex.gemma_ops = selected;
             let trace = run(&ex)?;
+            let masked = window.is_some_and(|size| size < seq);
+            check_routes(&trace, selected, masked);
             let label = format!("parallel={parallel} rows={seq} window={window:?}");
             let expected = if parallel { 12 } else { 7 };
             assert_eq!(trace.words.len(), expected, "{label}");
@@ -122,6 +151,38 @@ fn witness(parallel: bool) -> Result<()> {
                 gemma::digest(&format!("{label} {name}"), words);
             }
             eprintln!("ops8-path {label} {:?}", trace.visited);
+            if compare {
+                // A new prefill owns fresh KV and the exact same input every time.
+                for [linear, norm, window] in [
+                    [false; 3],
+                    [true, false, false],
+                    [false, true, false],
+                    [false, false, true],
+                    [true; 3],
+                ] {
+                    let ops = GemmaOps {
+                        linear,
+                        norm,
+                        window,
+                    };
+                    if ops == selected {
+                        continue;
+                    }
+                    ex.gemma_ops = ops;
+                    let other = run(&ex)?;
+                    check_routes(&other, ops, masked);
+                    assert_eq!(trace.output, other.output, "{label} {ops:?} dispatch");
+                    assert_eq!(trace.words.len(), other.words.len());
+                    for ((key, a), (other_key, b)) in trace.words.iter().zip(&other.words) {
+                        assert_eq!(key, other_key);
+                        assert_eq!(a.len(), b.len());
+                        if let Some(i) = a.iter().zip(b).position(|(a, b)| a != b) {
+                            assert_eq!(a[i], b[i], "{label} {ops:?} {key}[{i}]");
+                        }
+                    }
+                }
+                eprintln!("ops8-shadow {label} ok");
+            }
         }
     }
     Ok(())

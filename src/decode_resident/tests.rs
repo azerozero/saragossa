@@ -752,7 +752,8 @@ fn run_gemma_dense_tail_case(case: GemmaTailCase) -> Result<()> {
     let Some(mut state) = try_state()? else {
         return Ok(());
     };
-    let executor = MetalExecutor::new()?;
+    let mut executor = MetalExecutor::new()?;
+    executor.gemma_ops = crate::runtime_flags::GemmaOps::resolve();
     let eps = 1.0e-6_f32;
     let hidden_data: Vec<f32> = (0..case.rows * case.hidden)
         .map(|idx| gemma_tail_value(case.seed, idx, 0.7) * case.embed_scale)
@@ -994,7 +995,8 @@ fn gemma_parallel_tail_decode_resident_matches_cpu() -> Result<()> {
     const EPS: f32 = 1.0e-6;
     const LAYER_SCALE: f32 = 0.93;
 
-    let executor = MetalExecutor::new()?;
+    let mut executor = MetalExecutor::new()?;
+    executor.gemma_ops = crate::runtime_flags::GemmaOps::resolve();
     let hidden = crate::Tensor::row(vec![0.8, -0.4, 0.3, -0.2])?;
     let pre_ffn = gemma_tail_norm(HIDDEN, 311)?;
     let post_ffn_1 = gemma_tail_norm(HIDDEN, 313)?;

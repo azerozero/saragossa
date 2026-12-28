@@ -254,10 +254,18 @@ fn assert_close(actual: &Tensor, expected: &Tensor, tolerance: f32, label: &str)
     }
 }
 
+fn gemma_executor() -> Result<Option<MetalExecutor>> {
+    let mut executor = test_executor()?;
+    if let Some(ex) = &mut executor {
+        ex.gemma_ops = crate::runtime_flags::GemmaOps::resolve();
+    }
+    Ok(executor)
+}
+
 /// The resident batched Gemma dense tail reproduces its CPU reference row by row.
 #[test]
 fn gemma_dense_tail_prefill_resident_matches_cpu() -> Result<()> {
-    let Some(executor) = test_executor()? else {
+    let Some(executor) = gemma_executor()? else {
         return Ok(());
     };
     const SEQ: usize = 264;
@@ -316,7 +324,7 @@ fn gemma_dense_tail_prefill_resident_matches_cpu() -> Result<()> {
 /// The batched Gemma parallel tail reproduces the five norms and the CPU residual.
 #[test]
 fn gemma_parallel_tail_prefill_resident_matches_cpu() -> Result<()> {
-    let Some(executor) = test_executor()? else {
+    let Some(executor) = gemma_executor()? else {
         return Ok(());
     };
     const SEQ: usize = 264;
@@ -399,7 +407,7 @@ fn gemma_parallel_tail_prefill_resident_matches_cpu() -> Result<()> {
 /// The batched Gemma 4 global attention reproduces the full CPU path.
 #[test]
 fn gemma_global_attention_prefill_matches_cpu() -> Result<()> {
-    let Some(executor) = test_executor()? else {
+    let Some(executor) = gemma_executor()? else {
         return Ok(());
     };
     const SEQ: usize = 264;
@@ -501,7 +509,7 @@ fn gemma_global_attention_prefill_matches_cpu() -> Result<()> {
 /// The Gemma 4 local attention applies a window specific to each query.
 #[test]
 fn gemma_windowed_attention_prefill_matches_cpu() -> Result<()> {
-    let Some(executor) = test_executor()? else {
+    let Some(executor) = gemma_executor()? else {
         return Ok(());
     };
     const SEQ: usize = 544;
@@ -649,7 +657,7 @@ fn gemma_windowed_attention_prefill_matches_cpu() -> Result<()> {
 /// A window covering the sequence reproduces the historical causal exactly.
 #[test]
 fn gemma_windowed_attention_prefill_full_window_is_causal_bit_exact() -> Result<()> {
-    let Some(executor) = test_executor()? else {
+    let Some(executor) = gemma_executor()? else {
         return Ok(());
     };
     const SEQ: usize = 264;
@@ -729,7 +737,7 @@ fn gemma_windowed_attention_prefill_full_window_is_causal_bit_exact() -> Result<
 /// in one block or in chunks; a shorter window keeps its fallback.
 #[test]
 fn gemma_windowed_attention_prefill_nax_chunked_routing() -> Result<()> {
-    let Some(mut executor) = test_executor()? else {
+    let Some(mut executor) = gemma_executor()? else {
         return Ok(());
     };
     const SEQ: usize = 546;
@@ -845,7 +853,7 @@ fn gemma_windowed_attention_prefill_nax_chunked_routing() -> Result<()> {
 /// The Gemma K=V alias ignores any distinct V projection before the cache.
 #[test]
 fn gemma_global_attention_aliases_raw_k_as_v() -> Result<()> {
-    let Some(executor) = test_executor()? else {
+    let Some(executor) = gemma_executor()? else {
         return Ok(());
     };
     const SEQ: usize = 4;

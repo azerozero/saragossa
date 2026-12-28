@@ -66,7 +66,11 @@ fn gemma_replay_real() -> TestResult {
         .parse()?;
     let chunk = replay_prompt(length)?;
     let (prompt, forced) = chunk.split_at(length);
-    let resident = flags::env_var_exact("OPS8_PREFILL").as_deref() == Some("resident");
+    let resident = match flags::env_var_exact("OPS8_PREFILL").as_deref() {
+        Some("resident") => true,
+        Some("per_op") => false,
+        _ => return Err("select resident or per_op for the Gemma witness".into()),
+    };
     let dir = flags::env_var("SARAGOSSA_GEMMA4_DIR").ok_or("missing Gemma 4 checkpoint")?;
     let assets = crate::ModelAssets::load_local(dir)?;
     let ex = crate::MetalExecutor::new()?;
@@ -95,6 +99,28 @@ fn gemma_replay_real() -> TestResult {
     );
     let ((mut cache, hidden), paths) = prefill.output;
     assert_eq!(cache.position, length);
+    let ops = flags::GemmaOps::resolve();
+    if resident {
+        for (site, enabled) in [
+            ("gemma_owned", ops.linear),
+            ("gemma_resident", ops.linear),
+            ("gemma_norm", ops.norm),
+            ("gemma_value", ops.norm),
+            ("gemma_rotary", ops.norm),
+            ("gemma_causal", ops.window),
+            ("gemma_window", ops.window && length > 1024),
+        ] {
+            assert_eq!(prefill.visited.contains(site), enabled, "prefill {site}");
+        }
+    } else {
+        assert!(!prefill.visited.contains("gemma_rotary"));
+        assert!(!prefill.visited.contains("gemma_window"));
+        assert_eq!(
+            prefill.visited.contains("gemma_owned") || prefill.visited.contains("gemma_standalone"),
+            ops.linear,
+            "per-op projections"
+        );
+    }
     eprintln!("ops8-path prefill {:?}", prefill.visited);
     eprintln!(
         "ops8-bit resident={resident} length={length} d512={}",
@@ -130,6 +156,14 @@ fn gemma_replay_real() -> TestResult {
         gemma::digest(&format!("decode {name}"), &words);
     }
     gemma::digest("decode dispatches", decode.output.1.join("\n").as_bytes());
+    for (site, enabled) in [
+        ("gemma_resident", ops.linear),
+        ("gemma_norm", ops.norm),
+        ("gemma_value", ops.norm),
+        ("gemma_decode_window", ops.window),
+    ] {
+        assert_eq!(decode.visited.contains(site), enabled, "decode {site}");
+    }
     eprintln!("ops8-path decode {:?}", decode.visited);
     Ok(())
 }
