@@ -2200,6 +2200,19 @@ impl MetalExecutor {
         out_stride: usize,
         eps: f32,
     ) -> Result<()> {
+        if self.qwen_ops.norm {
+            return ops::norm::qwen::Rms::Rows {
+                offsets: [input_offset, output_offset],
+                stride: out_stride,
+            }
+            .encode(
+                self,
+                encoder,
+                [input_buffer, weight_buffer, output_buffer],
+                [rows, dim],
+                eps,
+            );
+        }
         encoder.bind_pipeline(&self.rms_norm_rows_f32)?;
         encoder.set_buffer(0, Some(input_buffer), input_offset);
         encoder.set_buffer(1, Some(weight_buffer), 0);
@@ -2250,6 +2263,15 @@ impl MetalExecutor {
                 "rms_norm_simd requires dim % 512 == 0, got {dim}"
             )));
         }
+        if self.qwen_ops.norm {
+            return ops::norm::qwen::Rms::Simd { u3: false }.encode(
+                self,
+                encoder,
+                [input_buffer, weight_buffer, output_buffer],
+                [rows, dim],
+                eps,
+            );
+        }
         encoder.bind_pipeline(&self.rms_norm_simd_rows_f32)?;
         encoder.set_buffer(0, Some(input_buffer), 0);
         encoder.set_buffer(1, Some(weight_buffer), 0);
@@ -2291,6 +2313,15 @@ impl MetalExecutor {
                 "rms_norm_simd_u3 requires dim % 256 == 0, got {dim}"
             )));
         }
+        if self.qwen_ops.norm {
+            return ops::norm::qwen::Rms::Simd { u3: true }.encode(
+                self,
+                encoder,
+                [input_buffer, weight_buffer, output_buffer],
+                [rows, dim],
+                eps,
+            );
+        }
         encoder.bind_pipeline(&self.rms_norm_simd_u3_rows_f32)?;
         encoder.set_buffer(0, Some(input_buffer), 0);
         encoder.set_buffer(1, Some(weight_buffer), 0);
@@ -2327,6 +2358,19 @@ impl MetalExecutor {
         dim: usize,
         eps: f32,
     ) -> Result<()> {
+        if self.qwen_ops.norm {
+            return ops::norm::qwen::Rms::Add {
+                right: right_buffer,
+                sum: summed_buffer,
+            }
+            .encode(
+                self,
+                encoder,
+                [left_buffer, weight_buffer, normed_buffer],
+                [rows, dim],
+                eps,
+            );
+        }
         encoder.set_compute_pipeline_state(&self.add_rms_norm_rows_f32);
         encoder.set_buffer(0, Some(left_buffer), 0);
         encoder.set_buffer(1, Some(right_buffer), 0);

@@ -398,13 +398,30 @@ impl MetalExecutor {
             &self.linear_attn_gated_delta_seq_dk128_tg4_f32
         };
         encoder.set_compute_pipeline_state(pipeline);
-        encoder.set_buffer(0, Some(conv_out_buffer), 0);
-        encoder.set_buffer(1, Some(q_norm_buffer), 0);
-        encoder.set_buffer(2, Some(k_norm_buffer), 0);
-        encoder.set_buffer(3, Some(beta_buffer), 0);
-        encoder.set_buffer(4, Some(decay_buffer), 0);
-        encoder.set_buffer(5, Some(ssm_state_buffer), 0);
-        encoder.set_buffer(6, Some(y_buffer), 0);
+        if self.qwen_ops.scan && !spec.l2_qk_sigmoid_gate {
+            ops::scan::qwen::Delta::Sequence(steps).bind(
+                encoder,
+                spec,
+                [
+                    conv_out_buffer,
+                    q_norm_buffer,
+                    k_norm_buffer,
+                    beta_buffer,
+                    decay_buffer,
+                ],
+                ssm_state_buffer,
+                ssm_bf16,
+                y_buffer,
+            )?;
+        } else {
+            encoder.set_buffer(0, Some(conv_out_buffer), 0);
+            encoder.set_buffer(1, Some(q_norm_buffer), 0);
+            encoder.set_buffer(2, Some(k_norm_buffer), 0);
+            encoder.set_buffer(3, Some(beta_buffer), 0);
+            encoder.set_buffer(4, Some(decay_buffer), 0);
+            encoder.set_buffer(5, Some(ssm_state_buffer), 0);
+            encoder.set_buffer(6, Some(y_buffer), 0);
+        }
         set_u32_bytes(encoder, 7, &dims, "linear_attn_seq_delta_dims")?;
         set_u32_bytes(
             encoder,
@@ -484,13 +501,30 @@ impl MetalExecutor {
         ];
         encoder.choice(crate::chrome_trace::paths::Choice::Sequential);
         encoder.bind_pipeline(&self.linear_attn_gated_delta_seq_capture_dk128_tg4_f32)?;
-        encoder.set_buffer(0, Some(conv_out_buffer), 0);
-        encoder.set_buffer(1, Some(q_norm_buffer), 0);
-        encoder.set_buffer(2, Some(k_norm_buffer), 0);
-        encoder.set_buffer(3, Some(beta_buffer), 0);
-        encoder.set_buffer(4, Some(decay_buffer), 0);
-        encoder.set_buffer(5, Some(ssm_state_buffer), 0);
-        encoder.set_buffer(6, Some(y_buffer), 0);
+        if self.qwen_ops.scan && !spec.l2_qk_sigmoid_gate {
+            ops::scan::qwen::Delta::Sequence(steps).bind(
+                encoder,
+                spec,
+                [
+                    conv_out_buffer,
+                    q_norm_buffer,
+                    k_norm_buffer,
+                    beta_buffer,
+                    decay_buffer,
+                ],
+                ssm_state_buffer,
+                false,
+                y_buffer,
+            )?;
+        } else {
+            encoder.set_buffer(0, Some(conv_out_buffer), 0);
+            encoder.set_buffer(1, Some(q_norm_buffer), 0);
+            encoder.set_buffer(2, Some(k_norm_buffer), 0);
+            encoder.set_buffer(3, Some(beta_buffer), 0);
+            encoder.set_buffer(4, Some(decay_buffer), 0);
+            encoder.set_buffer(5, Some(ssm_state_buffer), 0);
+            encoder.set_buffer(6, Some(y_buffer), 0);
+        }
         set_u32_bytes(&encoder, 7, &dims, "linear_attn_seq_delta_dims")?;
         set_u32_bytes(
             &encoder,
@@ -710,6 +744,22 @@ impl MetalExecutor {
         };
         let key_dim = spec.num_key_heads * spec.key_head_dim;
         let conv_dim = 2 * key_dim + spec.num_value_heads * spec.value_head_dim;
+        if self.qwen_ops.scan && !spec.l2_qk_sigmoid_gate {
+            ops::scan::qwen::Delta::Sequence(steps).offsets(
+                spec,
+                [
+                    conv_out_buffer,
+                    q_norm_buffer,
+                    k_norm_buffer,
+                    beta_buffer,
+                    decay_buffer,
+                ],
+                ssm_state_buffer,
+                y_buffer,
+            )?;
+            #[cfg(test)]
+            ops::shadow::visit_rows("qwen_scan_nax", steps);
+        }
         let scan = StatefulScan::new(
             steps,
             [spec.num_value_heads, spec.value_head_dim, spec.key_head_dim],
@@ -1234,16 +1284,6 @@ impl MetalExecutor {
         spec: LinearAttentionStepSpec,
         row: usize,
     ) -> Result<()> {
-        let key_dim = checked_len(spec.num_key_heads, spec.key_head_dim, "delta row key_dim")?;
-        let value_dim = checked_len(
-            spec.num_value_heads,
-            spec.value_head_dim,
-            "delta row value_dim",
-        )?;
-        let conv_offset = byte_offset_f32(row * (2 * key_dim + value_dim), "delta row conv")?;
-        let qk_offset = byte_offset_f32(row * key_dim, "delta row q/k")?;
-        let head_offset = byte_offset_f32(row * spec.num_value_heads, "delta row beta/decay")?;
-        let y_offset = byte_offset_f32(row * value_dim, "delta row y")?;
         let repeat = spec
             .num_value_heads
             .checked_div(spec.num_key_heads)
@@ -1273,13 +1313,40 @@ impl MetalExecutor {
             &self.linear_attn_gated_delta_f32
         };
         encoder.bind_pipeline(pipeline)?;
-        encoder.set_buffer(0, Some(conv_out_buffer), conv_offset);
-        encoder.set_buffer(1, Some(q_norm_buffer), qk_offset);
-        encoder.set_buffer(2, Some(k_norm_buffer), qk_offset);
-        encoder.set_buffer(3, Some(beta_buffer), head_offset);
-        encoder.set_buffer(4, Some(decay_buffer), head_offset);
-        encoder.set_buffer(5, Some(ssm_state_buffer), 0);
-        encoder.set_buffer(6, Some(y_buffer), y_offset);
+        if self.qwen_ops.scan && !spec.l2_qk_sigmoid_gate {
+            ops::scan::qwen::Delta::Row(row).bind(
+                encoder,
+                spec,
+                [
+                    conv_out_buffer,
+                    q_norm_buffer,
+                    k_norm_buffer,
+                    beta_buffer,
+                    decay_buffer,
+                ],
+                ssm_state_buffer,
+                ssm_bf16,
+                y_buffer,
+            )?;
+        } else {
+            let key_dim = checked_len(spec.num_key_heads, spec.key_head_dim, "delta row key_dim")?;
+            let value_dim = checked_len(
+                spec.num_value_heads,
+                spec.value_head_dim,
+                "delta row value_dim",
+            )?;
+            let conv_offset = byte_offset_f32(row * (2 * key_dim + value_dim), "delta row conv")?;
+            let qk_offset = byte_offset_f32(row * key_dim, "delta row q/k")?;
+            let head_offset = byte_offset_f32(row * spec.num_value_heads, "delta row beta/decay")?;
+            let y_offset = byte_offset_f32(row * value_dim, "delta row y")?;
+            encoder.set_buffer(0, Some(conv_out_buffer), conv_offset);
+            encoder.set_buffer(1, Some(q_norm_buffer), qk_offset);
+            encoder.set_buffer(2, Some(k_norm_buffer), qk_offset);
+            encoder.set_buffer(3, Some(beta_buffer), head_offset);
+            encoder.set_buffer(4, Some(decay_buffer), head_offset);
+            encoder.set_buffer(5, Some(ssm_state_buffer), 0);
+            encoder.set_buffer(6, Some(y_buffer), y_offset);
+        }
         set_u32_bytes(&encoder, 7, &dims, "linear_attn_delta_dims")?;
         encoder.profile_dispatch();
         if use_dk128 {
@@ -1344,13 +1411,30 @@ impl MetalExecutor {
             .min(value_head_dim);
         encoder.choice(crate::chrome_trace::paths::Choice::Inverse);
         encoder.bind_pipeline(&self.linear_attn_gated_delta_inv_dk128_tg4_f32)?;
-        encoder.set_buffer(0, Some(conv_out_buffer), 0);
-        encoder.set_buffer(1, Some(q_inv_buffer), 0);
-        encoder.set_buffer(2, Some(k_inv_buffer), 0);
-        encoder.set_buffer(3, Some(beta_buffer), 0);
-        encoder.set_buffer(4, Some(decay_buffer), 0);
-        encoder.set_buffer(5, Some(ssm_state_buffer), 0);
-        encoder.set_buffer(6, Some(y_buffer), 0);
+        if self.qwen_ops.scan && !spec.l2_qk_sigmoid_gate {
+            ops::scan::qwen::Delta::Inverse.bind(
+                encoder,
+                spec,
+                [
+                    conv_out_buffer,
+                    q_inv_buffer,
+                    k_inv_buffer,
+                    beta_buffer,
+                    decay_buffer,
+                ],
+                ssm_state_buffer,
+                false,
+                y_buffer,
+            )?;
+        } else {
+            encoder.set_buffer(0, Some(conv_out_buffer), 0);
+            encoder.set_buffer(1, Some(q_inv_buffer), 0);
+            encoder.set_buffer(2, Some(k_inv_buffer), 0);
+            encoder.set_buffer(3, Some(beta_buffer), 0);
+            encoder.set_buffer(4, Some(decay_buffer), 0);
+            encoder.set_buffer(5, Some(ssm_state_buffer), 0);
+            encoder.set_buffer(6, Some(y_buffer), 0);
+        }
         set_u32_bytes(&encoder, 7, &dims, "linear_attn_inv_delta_dims")?;
         encoder.profile_dispatch();
         encoder.dispatch_threads(
