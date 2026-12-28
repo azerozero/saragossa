@@ -9,7 +9,7 @@ use super::*;
 use crate::oracle::cosine;
 use safetensors::SafeTensors;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Draft agreement prompts: ≥ 1024 generated positions (Fable 4).
 const AGREEMENT_PROMPTS: [&str; 3] = ["T1", "T2", "T7"];
@@ -26,9 +26,30 @@ fn model_dir() -> Option<PathBuf> {
 }
 
 fn sidecar_path(assets: &crate::ModelAssets) -> Result<PathBuf> {
-    assets.mtp.path.clone().ok_or_else(|| {
-        InferError::Config("SARAGOSSA_RUST_MTP_SIDECAR required (official head)".to_string())
-    })
+    // The local trunk can bundle a different head from the G0-G2 fixture.
+    let requested = crate::runtime_flags::env_var_os_exact("SARAGOSSA_RUST_MTP_SIDECAR");
+    explicit_sidecar(requested.map(PathBuf::from), assets.mtp.path.as_deref())
+}
+
+fn explicit_sidecar(requested: Option<PathBuf>, loaded: Option<&Path>) -> Result<PathBuf> {
+    requested
+        .filter(|path| !path.as_os_str().is_empty() && Some(path.as_path()) == loaded)
+        .ok_or_else(|| {
+            InferError::Config(
+                "set SARAGOSSA_RUST_MTP_SIDECAR explicitly to the official head used by the oracle"
+                    .into(),
+            )
+        })
+}
+
+#[test]
+fn moe_oracle_requires_explicit_sidecar_without_device() -> Result<()> {
+    let head = Path::new("official/mtp.safetensors");
+    assert!(explicit_sidecar(None, Some(head)).is_err());
+    assert!(explicit_sidecar(Some(PathBuf::new()), Some(Path::new(""))).is_err());
+    assert!(explicit_sidecar(Some(head.into()), Some(Path::new("mtp.safetensors"))).is_err());
+    assert_eq!(explicit_sidecar(Some(head.into()), Some(head))?, head);
+    Ok(())
 }
 
 fn rms(values: &[f32]) -> f32 {

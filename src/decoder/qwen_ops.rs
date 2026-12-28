@@ -56,6 +56,13 @@ fn qwen_per_op_witness_real() -> Result<()> {
     // Capture only prefill. The head and continuation must not satisfy its route checks.
     let trace = shadow::capture_routes(|| model.prefill_cache_state_reused(&prompt))?;
     eprintln!("ops7-path {:?}", trace.visited);
+    let ops = crate::runtime_flags::QwenOps::resolve();
+    for (enabled, route) in [(ops.linear, "qwen_owned"), (ops.scan, "qwen_scan")] {
+        assert_eq!(trace.visited.contains(route), enabled, "prefill {route}");
+    }
+    if ops == Default::default() {
+        assert!(!trace.visited.iter().any(|name| name.starts_with("qwen_")));
+    }
     let (mut cache, mut hidden, reused) = trace.output;
     assert_eq!(reused, 0);
     assert!(cache.resident.is_none());
