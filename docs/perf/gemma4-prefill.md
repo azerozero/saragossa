@@ -64,6 +64,35 @@ Metal. The test `gemma4_prefill_max_tokens_defaults_and_override` keeps the
 check of the default cap and its override. The checks for this activation
 stay on the CPU; the GPU campaign above is not rerun.
 
+## Long windowed fallback
+
+For a cold, single-block text prefill of 2049–4100 tokens, the 26B-A4B
+model's 25 sliding layers have a 1024-token window and use
+`windowed_attention_prefill_long_f32` at d256. Its five global layers use
+the unchanged d512 kernel. The [rounding change](greedy-identity.md#long-prefill-rounding-on-metal)
+can affect default fast math. A unit score scale can mask the difference
+seen with a non-exact d128 scale.
+
+The ignored `gemma4_long_prefill_logits` test uses ordinary AR dispatch
+with a 3000-token chat prompt. It requires zero reused tokens, checks both
+dispatch counts and saves the full final-row logits. Set `SARAGOSSA_GEMMA4_DIR`
+to the 4-bit checkpoint and `SARAGOSSA_TEST_PREFILL_LOGITS` to a new file
+per revision (262144 little-endian f32 values). Check that prompt ID hashes
+match. The local comparison flags a maximum absolute logit difference above
+1e-3, full-vocabulary KL(main ‖ candidate) above 1e-8 nats or a next-token
+top-1 change. These single-position checks are separate from the 128-position
+MLX qualification below.
+
+The ignored `long_prefill_abba` benchmark directly dispatches one head
+over all 4096 rows for causal and windowed attention at d128 and d256.
+Set `SARAGOSSA_TEST_PREFILL_BASELINE` to the baseline `src/kernels.metal`
+file and run the candidate test binary with default fast math. It compiles
+both revisions on one device, warms each arm,
+then records GPU time for one dispatch per command buffer in 12 alternating
+ABBA/BAAB blocks. Flag a geometric mean candidate/baseline time ratio
+above 1.01 separately for each shape. These timings exclude model loading
+and do not measure end-to-end prefill.
+
 ## Independent long reference of 2026-11-14
 
 The historical resident/per-op comparison does not make per-op a numerical
