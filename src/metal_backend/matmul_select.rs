@@ -235,7 +235,7 @@ impl MetalExecutor {
                 |w| self.qmm_na_u4_min_dim_for(w),
             )
         };
-        layout.select_affine(precision, policy, prefer_fast_affine, min_dim, |kernel| {
+        layout.select_affine::<false>(precision, policy, prefer_fast_affine, min_dim, |kernel| {
             use AffineMatmulKernel::*;
             match kernel {
                 QmmNaExact => {
@@ -269,9 +269,10 @@ impl MetalExecutor {
 }
 
 impl LinearLayout {
-    /// Device-independent precedence, shared by owned and resident projections.
+    /// Device-independent precedence. Standalone projections have no
+    /// optional pipelines and do not support the additional QMV variants.
     #[inline]
-    fn select_affine(
+    pub(super) fn select_affine<const STANDALONE: bool>(
         self,
         precision: AffinePrecision,
         policy: LinearPolicy,
@@ -293,15 +294,17 @@ impl LinearLayout {
             || can_use_fast_affine_qmm2_u8_buffers(batch, in_dim, out_dim, group_size, bits)
         {
             AffineMatmulKernel::Qmm2
-        } else if can_use_qmvt_buffers(
-            policy,
-            batch,
-            in_dim,
-            out_dim,
-            group_size,
-            bits,
-            prefer_fast_affine,
-        ) {
+        } else if !STANDALONE
+            && can_use_qmvt_buffers(
+                policy,
+                batch,
+                in_dim,
+                out_dim,
+                group_size,
+                bits,
+                prefer_fast_affine,
+            )
+        {
             AffineMatmulKernel::QmvT
         } else if available(AffineMatmulKernel::Skinny)
             && can_use_qmm_skinny_buffers(policy, batch, in_dim, out_dim, group_size, bits)
@@ -348,7 +351,9 @@ impl LinearLayout {
             AffineMatmulKernel::FastQmvU5
         } else if can_use_fast_affine_qmv_u6_buffers(batch, in_dim, out_dim, group_size, bits) {
             u6_kernel(policy, batch, qmm_u6_enabled())
-        } else if can_use_fast_affine_qmv_one_u8_buffers(batch, in_dim, out_dim, group_size, bits) {
+        } else if !STANDALONE
+            && can_use_fast_affine_qmv_one_u8_buffers(batch, in_dim, out_dim, group_size, bits)
+        {
             AffineMatmulKernel::FastQmvOneU8
         } else if fast
             && available(AffineMatmulKernel::QmmNaFusedTiledU8)
@@ -364,13 +369,13 @@ impl LinearLayout {
             AffineMatmulKernel::QmmNaDequant
         } else if can_use_fast_affine_qmv_u8_buffers(batch, in_dim, out_dim, group_size, bits) {
             AffineMatmulKernel::FastQmvU8
-        } else if can_use_fast_affine_qmv_u8_align64_buffers(
-            batch, in_dim, out_dim, group_size, bits,
-        ) {
+        } else if !STANDALONE
+            && can_use_fast_affine_qmv_u8_align64_buffers(batch, in_dim, out_dim, group_size, bits)
+        {
             AffineMatmulKernel::FastQmvU8Align64
-        } else if can_use_fast_affine_qmv_u4_align64_buffers(
-            batch, in_dim, out_dim, group_size, bits,
-        ) {
+        } else if !STANDALONE
+            && can_use_fast_affine_qmv_u4_align64_buffers(batch, in_dim, out_dim, group_size, bits)
+        {
             AffineMatmulKernel::FastQmvU4Align64
         } else {
             AffineMatmulKernel::Fallback
@@ -419,7 +424,7 @@ fn linear_policy_routing_matrix() {
             group_size: gs,
         };
         let actual = [Exact, Fast, Verify].map(|policy| {
-            layout.select_affine(
+            layout.select_affine::<false>(
                 precision,
                 policy,
                 false,
@@ -441,7 +446,7 @@ fn linear_policy_flash_next_scope_and_strict_precedence() {
         group_size: 64,
     };
     let select = |policy| {
-        layout.select_affine(
+        layout.select_affine::<false>(
             precision,
             policy,
             false,

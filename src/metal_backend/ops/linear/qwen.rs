@@ -1,7 +1,7 @@
 //! Qwen's three historical entries. Selection uses the full matrix width.
 //! A suffix changes the bound views and dispatch width, never the QMV policy.
 
-use crate::metal_backend::matmul_select::{select_u6_matmul_kernel, AffineMatmulKernel as Kernel};
+use crate::metal_backend::matmul_select::AffineMatmulKernel as Kernel;
 use crate::metal_backend::*;
 
 #[derive(Clone, Copy)]
@@ -64,35 +64,13 @@ impl Entry<'_> {
 // NOTE: This entry has no NAX, QMV-T, skinny, align64 or one-output
 // specialization. In particular a pair precedes every single-row kernel.
 fn standalone(layout: LinearLayout, precision: AffinePrecision) -> Kernel {
-    let LinearLayout {
-        rows: m,
-        in_dim: k,
-        out_dim: n,
-    } = layout;
-    let AffinePrecision {
-        group_size: gs,
-        bits: b,
-    } = precision;
-    if can_use_fast_affine_qmm2_buffers(m, k, n, gs, b)
-        || can_use_fast_affine_qmm2_u3_buffers(m, k, n, gs, b)
-        || can_use_fast_affine_qmm2_u8_buffers(m, k, n, gs, b)
-    {
-        Kernel::Qmm2
-    } else if can_use_fast_affine_qmv_buffers(m, k, n, gs, b, false) {
-        Kernel::FastQmvU4
-    } else if can_use_fast_affine_qmv_u2_buffers(m, k, n, gs, b) {
-        Kernel::FastQmvU2
-    } else if can_use_fast_affine_qmv_u3_buffers(m, k, n, gs, b) {
-        Kernel::FastQmvU3
-    } else if can_use_fast_affine_qmv_u5_buffers(m, k, n, gs, b) {
-        Kernel::FastQmvU5
-    } else if can_use_fast_affine_qmv_u6_buffers(m, k, n, gs, b) {
-        select_u6_matmul_kernel(m, qmm_u6_enabled())
-    } else if can_use_fast_affine_qmv_u8_buffers(m, k, n, gs, b) {
-        Kernel::FastQmvU8
-    } else {
-        Kernel::Fallback
-    }
+    layout.select_affine::<true>(
+        precision,
+        LinearPolicy::affine(),
+        false,
+        || usize::MAX,
+        |_| false,
+    )
 }
 
 /// All entries pass the same four scalars to QMM2 and vector QMV.
@@ -285,6 +263,25 @@ fn qwen_entry_priorities_without_device() -> Result<()> {
                 assert_eq!(rows, 2);
             }
         }
+    }
+    // Owned and resident entries can take QMV-T, skinny, a single-output
+    // kernel or an align64 variant on these same shapes.
+    for (m, k, n, bits, group_size, expected) in [
+        (2, 2048, 4096, 3, 64, Kernel::Qmm2),
+        (2, 2048, 4096, 8, 128, Kernel::Qmm2),
+        (5, 2048, 4096, 4, 64, Kernel::FastQmvU4),
+        (8, 2048, 4096, 4, 64, Kernel::FastQmvU4),
+        (256, 2048, 512, 8, 128, Kernel::FastQmvU8),
+        (256, 320, 10240, 8, 64, Kernel::Fallback),
+        (256, 2048, 1, 8, 64, Kernel::Fallback),
+    ] {
+        let layout = LinearLayout::rhs_t(m, k, n);
+        let precision = AffinePrecision { bits, group_size };
+        assert_eq!(
+            standalone(layout, precision),
+            expected,
+            "{layout:?} {precision:?}"
+        );
     }
     assert!(vector_dims(usize::MAX, 512, 64, 8).is_err());
     assert_eq!(vector_dims(64, 512, 64, 8)?, [64, 512, 64, 8]);
