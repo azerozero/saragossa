@@ -6578,6 +6578,7 @@ fn mtp_fixed_depths_match_ar_synthetic() -> Result<()> {
             norm: true,
             scan: true,
             moe: true,
+            encode_ahead: false,
         };
         Some(second)
     } else {

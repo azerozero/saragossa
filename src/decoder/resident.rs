@@ -8,6 +8,8 @@ mod dflash_tree;
 mod encode;
 #[cfg(gpu_metal)]
 mod lookup_greedy;
+#[cfg(gpu_metal)]
+mod qwen_ahead;
 #[cfg(all(test, gpu_metal, feature = "devtools"))]
 pub(in crate::decoder) use lookup_greedy::take_lookup_greedy_trace;
 mod mtp;

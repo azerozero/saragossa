@@ -3704,6 +3704,7 @@ pub(crate) struct QwenOps {
     pub(crate) norm: bool,
     pub(crate) scan: bool,
     pub(crate) moe: bool,
+    pub(crate) encode_ahead: bool,
 }
 
 #[cfg(gpu_metal)]
@@ -3718,6 +3719,7 @@ impl QwenOps {
             norm: enabled("SARAGOSSA_OPS_QWEN_NORM"),
             scan: enabled("SARAGOSSA_OPS_QWEN_SCAN"),
             moe: enabled("SARAGOSSA_OPS_QWEN_MOE"),
+            encode_ahead: enabled("SARAGOSSA_OPS_QWEN_ENCODE_AHEAD"),
         }
     }
 }
@@ -3726,10 +3728,10 @@ impl QwenOps {
 #[test]
 fn qwen_ops_are_independent_and_off_by_default() {
     assert_eq!(QwenOps::read(|_| false), QwenOps::default());
-    for name in ["LINEAR", "NORM", "SCAN", "MOE"] {
+    for name in ["LINEAR", "NORM", "SCAN", "MOE", "ENCODE_AHEAD"] {
         let ops = QwenOps::read(|key| key == format!("SARAGOSSA_OPS_QWEN_{name}"));
         assert_eq!(
-            [ops.linear, ops.norm, ops.scan, ops.moe]
+            [ops.linear, ops.norm, ops.scan, ops.moe, ops.encode_ahead]
                 .into_iter()
                 .filter(|v| *v)
                 .count(),

@@ -254,6 +254,7 @@ fn qwen_state_shadow_synthetic() -> Result<()> {
                 norm,
                 scan,
                 moe,
+                encode_ahead: false,
             };
             let new = run(&ex)?;
             for (enabled, name) in [(norm, "qwen_norm"), (scan, "qwen_scan"), (moe, "qwen_moe")] {
