@@ -10587,14 +10587,35 @@ kernel void causal_attention_prefill_mid_f32(
     }
 }
 
-// "Long" variant of the causal prefill: lifts the seq > 256 cap of
-// `causal_attention_prefill_f32` (which returned WITHOUT writing, leaving attention at
-// zero/garbage beyond 256 positions) while staying BYTE-IDENTICAL. The score
-// of each row is RECOMPUTED at each pass (max, sum, output) instead of being
-// stored in a `scores[256]`: arithmetic unchanged (dot reduced as a tree,
-// sequential max/sum in order 0..=pos, normalization before the V product),
-// but threadgroup memory in O(head_dim) → unbounded seq. Requires head_dim <= 256
-// (true for all resident models: head_dim = 128).
+// Keep the short/mid dot tree. Lane zero writes its scaled final sum to
+// a separate f32 slot so the next pass cannot contract scale with -max.
+// After the final barrier, lanes may reuse partial immediately. The next
+// reduction's first barrier protects readers of score before it is reused.
+static inline void prefill_reduce_score(threadgroup float* partial,
+                                        threadgroup float& score,
+                                        uint tid, float scale) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 1u; stride >>= 1u) {
+        if (tid < stride) {
+            partial[tid] += partial[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        // Finish the tree before scaling, as in mid. Keep fast math from
+        // distributing the scale across the two remaining partials.
+        #pragma METAL fp math_mode(safe)
+        #pragma METAL fp contract(off)
+        const float dot = partial[0] + partial[1];
+        score = dot * scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Causal fallback above 2048 rows for head_dim <= 256. Recompute the dot
+// tree in key order for max, sum and output with fixed threadgroup storage.
+// Both long fallbacks round scores and normalized weights like short/mid.
+// The sibling tests check common rows on device in both math modes.
 kernel void causal_attention_prefill_long_f32(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
@@ -10616,6 +10637,8 @@ kernel void causal_attention_prefill_long_f32(
     }
 
     threadgroup float partial[256];
+    threadgroup float score;
+    threadgroup float weight;
     const uint kv_group = q_heads / kv_heads;
     const uint kv_head = q_head / kv_group;
     const uint q_dim = q_heads * head_dim;
@@ -10633,15 +10656,8 @@ kernel void causal_attention_prefill_long_f32(
             dot += q[q_start + col] * k[k_start + col];
         }
         partial[tid] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                partial[tid] += partial[tid + stride];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        max_score = max(max_score, partial[0] * scale);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefill_reduce_score(partial, score, tid, scale);
+        max_score = max(max_score, score);
     }
 
     // Pass 2: sum of the exponentials (same order), score recomputed.
@@ -10653,15 +10669,8 @@ kernel void causal_attention_prefill_long_f32(
             dot += q[q_start + col] * k[k_start + col];
         }
         partial[tid] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                partial[tid] += partial[tid + stride];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        sum += exp(partial[0] * scale - max_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefill_reduce_score(partial, score, tid, scale);
+        sum += exp(score - max_score);
     }
     const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
 
@@ -10676,19 +10685,17 @@ kernel void causal_attention_prefill_long_f32(
             dot += q[q_start + col] * k[k_start + col];
         }
         partial[tid] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                partial[tid] += partial[tid + stride];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefill_reduce_score(partial, score, tid, scale);
+        // Publish one rounded weight. The next reduction synchronizes
+        // all readers before lane zero can overwrite this separate slot.
+        if (tid == 0u) {
+            weight = exp(score - max_score) * inv_sum;
         }
-        const float weight = exp(partial[0] * scale - max_score) * inv_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (my_col < head_dim) {
             const uint v_start = row * kv_dim + kv_head_start;
             acc += weight * v[v_start + my_col];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (my_col < head_dim) {
         out[out_start + my_col] = acc;
@@ -10997,6 +11004,8 @@ kernel void windowed_attention_prefill_long_f32(
     }
 
     threadgroup float partial[256];
+    threadgroup float score;
+    threadgroup float weight;
     const uint kv_group = q_heads / kv_heads;
     const uint kv_head = q_head / kv_group;
     const uint q_dim = q_heads * head_dim;
@@ -11014,15 +11023,8 @@ kernel void windowed_attention_prefill_long_f32(
             dot += q[q_start + col] * k[k_start + col];
         }
         partial[tid] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                partial[tid] += partial[tid + stride];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        max_score = max(max_score, partial[0] * scale);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefill_reduce_score(partial, score, tid, scale);
+        max_score = max(max_score, score);
     }
 
     float sum = 0.0f;
@@ -11033,15 +11035,8 @@ kernel void windowed_attention_prefill_long_f32(
             dot += q[q_start + col] * k[k_start + col];
         }
         partial[tid] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                partial[tid] += partial[tid + stride];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        sum += exp(partial[0] * scale - max_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefill_reduce_score(partial, score, tid, scale);
+        sum += exp(score - max_score);
     }
     const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
 
@@ -11055,30 +11050,28 @@ kernel void windowed_attention_prefill_long_f32(
             dot += q[q_start + col] * k[k_start + col];
         }
         partial[tid] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                partial[tid] += partial[tid + stride];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefill_reduce_score(partial, score, tid, scale);
+        // Publish one rounded weight. The next reduction synchronizes
+        // all readers before lane zero can overwrite this separate slot.
+        if (tid == 0u) {
+            weight = exp(score - max_score) * inv_sum;
         }
-        const float weight = exp(partial[0] * scale - max_score) * inv_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (my_col < head_dim) {
             const uint v_start = row * kv_dim + kv_head_start;
             acc += weight * v[v_start + my_col];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (my_col < head_dim) {
         out[out_start + my_col] = acc;
     }
 }
 
-// D-PLONG-B: opt-in long variant for the 27B/30B models. One simdgroup
+// D-PLONG-B: long variant for the 27B/30B models. One simdgroup
 // computes a full causal query (position, q_head) with online softmax:
 // Q/K/V have already received RMSNorm+RoPE on the Rust encoder side. The reduction order
-// changes relative to the byte-identical long fallback, so the dispatch stays
-// strictly gated by SARAGOSSA_RUST_PREFILL_ATTN_BATCH_LONG.
+// differs from the three-pass fallback. The selector checks the shape and
+// SARAGOSSA_RUST_PREFILL_ATTN_BATCH_LONG.
 kernel void causal_attention_prefill_batch_long_d128_f32(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
