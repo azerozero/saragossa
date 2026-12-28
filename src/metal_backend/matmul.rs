@@ -370,7 +370,10 @@ impl MetalExecutor {
         // (decode, verification, MTP head, drafter, Gemma, quantized models)
         // hi + lo. KL of the 27B BF16 in docs/perf/prefill-bf16.md.
         let x1 = if self.qwen_ops.linear {
-            qwen::bf16_x1(self, LinearLayout::rhs_t(batch, in_dim, out_dim))
+            qwen::bf16_x1(
+                self.na_gemm_bf16_nt_bn128.as_ref(),
+                LinearLayout::rhs_t(batch, in_dim, out_dim),
+            )
         } else {
             self.na_gemm_bf16_nt_bn128
                 .as_ref()
@@ -558,13 +561,7 @@ impl MetalExecutor {
             checked_u32(out_dim, "bf16 qmv out_dim")?,
             checked_u32(in_dim, "bf16 qmv in_dim")?,
         ];
-        // The 256-block kernel keeps the accumulation order of the per-row qmv.
-        let stage =
-            in_dim.is_multiple_of(256) && crate::runtime_flags::dense_bf16_qmv_stage_enabled();
-        // Several rows (MTP/DFlash verification): the weight block is read once
-        // for R <= 16 rows instead of once per row, same arithmetic per row.
-        let rows = (stage && batch > 1 && crate::runtime_flags::dense_bf16_qmv_rows_enabled())
-            .then(|| batch.min(16));
+        let (stage, rows) = dense_bf16_qmv_layout(batch, in_dim);
         // Weight rows per simdgroup: 1 up to 8 activation rows, 4 beyond, to
         // reuse each loaded activation. Probe
         // `dense_bf16_qmv_rows_variants_probe` (27B, ms, NR = 1 vs NR = 4):
@@ -1678,6 +1675,16 @@ impl MetalExecutor {
 /// range, the floor stays 64. The automatic alignment of resumes
 /// (`runtime_flags::prefix_align_for_model`) assumes the floor of 64.
 pub(crate) const DENSE_BF16_GEMM_MIN_BATCH: usize = 64;
+
+pub(super) fn dense_bf16_qmv_layout(batch: usize, in_dim: usize) -> (bool, Option<usize>) {
+    // The 256-block kernel keeps the accumulation order of the per-row qmv.
+    let stage = in_dim.is_multiple_of(256) && crate::runtime_flags::dense_bf16_qmv_stage_enabled();
+    // Several rows (MTP/DFlash verification): the weight block is read once
+    // for R <= 16 rows instead of once per row, same arithmetic per row.
+    let rows = (stage && batch > 1 && crate::runtime_flags::dense_bf16_qmv_rows_enabled())
+        .then(|| batch.min(16));
+    (stage, rows)
+}
 
 fn dense_bf16_gemm_min_batch() -> usize {
     static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();

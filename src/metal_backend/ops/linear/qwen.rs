@@ -25,7 +25,34 @@ impl Entry<'_> {
         layout: LinearLayout,
         precision: AffinePrecision,
         prefer_fast: bool,
+        offsets: [u64; 3],
+    ) -> Kernel {
+        self.select_with(
+            layout,
+            precision,
+            prefer_fast,
+            offsets,
+            |layout, precision, policy, prefer, owned| {
+                ex.select_affine_kernel(layout, precision, policy, prefer, owned)
+            },
+        )
+    }
+
+    // Only the executor's capability probe needs a device. Keep entry
+    // selection, suffix geometry and alignment in the CPU witness.
+    fn select_with(
+        self,
+        layout: LinearLayout,
+        precision: AffinePrecision,
+        prefer_fast: bool,
         [packed, scales, biases]: [u64; 3],
+        select: impl FnOnce(
+            LinearLayout,
+            AffinePrecision,
+            LinearPolicy,
+            bool,
+            Option<&AffineQuantizedTensor>,
+        ) -> Kernel,
     ) -> Kernel {
         let selection = LinearLayout {
             rows: self.selection_rows(layout.rows),
@@ -38,7 +65,7 @@ impl Entry<'_> {
                     Self::Owned(w) => Some(w),
                     _ => None,
                 };
-                ex.select_affine_kernel(
+                select(
                     selection,
                     precision,
                     LinearPolicy::affine(),
@@ -167,7 +194,9 @@ pub(in crate::metal_backend) fn try_pair(
         out_dim: n,
     } = layout;
     let compatible = |w: &MetalLinearWeightBuffers| match w {
-        MetalLinearWeightBuffers::DenseBf16 { .. } => bf16_x1(ex, layout).is_some(),
+        MetalLinearWeightBuffers::DenseBf16 { .. } => {
+            bf16_x1(ex.na_gemm_bf16_nt_bn128.as_ref(), layout).is_some()
+        }
         MetalLinearWeightBuffers::MicroScaled(_) => micro_gemm(rows, k),
         _ => false,
     };
@@ -210,15 +239,13 @@ pub(in crate::metal_backend) fn micro_gemm(rows: usize, k: usize) -> bool {
 
 // NOTE: Never turn an ordinary x2 GEMM into a rounded x1 product. Only
 // share the rounded input across adjacent products already using x1.
-pub(in crate::metal_backend) fn bf16_x1(
-    ex: &MetalExecutor,
+pub(in crate::metal_backend) fn bf16_x1<T>(
+    pipeline: Option<&T>,
     layout: LinearLayout,
-) -> Option<&ComputePipelineState> {
+) -> Option<&T> {
     #[cfg(test)]
     ops::shadow::visit_rows("qwen_bf16", layout.rows);
-    ex.na_gemm_bf16_nt_bn128
-        .as_ref()
-        .filter(|_| matmul::uses_dense_bf16_gemm_x1(layout.rows, layout.in_dim, layout.out_dim))
+    pipeline.filter(|_| matmul::uses_dense_bf16_gemm_x1(layout.rows, layout.in_dim, layout.out_dim))
 }
 
 #[test]
@@ -283,8 +310,13 @@ fn qwen_entry_priorities_without_device() -> Result<()> {
         );
     }
     let dims = |n, k| -> Result<_> { Ok(vector_dims!("fast u8", n, k, 64, 8)) };
-    assert!(matches!(dims(usize::MAX, usize::MAX), Err(InferError::Metal(message))
-        if message == format!("fast u8 out_dim hors plage uint32: {}", usize::MAX)));
+    assert!(
+        matches!(dims(usize::MAX, usize::MAX), Err(InferError::Metal(message))
+        if message == format!("fast u8 out_dim hors plage uint32: {}", usize::MAX))
+    );
     assert_eq!(dims(64, 512)?, [64, 512, 64, 8]);
     Ok(())
 }
+
+#[cfg(test)]
+mod golden;
