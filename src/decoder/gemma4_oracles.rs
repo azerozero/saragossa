@@ -142,6 +142,20 @@ fn model_and_prompt(tokens: usize) -> Result<(CausalDecoder, Vec<usize>)> {
 #[test]
 #[ignore = "local Gemma 4 26B-A4B long prefill, run under the GPU lock"]
 fn gemma4_long_prefill_logits() -> crate::golden::external::TestResult {
+    capture_long_logits(false)
+}
+
+/// Same final position as the resident witness. Per-op uses CPU f32
+/// attention in all 30 layers, with the checkpoint's usual Metal GEMMs.
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "local Gemma 4 per-op reference, run under the GPU lock"]
+fn gemma4_long_prefill_reference_logits() -> crate::golden::external::TestResult {
+    capture_long_logits(true)
+}
+
+#[cfg(feature = "devtools")]
+fn capture_long_logits(reference: bool) -> crate::golden::external::TestResult {
     use std::io::Write;
 
     let dest = std::env::var_os("SARAGOSSA_TEST_PREFILL_LOGITS").ok_or("missing logits path")?;
@@ -151,8 +165,13 @@ fn gemma4_long_prefill_logits() -> crate::golden::external::TestResult {
     let mut logits = Vec::new();
     crate::MetalExecutor::take_long_d512_dispatches_for_test();
     let paths = crate::metal_backend::capture_dispatch_paths(|| {
-        let (_, state, reused) = model.prefill_cache_state_reused(&prompt)?;
-        assert_eq!(reused, 0);
+        let state = if reference {
+            model.prefill_cache_state_batched_per_op(&prompt)?.2
+        } else {
+            let (_, state, reused) = model.prefill_cache_state_reused(&prompt)?;
+            assert_eq!(reused, 0);
+            state
+        };
         logits = model.logits_from_final_state(&state)?.data().to_vec();
         Ok(())
     })?;
@@ -162,13 +181,18 @@ fn gemma4_long_prefill_logits() -> crate::golden::external::TestResult {
         .filter(|s| s.starts_with("windowed_attention_prefill_long_f32 "))
         .collect();
     let global = crate::MetalExecutor::take_long_d512_dispatches_for_test();
-    assert_eq!(
-        sliding,
-        ["windowed_attention_prefill_long_f32 M=3000 N=256 K=1024"; 25]
-    );
-    assert_eq!(global, [(3000, 512); 5]);
-    eprintln!("prefill route {} calls={}", sliding[0], sliding.len());
-    eprintln!("prefill route causal_attention_prefill_long_d512_f32 seq=3000 d=512 calls=5");
+    if reference {
+        assert!(sliding.is_empty() && global.is_empty());
+        eprintln!("prefill reference per-op cpu-f32-attention");
+    } else {
+        assert_eq!(
+            sliding,
+            ["windowed_attention_prefill_long_f32 M=3000 N=256 K=1024"; 25]
+        );
+        assert_eq!(global, [(3000, 512); 5]);
+        eprintln!("prefill route {} calls={}", sliding[0], sliding.len());
+        eprintln!("prefill route causal_attention_prefill_long_d512_f32 seq=3000 d=512 calls=5");
+    }
     assert_eq!(logits.len(), 262_144);
     assert!(logits.iter().all(|x| x.is_finite()));
     let bytes: Vec<_> = logits.into_iter().flat_map(f32::to_le_bytes).collect();

@@ -207,28 +207,48 @@ fn windowed_prefill_scores() -> Result<()> {
 }
 
 // Exercise the entire dot tree and the ordered sum of weighted V rows.
-// The same buffers feed both pipelines. Neither can see the extra key at
+// The same buffers feed all pipelines. None can see the extra key at
 // 2048, and a 31-key window evicts its first key at query position 31.
 fn dense_prefill(d: usize, window: Option<u32>) -> Result<()> {
     const ROWS: u32 = 64;
     both_modes(|ex| {
         let mut rng = crate::DeterministicSampler::new(0x5eed_2049);
-        let mut random = |name| {
-            let values: Vec<_> = (0..2049 * d)
+        let mut random = || {
+            (0..2049 * d)
                 .map(|_| 2.0 * rng.next_unit_f32() - 1.0)
-                .collect();
-            ex.buffer_from_slice(&values, name)
+                .collect::<Vec<_>>()
         };
+        let [q, k, v] = [random(), random(), random()];
         let input = Prefill {
             ex,
-            qkv: [random("dense_q")?, random("dense_k")?, random("dense_v")?],
+            qkv: [
+                ex.buffer_from_slice(&q, "dense_q")?,
+                ex.buffer_from_slice(&k, "dense_k")?,
+                ex.buffer_from_slice(&v, "dense_v")?,
+            ],
             d,
             window,
             scale: [0.0; 2], // Use the kernels' default rsqrt(d).
         };
-        let [_, mid, long] = input.pipelines();
+        let [short, mid, long] = input.pipelines();
+        let small = input.run(short, 256, ROWS, None)?;
         let stored = input.run(mid, 2048, ROWS, None)?;
         let recomputed = input.run(long, 2049, ROWS, None)?;
+        // Save all rows before the first difference can terminate this test.
+        // Each run gets a fresh path and one isolated math mode.
+        if let Some(path) = std::env::var_os("SARAGOSSA_TEST_DENSE_CAPTURE") {
+            use std::io::Write;
+            let oracle =
+                crate::test_support::prefill::attention_f64(&q[..small.len()], &k, &v, d, window);
+            let mut bytes: Vec<_> = oracle.iter().flat_map(|x| x.to_le_bytes()).collect();
+            for words in [&small, &stored, &recomputed] {
+                bytes.extend(words.iter().flat_map(|x| x.to_le_bytes()));
+            }
+            std::fs::File::create_new(path)
+                .and_then(|mut file| file.write_all(&bytes))
+                .map_err(|e| InferError::Metal(format!("dense capture: {e}")))?;
+        }
+        same("short/mid", &small, &stored)?;
         for pos in 0..ROWS as usize {
             let row = pos * d..(pos + 1) * d;
             let reference = &stored[row.clone()];
