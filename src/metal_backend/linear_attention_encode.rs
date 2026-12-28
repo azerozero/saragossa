@@ -1311,6 +1311,23 @@ impl MetalExecutor {
         spec: LinearAttentionStepSpec,
         row: usize,
     ) -> Result<()> {
+        // The legacy encoder validates row offsets before repeat, dims and
+        // pipeline selection. Keep the checked scan plan on its own path.
+        let legacy_offsets = if self.qwen_ops.scan && !spec.l2_qk_sigmoid_gate {
+            None
+        } else {
+            let key_dim = checked_len(spec.num_key_heads, spec.key_head_dim, "delta row key_dim")?;
+            let value_dim = checked_len(
+                spec.num_value_heads,
+                spec.value_head_dim,
+                "delta row value_dim",
+            )?;
+            let conv_offset = byte_offset_f32(row * (2 * key_dim + value_dim), "delta row conv")?;
+            let qk_offset = byte_offset_f32(row * key_dim, "delta row q/k")?;
+            let head_offset = byte_offset_f32(row * spec.num_value_heads, "delta row beta/decay")?;
+            let y_offset = byte_offset_f32(row * value_dim, "delta row y")?;
+            Some((conv_offset, qk_offset, head_offset, y_offset))
+        };
         let repeat = spec
             .num_value_heads
             .checked_div(spec.num_key_heads)
@@ -1340,7 +1357,15 @@ impl MetalExecutor {
             &self.linear_attn_gated_delta_f32
         };
         encoder.bind_pipeline(pipeline)?;
-        if self.qwen_ops.scan && !spec.l2_qk_sigmoid_gate {
+        if let Some((conv_offset, qk_offset, head_offset, y_offset)) = legacy_offsets {
+            encoder.set_buffer(0, Some(conv_out_buffer), conv_offset);
+            encoder.set_buffer(1, Some(q_norm_buffer), qk_offset);
+            encoder.set_buffer(2, Some(k_norm_buffer), qk_offset);
+            encoder.set_buffer(3, Some(beta_buffer), head_offset);
+            encoder.set_buffer(4, Some(decay_buffer), head_offset);
+            encoder.set_buffer(5, Some(ssm_state_buffer), 0);
+            encoder.set_buffer(6, Some(y_buffer), y_offset);
+        } else {
             ops::scan::qwen::Delta::Row(row).bind(
                 encoder,
                 spec,
@@ -1355,24 +1380,6 @@ impl MetalExecutor {
                 ssm_bf16,
                 y_buffer,
             )?;
-        } else {
-            let key_dim = checked_len(spec.num_key_heads, spec.key_head_dim, "delta row key_dim")?;
-            let value_dim = checked_len(
-                spec.num_value_heads,
-                spec.value_head_dim,
-                "delta row value_dim",
-            )?;
-            let conv_offset = byte_offset_f32(row * (2 * key_dim + value_dim), "delta row conv")?;
-            let qk_offset = byte_offset_f32(row * key_dim, "delta row q/k")?;
-            let head_offset = byte_offset_f32(row * spec.num_value_heads, "delta row beta/decay")?;
-            let y_offset = byte_offset_f32(row * value_dim, "delta row y")?;
-            encoder.set_buffer(0, Some(conv_out_buffer), conv_offset);
-            encoder.set_buffer(1, Some(q_norm_buffer), qk_offset);
-            encoder.set_buffer(2, Some(k_norm_buffer), qk_offset);
-            encoder.set_buffer(3, Some(beta_buffer), head_offset);
-            encoder.set_buffer(4, Some(decay_buffer), head_offset);
-            encoder.set_buffer(5, Some(ssm_state_buffer), 0);
-            encoder.set_buffer(6, Some(y_buffer), y_offset);
         }
         set_u32_bytes(&encoder, 7, &dims, "linear_attn_delta_dims")?;
         encoder.profile_dispatch();

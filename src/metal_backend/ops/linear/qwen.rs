@@ -73,20 +73,19 @@ fn standalone(layout: LinearLayout, precision: AffinePrecision) -> Kernel {
     )
 }
 
-/// All entries pass the same four scalars to QMM2 and vector QMV.
-pub(in crate::metal_backend) fn vector_dims(
-    n: usize,
-    k: usize,
-    cols: usize,
-    groups: usize,
-) -> Result<[u32; 4]> {
-    Ok([
-        checked_u32(n, "out_dim")?,
-        checked_u32(k, "in_dim")?,
-        checked_u32(cols, "packed_cols")?,
-        checked_u32(groups, "groups")?,
-    ])
+// Keep the historical diagnostic prefix at each call site. The labels
+// must be static strings even on the error path.
+macro_rules! vector_dims {
+    ($prefix:literal, $n:expr, $k:expr, $cols:expr, $groups:expr) => {
+        [
+            checked_u32($n, concat!($prefix, " out_dim"))?,
+            checked_u32($k, concat!($prefix, " in_dim"))?,
+            checked_u32($cols, concat!($prefix, " packed_cols"))?,
+            checked_u32($groups, concat!($prefix, " groups"))?,
+        ]
+    };
 }
+pub(in crate::metal_backend) use vector_dims;
 
 pub(in crate::metal_backend) fn qmm2(
     ex: &MetalExecutor,
@@ -283,7 +282,9 @@ fn qwen_entry_priorities_without_device() -> Result<()> {
             "{layout:?} {precision:?}"
         );
     }
-    assert!(vector_dims(usize::MAX, 512, 64, 8).is_err());
-    assert_eq!(vector_dims(64, 512, 64, 8)?, [64, 512, 64, 8]);
+    let dims = |n, k| -> Result<_> { Ok(vector_dims!("fast u8", n, k, 64, 8)) };
+    assert!(matches!(dims(usize::MAX, usize::MAX), Err(InferError::Metal(message))
+        if message == format!("fast u8 out_dim hors plage uint32: {}", usize::MAX)));
+    assert_eq!(dims(64, 512)?, [64, 512, 64, 8]);
     Ok(())
 }

@@ -846,7 +846,7 @@ impl MetalExecutor {
         if kernel == Kernel::Qmm2 {
             crate::chrome_trace::paths::Choice::Simd.record();
             trace_dispatch_path("standalone_qmm2", batch, *out_dim, in_dim);
-            let fast_dims = qwen::vector_dims(*out_dim, in_dim, *packed_cols, groups)?;
+            let fast_dims = qwen::vector_dims!("qmm2", *out_dim, in_dim, *packed_cols, groups);
             let fast_dims_buffer = self.buffer_from_u32(&fast_dims, "qmm2_dims")?;
             owned_buffers.push(fast_dims_buffer.clone());
             let (pipeline, _) = qwen::qmm2(self, weight.bits(), weight.group_size());
@@ -870,7 +870,7 @@ impl MetalExecutor {
         } else if kernel == Kernel::FastQmvU4 {
             crate::chrome_trace::paths::Choice::Qmv.record();
             trace_dispatch_path("standalone_qmv_u4", batch, *out_dim, in_dim);
-            let fast_dims = qwen::vector_dims(*out_dim, in_dim, *packed_cols, groups)?;
+            let fast_dims = qwen::vector_dims!("fast", *out_dim, in_dim, *packed_cols, groups);
             let fast_dims_buffer = self.buffer_from_u32(&fast_dims, "fast_dims")?;
             owned_buffers.push(fast_dims_buffer.clone());
             let pipeline = if *out_dim % 8 == 0 {
@@ -972,7 +972,7 @@ impl MetalExecutor {
         } else if kernel == Kernel::FastQmvU8 {
             crate::chrome_trace::paths::Choice::Qmv.record();
             trace_dispatch_path("standalone_qmv_u8", batch, *out_dim, in_dim);
-            let fast_dims = qwen::vector_dims(*out_dim, in_dim, *packed_cols, groups)?;
+            let fast_dims = qwen::vector_dims!("fast u8", *out_dim, in_dim, *packed_cols, groups);
             let fast_dims_buffer = self.buffer_from_u32(&fast_dims, "fast_u8_dims")?;
             owned_buffers.push(fast_dims_buffer.clone());
             let pipeline = match weight.group_size() == FAST_QMV_GROUP_SIZE {
