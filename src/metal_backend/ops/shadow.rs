@@ -7,6 +7,44 @@ use metal::{Buffer, BufferRef, ComputeCommandEncoderRef};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+/// Test processes install the same preset as the CLI before the first
+/// executor is built. No profile is installed during ordinary test runs.
+pub(crate) fn qwen_witness_policy() -> Result<()> {
+    let Ok(name) = std::env::var("OPS7_PROFILE") else {
+        return Ok(());
+    };
+    let preset = match name.as_str() {
+        "default" => None,
+        "exact" => Some("exact"),
+        _ => {
+            return Err(crate::InferError::Config(
+                "unsupported Qwen witness profile".into(),
+            ))
+        }
+    };
+    let resolved = crate::runtime_flags::Resolved::resolve(preset, &[])
+        .map_err(|e| crate::InferError::Config(e.to_string()))?;
+    if !resolved.install() {
+        return Err(crate::InferError::Config(
+            "Qwen witness profile already installed".into(),
+        ));
+    }
+    let math = crate::runtime_flags::metal_flags::metal_fast_math_enabled();
+    eprintln!("ops7-policy {name} math={}", u8::from(math));
+    eprintln!("{}", resolved.report());
+    Ok(())
+}
+
+pub(crate) fn qwen_witness_rows() -> &'static [usize] {
+    if std::env::var("OPS7_EDGES").as_deref() == Ok("1") {
+        &[
+            1, 2, 8, 31, 32, 33, 255, 256, 257, 1023, 1024, 1025, 2047, 2048, 2049,
+        ]
+    } else {
+        &[1, 2, 8, 31, 32, 33]
+    }
+}
+
 #[derive(Default)]
 struct Trace {
     layer: usize,

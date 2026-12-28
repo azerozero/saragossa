@@ -22,6 +22,7 @@ fn state(cache: &CausalDecoderCache) -> Result<()> {
             digest(&format!("{name} conv+ssm"), &linear.state_bits()?);
             scans += 1;
         } else if let Some(kv) = &layer.full {
+            assert_eq!(kv.len(), cache.position);
             let (k, v) = kv.read_rows(0, kv.len())?;
             digest(&format!("{name} k"), &k);
             digest(&format!("{name} v"), &v);
@@ -33,9 +34,58 @@ fn state(cache: &CausalDecoderCache) -> Result<()> {
     Ok(())
 }
 
+/// After accepting k rows, the next call consumes a new forced token.
+/// Qwen's journal starts at the first accepted position, so k=0 must
+/// decline before changing any cursor.
+fn rollback_matrix(model: &CausalDecoder, cache: &mut CausalDecoderCache) -> Result<()> {
+    for rows in 2..=8 {
+        for keep in 1..rows {
+            let base = cache.position;
+            let ids: Vec<_> = (0..rows).map(|i| 11 + i * 19).collect();
+            let output = model
+                .next_final_states_resident_verify(
+                    cache,
+                    &ids,
+                    ResidentVerifyHead::Logits,
+                    true,
+                    None,
+                    None,
+                )?
+                .ok_or_else(|| InferError::Metal("missing row verifier".into()))?;
+            assert_eq!(cache.position, base + rows);
+            let logits = output
+                .logits
+                .as_ref()
+                .ok_or_else(|| InferError::Metal("missing verifier logits".into()))?;
+            assert!(logits.data().iter().all(|v| v.is_finite()));
+            digest(&format!("rollback {rows} {keep} logits"), logits.data());
+            digest("row states", output.states.data());
+            state(cache)?;
+            let captures = output
+                .captures
+                .as_ref()
+                .ok_or_else(|| InferError::Metal("missing row captures".into()))?;
+            assert!(model
+                .restore_mtp_resident_progress(cache, captures, 0)
+                .is_err());
+            assert_eq!(cache.position, base + rows);
+            model.restore_mtp_resident_progress(cache, captures, keep)?;
+            assert_eq!(cache.position, base + keep);
+            state(cache)?;
+            digest(
+                "restored continuation",
+                &model.resident_reference_step(cache, 42)?,
+            );
+            state(cache)?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a local hybrid Qwen target and Metal"]
 fn qwen_resident_witness_real() -> Result<()> {
+    shadow::qwen_witness_policy()?;
     let dir = std::env::var_os("SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL")
         .ok_or_else(|| InferError::Config("missing Qwen target".into()))?;
     let assets = crate::ModelAssets::load_local(std::path::Path::new(&dir))?;
@@ -45,9 +95,21 @@ fn qwen_resident_witness_real() -> Result<()> {
         model = model.with_mtp_weights(&assets.mtp)?;
         assert!(model.mtp.is_some());
     }
-    let prompt: Vec<_> = (0..33).map(|i| 7 + i * 31).collect();
+    let rows = std::env::var("OPS7_PROMPT")
+        .map_or(Ok(33), |s| s.parse::<usize>())
+        .map_err(|e| InferError::Config(e.to_string()))?;
+    assert!(shadow::qwen_witness_rows().contains(&rows));
+    let prompt: Vec<_> = (0..rows).map(|i| 7 + i * 31).collect();
     let trace = shadow::capture_routes(|| -> Result<()> {
-        let (mut cache, hidden) = model.resident_reference_start(&prompt, 32, false)?;
+        let blocking = std::env::var("OPS7_ROLLBACK").as_deref() == Ok("1");
+        let (mut cache, hidden) =
+            model.resident_reference_start(&prompt, if blocking { 160 } else { 32 }, false)?;
+        assert!(model.resident_layer_batch_supported(
+            cache
+                .resident
+                .as_ref()
+                .ok_or_else(|| InferError::Metal("missing Qwen arena".into()))?
+        ));
         digest("prefill", hidden.data());
         digest(
             "initial logits",
@@ -91,12 +153,17 @@ fn qwen_resident_witness_real() -> Result<()> {
             &model.resident_reference_step(&mut cache, 42)?,
         );
         state(&cache)?;
+        if blocking {
+            rollback_matrix(&model, &mut cache)?;
+        }
+        drop(cache);
         let options = GenerationOptions {
             seed: 7,
             ..Default::default()
         };
         model.clear_prefix_cache();
         let ar = model.generate_greedy_cached_with_options(&prompt, 12, &options)?;
+        assert_eq!(ar.len(), 12);
         digest("greedy", &ar);
         if mtp {
             for depth in [1, 2] {
@@ -104,6 +171,7 @@ fn qwen_resident_witness_real() -> Result<()> {
                 let result = crate::runtime_flags::with_mtp_fixed_depth_override(|| {
                     model.generate_greedy_mtp_batched_with_options(&prompt, 12, &options, depth)
                 })?;
+                assert_eq!(result.tokens.len(), 12);
                 assert!(result.stats.proposed > 0);
                 digest("mtp tokens", &result.tokens);
                 eprintln!(

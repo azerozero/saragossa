@@ -185,6 +185,7 @@ fn qwen_ahead_wrap_stop_and_rejection_real() -> Result<()> {
         assert!(!words.is_empty());
         Ok(words)
     }
+    shadow::qwen_witness_policy()?;
     let dir = std::env::var_os("SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL")
         .ok_or_else(|| InferError::Config("missing Qwen MoE target".into()))?;
     let assets = crate::ModelAssets::load_local(std::path::Path::new(&dir))?;

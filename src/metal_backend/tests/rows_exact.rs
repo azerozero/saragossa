@@ -56,8 +56,11 @@ fn rows_exact_both_modes(body: fn() -> Result<()>) -> Result<()> {
 }
 
 fn rows_exact_executor() -> Result<MetalExecutor> {
-    test_executor()?
-        .ok_or_else(|| InferError::Metal("rows oracle: no Metal device, test not run".to_string()))
+    let mut ex = test_executor()?.ok_or_else(|| {
+        InferError::Metal("rows oracle: no Metal device, test not run".to_string())
+    })?;
+    ex.qwen_ops = crate::runtime_flags::QwenOps::resolve();
+    Ok(ex)
 }
 
 /// Number of outputs whose bits differ (lengths checked).

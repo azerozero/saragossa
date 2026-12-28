@@ -10,7 +10,7 @@ fn projections(ex: &mut MetalExecutor, label: &str, weight: LinearWeight) -> Res
     let linear = Linear::from_weight(weight, None)?;
     let view = ex.resolve_linear_weight_buffers(linear.weight(), "qwen_witness")?;
     let _reset = OffsetKernelGuard;
-    for rows in [1, 2, 8, 31, 32, 33] {
+    for &rows in ops::shadow::qwen_witness_rows() {
         let x = Tensor::from_vec(vec![rows, k], rows_exact_lhs(rows, k, 7, 0.125))?;
         let lhs = ex.buffer_from_f32(x.data(), "witness_input")?;
         for entry in ["standalone", "owned", "resident", "suffix"] {
@@ -83,6 +83,7 @@ fn projections(ex: &mut MetalExecutor, label: &str, weight: LinearWeight) -> Res
 #[test]
 #[ignore = "synthetic Metal projections with shifted affine views"]
 fn qwen_projection_witness_synthetic() -> Result<()> {
+    ops::shadow::qwen_witness_policy()?;
     let mut ex = MetalExecutor::new()?;
     ex.qwen_ops = crate::runtime_flags::QwenOps::resolve();
     let (n, k) = (64, 512);
@@ -132,6 +133,28 @@ fn qwen_projection_witness_synthetic() -> Result<()> {
         let alloc = || ex.uncached_f32_buffer(rows * n, "pair_out");
         let (a, b, c, d) = (alloc()?, alloc()?, alloc()?, alloc()?);
         let before = ex.linear_by_quant_shape_lhs_conversions();
+        let short = ex.buffer_from_slice(&[0xface_feed_u32], "pair_short")?;
+        run_verify_rows_cb(&ex, |enc| {
+            let layout = LinearLayout::rhs_t(rows, k, n);
+            assert!(ops::linear::qwen::try_pair(
+                &ex,
+                enc,
+                &x,
+                layout,
+                [(&gate, &a), (&up, &short)]
+            )
+            .is_err());
+            assert!(!ops::linear::qwen::try_pair(
+                &ex,
+                enc,
+                &x,
+                LinearLayout::rhs_t(1, k, n),
+                [(&gate, &a), (&up, &b)]
+            )?);
+            Ok(())
+        })?;
+        assert_eq!(read_u32_buffer(&short, 1)?, [0xface_feed]);
+        assert_eq!(ex.linear_by_quant_shape_lhs_conversions(), before);
         run_verify_rows_cb(&ex, |enc| {
             ex.encode_matmul_weight_buffers(enc, &x, rows, k, &gate, &a, false)?;
             ex.encode_matmul_weight_buffers(enc, &x, rows, k, &up, &b, false)?;
@@ -167,6 +190,7 @@ fn qwen_projection_witness_synthetic() -> Result<()> {
 #[test]
 #[ignore = "synthetic Metal DeltaNet state and shared expert replay"]
 fn qwen_state_shadow_synthetic() -> Result<()> {
+    ops::shadow::qwen_witness_policy()?;
     let mut ex = MetalExecutor::new()?;
     let hidden = 512;
     let layer = RowsExactLinear::new(&ex, hidden, 16, false)?;
@@ -183,7 +207,7 @@ fn qwen_state_shadow_synthetic() -> Result<()> {
     let router = Linear::new_quantized(rows_exact_router_u8(8, hidden)?, None)?;
     let gate = Linear::new_quantized(test_affine_varied_u8_group(1, hidden, 64)?, None)?;
     let moe = ex.resolve_moe_shared_weights(&router, &experts, &experts[0], &gate)?;
-    for rows in [1, 2, 8, 31, 32, 33] {
+    for &rows in ops::shadow::qwen_witness_rows() {
         let len = rows * hidden;
         let x = ex.buffer_from_slice(&rows_exact_lhs(rows, hidden, 7, 0.125), "x")?;
         let residual = ex.buffer_from_slice(&rows_exact_lhs(rows, hidden, 31, 0.25), "residual")?;
