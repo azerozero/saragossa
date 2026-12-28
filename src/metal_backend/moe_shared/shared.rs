@@ -263,6 +263,16 @@ impl MetalExecutor {
         });
         context.encoder = at_encoder_stage(context.encoder, &mut stages, "router/top-k")?;
         self.encode_moe_shared_route_phase(&mut context)?;
+        #[cfg(all(test, feature = "devtools"))]
+        if context.residual.is_some() && !qwen4_resident_decode {
+            crate::metal_backend::ops::shadow::routes(
+                self,
+                &context.encoder,
+                &context.scratch.indices,
+                &context.scratch.scores,
+                top_k,
+            )?;
+        }
         if moe_shared_route_overlap_enabled() {
             self.encode_moe_shared_overlap_phases(&mut context, &mut stages)?;
         } else {

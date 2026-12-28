@@ -95,6 +95,8 @@ mod mtp_moe_oracles;
 mod prefix_align_tests;
 #[cfg(all(test, gpu_metal, feature = "devtools"))]
 mod qwen35_oracles;
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+mod qwen_ops;
 #[cfg(test)]
 mod tests;
 

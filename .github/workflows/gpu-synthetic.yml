@@ -177,6 +177,7 @@ jobs:
             decode_resident::olala::session_tests::witnesses::olala_ops_quantized_session_synthetic
           )
           tests_2=(
+            metal_backend::tests::qwen_ops::qwen_projection_witness_synthetic
             decoder::tests::mtp_generation_publishes_shared_seed_history
             decoder::tests::mtp_seed_shared_prefix_keeps_allocations
             decoder::state_snapshot::persistent::tests::synthetic_metal_bf16_greedy_survives_restart

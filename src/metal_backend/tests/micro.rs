@@ -2,7 +2,7 @@
 use super::*;
 use crate::{MicroMode, MicroQuantizedTensor};
 
-fn weight(mode: MicroMode, n: usize, k: usize) -> Result<MicroQuantizedTensor> {
+pub(super) fn weight(mode: MicroMode, n: usize, k: usize) -> Result<MicroQuantizedTensor> {
     let lanes = 32 / mode.bits();
     let words = (0..n * k / lanes)
         .map(|i| {

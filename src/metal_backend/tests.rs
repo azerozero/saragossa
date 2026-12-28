@@ -14,6 +14,7 @@ pub(crate) mod dn_tiles;
 mod micro;
 mod moe_decode_fast;
 mod moe_segments;
+mod qwen_ops;
 
 pub(crate) fn folded_weights(ex: &MetalExecutor) -> Result<MetalMoeSharedWeights> {
     moe_segments::with_shared_u8(ex, moe_segments::weights(ex)?)
