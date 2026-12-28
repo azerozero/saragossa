@@ -102,9 +102,7 @@ fn gemma_replay_real() -> TestResult {
     );
     gemma::digest("prefill dispatches", paths.join("\n").as_bytes());
     gemma::digest("prefill hidden", hidden.data());
-    if resident {
-        assert_eq!(prefill.words.len(), 2 * model.layers.len());
-    }
+    assert_eq!(prefill.words.len(), 2 * model.layers.len());
     for (name, words) in prefill.words {
         gemma::digest(&format!("prefill {name}"), &words);
     }

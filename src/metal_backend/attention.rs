@@ -1501,10 +1501,6 @@ impl MetalExecutor {
             None,
             true,
         )? {
-            #[cfg(test)]
-            if spec.value_norm {
-                trace_dispatch_path("tiled attention", spec.seq, spec.q_heads, spec.head_dim);
-            }
             return Ok(());
         }
         // The short kernel `causal_attention_prefill_f32` stays frozen for seq <=
@@ -2128,6 +2124,15 @@ impl MetalExecutor {
         );
         encoder.profile_dispatch();
         encoder.dispatch_thread_groups(grid, MTLSize::new(32, threads_y, 1));
+        #[cfg(test)]
+        if spec.value_norm {
+            let kernel = if std::ptr::eq(q_in, q_buffer) {
+                "causal_attention_prefill_steel"
+            } else {
+                "causal_attention_prefill_nax"
+            };
+            trace_dispatch_path(kernel, spec.seq, spec.q_heads, spec.head_dim);
+        }
         post_dispatch_barrier(&encoder);
         Ok(true)
     }

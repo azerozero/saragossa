@@ -823,6 +823,10 @@ impl MetalExecutor {
         let activation = experts
             .first()
             .map_or(crate::Activation::Silu, GatedMlp::activation);
+        #[cfg(all(test, feature = "devtools"))]
+        if matches!(activation, crate::Activation::GeluTanh) {
+            ops::shadow::routes(self, encoder, &indices_buffer, &scores_buffer, total_topk)?;
+        }
         match activation {
             crate::Activation::Silu => {
                 if !self.encode_gather_gate_up_swiglu(
