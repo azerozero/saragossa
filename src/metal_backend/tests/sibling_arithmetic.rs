@@ -1,0 +1,359 @@
+//! Finite same-device witnesses. A host exp or tanh is not a Metal bit oracle.
+use super::*;
+
+fn both_modes(check: impl Fn(&mut MetalExecutor) -> Result<()>) -> Result<()> {
+    // Record both outcomes even if the first comparison fails on the old kernels.
+    let mut result = Ok(());
+    for (fast, mode) in [(true, "fast"), (false, "precise")] {
+        let outcome = with_metal_fast_math_override(fast, || check(&mut MetalExecutor::new()?));
+        match &outcome {
+            Ok(()) => eprintln!("sibling {mode} ok"),
+            Err(error) => eprintln!("sibling {mode} error {error}"),
+        }
+        result = result.and(outcome);
+    }
+    result
+}
+
+fn same(label: &str, reference: &[u32], candidate: &[u32]) -> Result<()> {
+    assert_eq!(reference.len(), candidate.len());
+    if let Some(i) = reference.iter().zip(candidate).position(|(a, b)| a != b) {
+        return Err(InferError::Metal(format!(
+            "sibling mismatch {label} word {i} reference={:08x} candidate={:08x}",
+            reference[i], candidate[i]
+        )));
+    }
+    Ok(())
+}
+
+fn prefill(ex: &MetalExecutor, window: Option<u32>) -> Result<()> {
+    let (short, mid, long) = if window.is_some() {
+        (
+            &ex.windowed_attention_prefill_f32,
+            &ex.windowed_attention_prefill_mid_f32,
+            &ex.windowed_attention_prefill_long_f32,
+        )
+    } else {
+        (
+            &ex.causal_attention_prefill_f32,
+            &ex.causal_attention_prefill_mid_f32,
+            &ex.causal_attention_prefill_long_f32,
+        )
+    };
+    for (d, scale) in [
+        (128, [f32::from_bits(0x3db5_04f3), 1.0]),
+        (128, [0.0; 2]),
+        (256, [0.0; 2]),
+    ] {
+        let mut q = vec![0.0_f32; d * 2049];
+        let mut k = q.clone();
+        let mut v = q.clone();
+        q[d] = 1.0;
+        k[0] = 2048.0;
+        k[d] = 2049.0;
+        v[d] = 1.0;
+        // Repeat the pair with the first key evicted by a two-key window.
+        q[2 * d] = 1.0;
+        k[2 * d] = 2048.0;
+        let q = ex.buffer_from_slice(&q, "sibling_q")?;
+        let k = ex.buffer_from_slice(&k, "sibling_k")?;
+        let v = ex.buffer_from_slice(&v, "sibling_v")?;
+        let run = |pipeline: &ComputePipelineState, seq: u32| -> Result<Vec<u32>> {
+            // Only dispatch the common prefix. This exercises the length guards
+            // without a quadratic 2049-row fallback on the virtual CI GPU.
+            let rows = seq.min(3);
+            let len = rows as usize * d;
+            let out = ex.buffer_from_slice(&vec![f32::NAN; len], "sibling_attention")?;
+            rows_exact_cb(ex, |enc| {
+                enc.set_compute_pipeline_state(pipeline);
+                enc.set_buffer(0, Some(&q), 0);
+                enc.set_buffer(1, Some(&k), 0);
+                enc.set_buffer(2, Some(&v), 0);
+                enc.set_buffer(3, Some(&out), 0);
+                let dims = [seq, 1, 1, d as u32, window.unwrap_or(seq)];
+                set_u32_bytes(
+                    enc,
+                    4,
+                    &dims[..if window.is_some() { 5 } else { 4 }],
+                    "dims",
+                )?;
+                set_f32_bytes(enc, 5, &scale, "scale")?;
+                enc.dispatch_thread_groups(
+                    MTLSize::new(1, rows.into(), 1),
+                    MTLSize::new(256, 1, 1),
+                );
+                Ok(())
+            })?;
+            let words = read_u32_buffer(&out, len)?;
+            assert!(words.iter().all(|&x| f32::from_bits(x).is_finite()));
+            assert!((0.5..0.6).contains(&f32::from_bits(words[d])));
+            Ok(words)
+        };
+        for seq in [2, 256, 257, 2048] {
+            let stored = run(mid, seq)?;
+            let recomputed = run(long, if seq == 2048 { 2049 } else { seq })?;
+            if seq <= 256 {
+                same("short/long", &run(short, seq)?, &recomputed)?;
+            }
+            same("mid/long", &stored, &recomputed)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "synthetic Metal causal score rounding"]
+fn causal_prefill_scores() -> Result<()> {
+    both_modes(|ex| prefill(ex, None))
+}
+
+#[test]
+#[ignore = "synthetic Metal windowed score rounding"]
+fn windowed_prefill_scores() -> Result<()> {
+    both_modes(|ex| {
+        prefill(ex, Some(2))?;
+        prefill(ex, Some(2049))
+    })
+}
+
+// Include 3.0 and adjacent words so a small change in fast::exp(-0.42)
+// does not hide the division versus rounded reciprocal difference.
+fn shared_values(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| f32::from_bits(3.0_f32.to_bits() - 32 + (i % 64) as u32))
+        .collect()
+}
+
+#[test]
+#[ignore = "synthetic Metal U8 down and shared epilogue"]
+fn u8_down_shared() -> Result<()> {
+    both_modes(|ex| {
+        ex.kernel_profile.fused_moe_down_weighted_u8 = true;
+        let experts = [
+            test_expert_u8_group(64, 512, 64)?,
+            test_expert_u8_group(64, 512, 64)?,
+        ];
+        let down = ex.stacked_moe_buffers(&experts)?.down;
+        let ids = ex.buffer_from_slice(&[1_u32, 0], "ids")?;
+        let scores = ex.buffer_from_slice(&[0.5_f32; 2], "scores")?;
+        let shared = ex.buffer_from_slice(&shared_values(64), "shared")?;
+        let gate = ex.buffer_from_slice(&[0.42_f32], "gate")?;
+        for cancel in [false, true] {
+            let mut input = [0.0_f32; 1024];
+            if cancel {
+                input[0] = 1.0;
+                input[512] = -1.0;
+            }
+            let lhs = ex.buffer_from_slice(&input, "lhs")?;
+            let residual =
+                ex.buffer_from_slice(&[if cancel { -1.81_f32 } else { 0.0 }; 64], "residual")?;
+            let routed = ex.uncached_f32_buffer(128, "routed")?;
+            let split = ex.uncached_f32_buffer(64, "split")?;
+            let fused = ex.uncached_f32_buffer(64, "fused")?;
+            let mut owned = Vec::new();
+            rows_exact_cb(ex, |enc| {
+                ex.encode_gather_matmul(enc, &mut owned, &lhs, 2, &down, &ids, 2, &routed)?;
+                ex.encode_weighted_sum_add_shared_topk(
+                    enc, &routed, &scores, &residual, &shared, &gate, &split, 2, 64,
+                )?;
+                assert!(ex.encode_gather_down_weighted_shared_u8_gs64(
+                    enc, &lhs, &down, &ids, &scores, &residual, &shared, &gate, &fused, 2
+                )?);
+                Ok(())
+            })?;
+            same(
+                "u8",
+                &read_u32_buffer(&split, 64)?,
+                &read_u32_buffer(&fused, 64)?,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "synthetic Metal BM32 combine without MPP projections"]
+fn bm32_shared() -> Result<()> {
+    both_modes(|ex| {
+        // Compile the actual two combine bodies in isolation on macOS 15.
+        let seg = include_str!("../moe_seg.metal");
+        let start = seg
+            .find("kernel void moe_seg_weighted_sum(")
+            .ok_or_else(|| InferError::Metal("missing segmented combine".into()))?;
+        let source = format!(
+            "#include <metal_stdlib>\nusing namespace metal;\n#define SEG_BM32 1\n\
+             namespace moe_seg {{ using BF4 = metal::vec<bfloat, 4>; }}\n{}",
+            &seg[start..]
+        );
+        let lib = compile_library(&ex.device, &source, true, "BM32 combine")?;
+        let combine = pipeline(&lib, &ex.device, "moe_seg_weighted_sum")?;
+        let fused = pipeline(&lib, &ex.device, "moe_seg_weighted_sum_shared")?;
+        let gates = [
+            0.42_f32,
+            -32.0,
+            -1.0,
+            -1.0 / 8192.0,
+            0.0,
+            1.0 / 8192.0,
+            1.0,
+            32.0,
+        ];
+        let rows = gates.len();
+        let n = rows * 2048;
+        let shared = ex.buffer_from_slice(&shared_values(n), "shared")?;
+        let gate = ex.buffer_from_slice(&gates, "gate")?;
+        let inverse =
+            ex.buffer_from_slice(&(0..(rows * 8) as u32).collect::<Vec<_>>(), "inverse")?;
+        let scores = ex.buffer_from_slice(&vec![0.125_f32; rows * 8], "scores")?;
+        // Each BF16 quartet decodes to 0, -1.8125 (near cancellation), 1 and -1.
+        let sorted =
+            ex.buffer_from_slice(&[0_u16, 0xbfe8, 0x3f80, 0xbf80].repeat(n * 2), "sorted")?;
+        let a = ex.uncached_f32_buffer(n, "two_pass")?;
+        let b = ex.uncached_f32_buffer(n, "combined")?;
+        rows_exact_cb(ex, |enc| {
+            for (pso, output, add) in [(&combine, &a, false), (&fused, &b, true)] {
+                enc.set_compute_pipeline_state(pso);
+                enc.set_buffer(0, Some(&sorted), 0);
+                enc.set_buffer(1, Some(&inverse), 0);
+                enc.set_buffer(2, Some(&scores), 0);
+                enc.set_buffer(3, Some(output), 0);
+                if add {
+                    enc.set_buffer(4, Some(&shared), 0);
+                    enc.set_buffer(5, Some(&gate), 0);
+                }
+                enc.dispatch_thread_groups(
+                    MTLSize::new(rows as u64, 1, 1),
+                    MTLSize::new(256, 1, 1),
+                );
+                post_dispatch_barrier(enc);
+                if !add {
+                    ex.encode_add_sigmoid_scaled_rows(enc, &shared, &gate, output, rows, 2048)?;
+                }
+            }
+            Ok(())
+        })?;
+        same("bm32", &read_u32_buffer(&a, n)?, &read_u32_buffer(&b, n)?)
+    })
+}
+
+// Both leaders are in block zero. Its best pair must also win the scan of
+// the entire group. Check the real sampling route separately, including RNG.
+fn top_one(ex: &MetalExecutor, logits: &BufferRef, scan: bool, cap: f32) -> Result<[u32; 3]> {
+    let values = ex.uncached_f32_buffer(32, "values")?;
+    let ids = ex.uncached_u32_buffer(32, "ids")?;
+    let irregular = ex.uncached_u32_buffer(32, "irregular")?;
+    let token = ex.new_u32_buffer(1, "token")?;
+    let _ = lm_head::take_sampler_scan_runs();
+    rows_exact_cb(ex, |enc| {
+        let (pso, groups, width, slot) = if scan {
+            (&ex.sample_topk_scan_blocks_f32, 1, 1024, 4)
+        } else {
+            (&ex.sample_topk_blocks_f32, 32, 256, 3)
+        };
+        assert!(pso.max_total_threads_per_threadgroup() >= width);
+        enc.set_compute_pipeline_state(pso);
+        enc.set_buffer(0, Some(logits), 0);
+        enc.set_buffer(1, Some(&values), 0);
+        enc.set_buffer(2, Some(&ids), 0);
+        if scan {
+            enc.set_buffer(3, Some(&irregular), 0);
+        } else {
+            set_u32_bytes(enc, 5, &[1], "run")?;
+        }
+        set_u32_bytes(enc, slot, &[8192, 1], "dims")?;
+        set_f32_bytes(enc, slot + 1, &[cap], "cap")?;
+        enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(width, 1, 1));
+        crate::runtime_flags::with_sampler_topk_scan(scan, || {
+            ex.encode_sample_rows_with_states(
+                enc,
+                logits,
+                8192,
+                &token,
+                0,
+                (1.0, 1.0, 1),
+                &[7],
+                Some(cap),
+            )
+        })
+    })?;
+    let runs = lm_head::take_sampler_scan_runs();
+    assert_eq!(runs.len(), usize::from(scan));
+    if scan {
+        assert_eq!(read_u32_buffer(&runs[0], 1)?, [0], "scan fell back");
+        assert_eq!(read_u32_buffer(&irregular, 32)?, [0; 32]);
+    }
+    let id = read_u32_buffer(&ids, 1)?[0];
+    assert!(matches!(id, 17 | 18));
+    let sampled = read_u32_buffer(&token, 1)?[0];
+    assert_eq!(sampled, id);
+    Ok([id, read_u32_buffer(&values, 1)?[0], sampled])
+}
+
+#[test]
+#[ignore = "synthetic Metal softcap tie and adjacent logits"]
+fn topk_softcap() -> Result<()> {
+    both_modes(|ex| {
+        flags::with_private_scratch_override(false, || {
+            let mut logits = vec![-10.0_f32; 8192];
+            let witness = 0x3f80_09e2;
+            for first in (witness..=witness + 8).chain(witness - 8..witness) {
+                logits[17] = f32::from_bits(first);
+                logits[18] = f32::from_bits(first + 1);
+                let input = ex.buffer_from_slice(&logits, "logits")?;
+                for cap in [0.0, 30.0] {
+                    let historical = top_one(ex, &input, false, cap)?;
+                    let scan = top_one(ex, &input, true, cap)?;
+                    if cap == 0.0 {
+                        assert_eq!(historical, [18, first + 1, 18]);
+                    }
+                    same(
+                        &format!("topk cap={cap} first={first:08x}"),
+                        &historical,
+                        &scan,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+#[test]
+#[ignore = "synthetic Metal router cancellation across a 512-column boundary"]
+fn dense_router_dot() -> Result<()> {
+    both_modes(|ex| {
+        let mut x = [0.0_f32; 2048];
+        x[0] = 1.0;
+        x[512] = -1.0;
+        x[544] = -f32::EPSILON / 2.0;
+        let lhs = ex.buffer_from_slice(&x, "lhs")?;
+        let rhs = ex.buffer_from_slice(&vec![1.0_f32; 256 * 2048], "rhs")?;
+        let run = |pso: &ComputePipelineState, grid: MTLSize, width| -> Result<Vec<u32>> {
+            let out = ex.buffer_from_slice(&[f32::NAN; 256], "dot")?;
+            rows_exact_cb(ex, |enc| {
+                enc.set_compute_pipeline_state(pso);
+                enc.set_buffer(0, Some(&lhs), 0);
+                enc.set_buffer(1, Some(&rhs), 0);
+                enc.set_buffer(2, Some(&out), 0);
+                set_u32_bytes(enc, 3, &[1, 256, 2048], "dims")?;
+                enc.dispatch_thread_groups(grid, MTLSize::new(width, 1, 1));
+                Ok(())
+            })?;
+            let words = read_u32_buffer(&out, 256)?;
+            assert!(words.iter().all(|&x| f32::from_bits(x).is_finite()));
+            Ok(words)
+        };
+        let generic = run(&ex.dense_matmul_rhs_t_f32, MTLSize::new(256, 1, 1), 32)?;
+        let fast = run(&ex.dense_qmv_fast_f32, MTLSize::new(1, 32, 1), 64)?;
+        let wide = run(&ex.qwen4_dec_router_wide_f32, MTLSize::new(256, 1, 1), 32)?;
+        same("wide", &fast, &wide)?;
+        if flags::metal_fast_math_enabled() {
+            same("dense", &generic, &fast)?;
+        } else {
+            // The generic reference only promises tolerance in precise mode.
+            assert!(generic.iter().all(|&bits| bits == x[544].to_bits()));
+            assert_close(bytemuck::cast_slice(&generic), bytemuck::cast_slice(&fast));
+        }
+        Ok(())
+    })
+}
