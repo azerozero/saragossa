@@ -2,17 +2,63 @@
 //! of every successor is a GPU index, so recording never reads a prediction.
 use super::super::*;
 use super::types::*;
+use crate::decode_resident::KvCursor;
 use crate::metal_backend::ops::encode_ahead;
 
 /// Move only the host cursors. The encoder has already validated each
 /// append against its capacity. No KV, convolution or SSM bytes move here.
-fn cursor(cache: &mut CausalDecoderCache, position: usize) -> Result<()> {
-    for layer in &mut cache.layers {
-        if let Some(kv) = &mut layer.full {
-            kv.truncate(position)?;
-        }
+fn cursor<'a>(
+    published: &mut usize,
+    full: impl Iterator<Item = KvCursor<'a>>,
+    position: usize,
+) -> Result<()> {
+    for kv in full {
+        kv.truncate(position)?;
     }
-    cache.position = position;
+    *published = position;
+    Ok(())
+}
+
+fn move_cursor(cache: &mut CausalDecoderCache, position: usize) -> Result<()> {
+    let full = cache
+        .layers
+        .iter_mut()
+        .filter_map(|layer| layer.full.as_mut().map(FullAttentionMetalState::cursor));
+    cursor(&mut cache.position, full, position)
+}
+
+#[test]
+fn cursor_restores_every_host_length_without_device() -> Result<()> {
+    // Absolute position 11, including a bounded KV and an adopted prefix.
+    // A failed layer can leave only some of the per-layer appends recorded.
+    let mut published = 11;
+    let mut lengths = [11, 6, 11];
+    let initial = (published, lengths);
+    let seek = |published: &mut usize, lengths: &mut [usize; 3], position| {
+        let full = lengths
+            .iter_mut()
+            .zip([(0, 0), (5, 0), (0, 11)])
+            .map(|(len, (base, floor))| KvCursor {
+                len,
+                base,
+                floor,
+                capacity: 16,
+            });
+        cursor(published, full, position)
+    };
+    for appended in 0..=lengths.len() {
+        seek(&mut published, &mut lengths, 12)?;
+        assert_eq!((published, lengths), (12, [12, 7, 12]));
+        for len in &mut lengths[..appended] {
+            *len += 1;
+        }
+        seek(&mut published, &mut lengths, initial.0)?;
+        assert_eq!((published, lengths), initial);
+    }
+    assert!(seek(&mut published, &mut lengths, 10).is_err());
+    assert_eq!(published, initial.0);
+    seek(&mut published, &mut lengths, initial.0)?;
+    assert_eq!((published, lengths), initial);
     Ok(())
 }
 
@@ -81,10 +127,10 @@ impl CausalDecoder {
         // NOTE: Restore every cursor even if a layer failed part-way through.
         // The exclusive cache borrow prevents publication during encoding.
         let result = metal::objc::rc::autoreleasepool(|| {
-            cursor(cache, position)?;
+            move_cursor(cache, position)?;
             self.encode_resident_token::<false>(cache, input, Some(&index), Some(slot), None)
         });
-        cursor(cache, published)?;
+        move_cursor(cache, published)?;
         result
     }
 
@@ -125,7 +171,7 @@ impl CausalDecoder {
                     })
                 })?;
                 submitted += 1;
-                cursor(cache, end)?;
+                move_cursor(cache, end)?;
                 let token = crate::metal_backend::read_u32_buffer(&current.index, 1)?
                     .first()
                     .copied()
@@ -168,6 +214,29 @@ fn qwen_ahead_keeps_sampling_and_short_requests_on_their_driver() {
 #[test]
 #[ignore = "requires a real Qwen MoE model and Metal"]
 fn qwen_ahead_wrap_stop_and_rejection_real() -> Result<()> {
+    crate::metal_backend::ops::shadow::qwen_witness_policy()?;
+    let dir = crate::runtime_flags::env_var_os("SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL")
+        .ok_or_else(|| InferError::Config("missing Qwen MoE target".into()))?;
+    let assets = crate::ModelAssets::load_local(std::path::Path::new(&dir))?;
+    let model = crate::load_causal_decoder(&assets)?.with_metal_runtime()?;
+    let prompt: Vec<_> = (0..33).map(|i| 7 + i * 31).collect();
+    check_ahead(&model, &prompt)
+}
+
+#[cfg(all(test, feature = "devtools"))]
+mod fixture;
+
+#[cfg(all(test, feature = "devtools"))]
+#[test]
+#[ignore = "synthetic hybrid Qwen MoE requires Metal"]
+fn qwen_ahead_wrap_stop_and_rejection_synthetic() -> Result<()> {
+    let model = fixture::hybrid_moe()?.with_metal_runtime()?;
+    let prompt: Vec<_> = (0..33).map(|i| (7 + i * 31) % 97).collect();
+    check_ahead(&model, &prompt)
+}
+
+#[cfg(all(test, feature = "devtools"))]
+fn check_ahead(model: &CausalDecoder, prompt: &[usize]) -> Result<()> {
     use crate::metal_backend::ops::shadow;
     fn snapshot(cache: &CausalDecoderCache) -> Result<Vec<u32>> {
         let mut words = Vec::new();
@@ -185,16 +254,10 @@ fn qwen_ahead_wrap_stop_and_rejection_real() -> Result<()> {
         assert!(!words.is_empty());
         Ok(words)
     }
-    shadow::qwen_witness_policy()?;
-    let dir = crate::runtime_flags::env_var_os("SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL")
-        .ok_or_else(|| InferError::Config("missing Qwen MoE target".into()))?;
-    let assets = crate::ModelAssets::load_local(std::path::Path::new(&dir))?;
-    let model = crate::load_causal_decoder(&assets)?.with_metal_runtime()?;
     let options = GenerationOptions::default();
-    let prompt: Vec<_> = (0..33).map(|i| 7 + i * 31).collect();
     let fresh = || {
         model
-            .resident_reference_start(&prompt, 16, false)
+            .resident_reference_start(prompt, 16, false)
             .map(|(cache, _)| cache)
     };
     let mut reference = fresh()?;
@@ -223,8 +286,35 @@ fn qwen_ahead_wrap_stop_and_rejection_real() -> Result<()> {
             .ok_or_else(|| InferError::Metal("missing pipeline".into()))
     };
     let mut cache = fresh()?;
+    // Discard a recording at a future position. Its slot and logical
+    // cursors must be reusable, even after a later layer refuses an append.
+    let before = snapshot(&cache)?;
+    let base = cache.position;
+    drop(model.record_qwen_token(&mut cache, ResidentDecodeInput::CpuToken(17), base + 1, 1)?);
+    assert_eq!(cache.position, base);
+    assert!(snapshot(&cache)? == before);
+    let capacity = cache
+        .layers
+        .iter()
+        .find_map(|l| l.full.as_ref())
+        .expect("invariant: full attention")
+        .capacity();
+    assert!(matches!(
+        model.record_qwen_token(&mut cache, ResidentDecodeInput::CpuToken(17), capacity, 0),
+        Err(InferError::Dimension(message)) if message.contains("resident KV append: capacity")
+    ));
+    assert_eq!(cache.position, base);
+    assert!(snapshot(&cache)? == before);
     let trace = shadow::capture_routes(|| run(&mut cache, &options))?;
     assert!(trace.visited.contains("qwen_ahead"));
+    let ops = crate::runtime_flags::QwenOps::resolve();
+    for (enabled, route) in [
+        (ops.linear, "qwen_resident"),
+        (ops.norm, "qwen_norm"),
+        (ops.moe, "qwen_moe"),
+    ] {
+        assert_eq!(trace.visited.contains(route), enabled, "{route}");
+    }
     assert_eq!(trace.output.tokens, original.tokens);
     assert_eq!(trace.output.decode_tokens, 9);
     assert_eq!(cache.position, prompt.len() + 9);

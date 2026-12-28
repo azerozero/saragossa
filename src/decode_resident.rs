@@ -78,9 +78,9 @@ mod sink_tests;
 mod tests;
 
 pub(crate) use self::arena::install_pipeline_scratch_slot;
-pub(crate) use self::attention::FullAttentionMetalState;
 #[cfg(test)]
 pub(crate) use self::attention::ROPE_APPEND_KV_HITS;
+pub(crate) use self::attention::{FullAttentionMetalState, KvCursor};
 pub(crate) use self::gpu_position::{check_gpu_position_rows, GpuPosition};
 #[cfg(test)]
 pub(crate) use self::layers::QKV_CONCAT_NO_GATE_HITS;

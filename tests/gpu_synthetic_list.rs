@@ -306,6 +306,37 @@ fn both_shards_route_the_expected_batches() {
 }
 
 #[test]
+fn qwen_decoder_oracles_have_isolated_ops_flags() {
+    for (test, required) in [
+        (
+            "mtp_fixed_depths_match_ar_synthetic",
+            "SARAGOSSA_OPS_SHADOW=1",
+        ),
+        (
+            "qwen_ahead_wrap_stop_and_rejection_synthetic",
+            "SARAGOSSA_OPS_QWEN_ENCODE_AHEAD=1",
+        ),
+    ] {
+        let arm = GPU_WORKFLOW
+            .split_once(&format!("*::{test})"))
+            .and_then(|(_, tail)| tail.split_once(";;"))
+            .expect("invariant: isolated Qwen test arm")
+            .0;
+        for flag in [
+            required,
+            "SARAGOSSA_OPS_QWEN_LINEAR=1",
+            "SARAGOSSA_OPS_QWEN_NORM=1",
+        ] {
+            assert!(
+                arm.split_whitespace().any(|word| word == flag),
+                "{test} missing {flag}"
+            );
+        }
+        assert!(arm.trim_end().ends_with(r#"run_oracles "$test""#), "{test}");
+    }
+}
+
+#[test]
 fn routing_rejects_missing_misdirected_or_reclassified_tests() {
     let ordinary = "decoder::tests::mtp_bf16_busy_claim_memory_guard_cleans_setup";
     for changed in [

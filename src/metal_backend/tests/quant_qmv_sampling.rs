@@ -1721,7 +1721,7 @@ fn qmm_skinny_u4_gs64_matches_qmv_for_5_to_31_rows() -> Result<()> {
 }
 
 /// Pseudo-random u4 gs64 weight with the MLX profile (`b ≈ −7.5·s`, varied scales).
-fn test_affine_random_u4(
+pub(crate) fn test_affine_random_u4(
     out_dim: usize,
     in_dim: usize,
     seed: u64,

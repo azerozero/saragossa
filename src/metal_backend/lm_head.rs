@@ -462,7 +462,14 @@ impl MetalExecutor {
             )));
         }
         #[cfg(test)]
-        super::ops::shadow::save(self, &encoder, &[("head logits", &logits_buffer, out_dim)])?;
+        super::ops::shadow::save(
+            self,
+            &encoder,
+            &[
+                ("head state", input_buffer, in_dim),
+                ("head logits", &logits_buffer, out_dim),
+            ],
+        )?;
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "argmax")?;
         self.encode_argmax(
@@ -705,6 +712,15 @@ impl MetalExecutor {
                 "argmax Metal projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
+        #[cfg(test)]
+        super::ops::shadow::save(
+            self,
+            encoder,
+            &[
+                ("draft state", matmul_input, in_dim),
+                ("draft logits", &logits_buffer, out_dim),
+            ],
+        )?;
         self.encode_argmax_blocks(
             encoder,
             &logits_buffer,
@@ -842,7 +858,10 @@ impl MetalExecutor {
         super::ops::shadow::save(
             self,
             &encoder,
-            &[("head logits", &logits_buffer, logits_len)],
+            &[
+                ("head state", matmul_input, rows * in_dim),
+                ("head logits", &logits_buffer, logits_len),
+            ],
         )?;
         #[cfg(all(test, feature = "devtools"))]
         if row_trace::active() {

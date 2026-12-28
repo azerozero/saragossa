@@ -670,6 +670,38 @@ struct AttentionSinks {
     kernels: SinkKernels,
 }
 
+/// The append encoders mutate only the stored length. Keep its absolute
+/// position conversion and bounds usable without allocating Metal buffers.
+pub(crate) struct KvCursor<'a> {
+    pub(crate) len: &'a mut usize,
+    pub(crate) base: usize,
+    pub(crate) floor: usize,
+    pub(crate) capacity: usize,
+}
+
+fn stored_row(base: usize, row: usize, label: &str) -> Result<usize> {
+    row.checked_sub(base).ok_or_else(|| {
+        InferError::Dimension(format!(
+            "{label}: row {row} outside the bounded K/V (base {base})"
+        ))
+    })
+}
+
+impl KvCursor<'_> {
+    pub(crate) fn truncate(self, len: usize) -> Result<()> {
+        let stored = stored_row(self.base, len, "truncate KV")?;
+        if stored > self.capacity || stored < self.floor {
+            return Err(InferError::Dimension(format!(
+                "truncate KV {len} outside [{}, {}] (base, adopted prefix, capacity)",
+                self.base + self.floor,
+                self.base + self.capacity
+            )));
+        }
+        *self.len = stored;
+        Ok(())
+    }
+}
+
 impl FullAttentionMetalState {
     /// Physical bytes of the K/V payloads (excluding quantized scales).
     #[cfg(feature = "tts")]
@@ -784,12 +816,7 @@ impl FullAttentionMetalState {
 
     /// Buffer row of the absolute row `row`.
     fn stored_row(&self, row: usize, label: &str) -> Result<usize> {
-        row.checked_sub(self.base).ok_or_else(|| {
-            InferError::Dimension(format!(
-                "{label}: row {row} outside the bounded K/V (base {})",
-                self.base
-            ))
-        })
+        stored_row(self.base, row, label)
     }
 
     /// Truncates the number of valid K/V rows without copying the buffers.
@@ -830,17 +857,17 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    pub(crate) fn truncate(&mut self, len: usize) -> Result<()> {
-        let stored = self.stored_row(len, "truncate KV")?;
-        if stored > self.capacity || stored < self.floor {
-            return Err(InferError::Dimension(format!(
-                "truncate KV {len} outside [{}, {}] (base, adopted prefix, capacity)",
-                self.base + self.floor,
-                self.base + self.capacity
-            )));
+    pub(crate) fn cursor(&mut self) -> KvCursor<'_> {
+        KvCursor {
+            len: &mut self.len,
+            base: self.base,
+            floor: self.floor,
+            capacity: self.capacity,
         }
-        self.len = stored;
-        Ok(())
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) -> Result<()> {
+        self.cursor().truncate(len)
     }
 
     /// After a tree verification appended from absolute row

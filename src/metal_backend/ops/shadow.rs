@@ -45,6 +45,52 @@ pub(crate) fn qwen_witness_rows() -> &'static [usize] {
     }
 }
 
+#[test]
+fn qwen_resident_witness_profiles_without_device() -> std::io::Result<()> {
+    use crate::runtime_flags as flags;
+    const CHILD: &str = "OPS7_PROFILE_PROBE";
+    if let Some(expected) = flags::env_var_exact(CHILD) {
+        qwen_witness_policy().expect("invariant: isolated witness profile");
+        assert_eq!(flags::prefill_resident_enabled(), expected == "1");
+        assert_eq!(flags::mtp_prefill_resident_enabled(), expected == "1");
+        assert!(flags::prefill_dense_resident_enabled());
+        return Ok(());
+    }
+
+    // Installation and the resolved flags are process-wide OnceLocks.
+    for (profile, enable) in [("exact", false), ("exact", true), ("default", true)] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "metal_backend::ops::shadow::qwen_resident_witness_profiles_without_device",
+                "--nocapture",
+            ])
+            .env(CHILD, if enable { "1" } else { "0" })
+            .env("OPS7_PROFILE", profile)
+            .env("SARAGOSSA_RUST_PREFILL_DENSE_RESIDENT", "1");
+        for key in ["RUST_PREFILL_RESIDENT", "RUST_MTP_PREFILL_RESIDENT"] {
+            child.env_remove(format!("RETI_{key}"));
+            let key = format!("SARAGOSSA_{key}");
+            if enable {
+                child.env(key, "1");
+            } else {
+                child.env_remove(key);
+            }
+        }
+        let output = child.output()?;
+        let report = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{report}");
+        for key in ["prefill_resident", "mtp_prefill_resident"] {
+            assert!(
+                report.contains(&format!("acceleration.{key} = {enable}")),
+                "{report}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Trace {
     layer: usize,
@@ -52,6 +98,7 @@ struct Trace {
     rows: Vec<(&'static str, usize, usize)>,
     verification: Vec<(bool, usize)>,
     entries: Vec<(String, Buffer)>,
+    terminal: Vec<(String, Vec<u32>)>,
     visited: BTreeSet<&'static str>,
 }
 
@@ -100,6 +147,7 @@ fn capture_mode<T>(routes_only: bool, run: impl FnOnce() -> Result<T>) -> Result
             read_u32_buffer(&buffer, buffer.length() as usize / 4)?,
         ));
     }
+    words.extend(trace.terminal);
     Ok(Capture {
         output,
         words,
@@ -107,6 +155,14 @@ fn capture_mode<T>(routes_only: bool, run: impl FnOnce() -> Result<T>) -> Result
         rows: trace.rows,
         verification: trace.verification,
     })
+}
+
+/// Append already synchronized host snapshots after the encoded copies.
+pub(crate) fn terminal(name: &str, values: Vec<u32>) {
+    TRACE.with_borrow_mut(|slot| {
+        let trace = slot.as_mut().expect("invariant: active shadow trace");
+        trace.terminal.push((name.to_owned(), values));
+    });
 }
 
 pub(crate) fn active() -> bool {
