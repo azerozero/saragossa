@@ -2,9 +2,18 @@
 use super::*;
 
 fn both_modes(check: impl Fn(&mut MetalExecutor) -> Result<()>) -> Result<()> {
-    // Record both outcomes even if the first comparison fails on the old kernels.
+    // CI runs both. The audit runner isolates each mode in its own process
+    // so even a panic or a driver failure cannot suppress the other result.
+    let selected = std::env::var("SARAGOSSA_TEST_SIBLING_MODE").ok();
+    assert!(matches!(
+        selected.as_deref(),
+        None | Some("fast" | "precise")
+    ));
     let mut result = Ok(());
     for (fast, mode) in [(true, "fast"), (false, "precise")] {
+        if selected.as_ref().is_some_and(|s| s != mode) {
+            continue;
+        }
         let outcome = with_metal_fast_math_override(fast, || check(&mut MetalExecutor::new()?));
         match &outcome {
             Ok(()) => eprintln!("sibling {mode} ok"),
@@ -22,6 +31,36 @@ fn same(label: &str, reference: &[u32], candidate: &[u32]) -> Result<()> {
             "sibling mismatch {label} word {i} reference={:08x} candidate={:08x}",
             reference[i], candidate[i]
         )));
+    }
+    Ok(())
+}
+
+// Compile the runner's instrumented copies separately. Tracing can perturb
+// contraction, so report both outputs and only compare uninstrumented kernels.
+fn trace_prefill(
+    ex: &MetalExecutor,
+    family: &str,
+    original: [u32; 3],
+    run: impl Fn(&ComputePipelineState, u32, Option<&Buffer>) -> Result<Vec<u32>>,
+) -> Result<()> {
+    let Some(path) = std::env::var_os("SARAGOSSA_TEST_SIBLING_TRACE") else {
+        return Ok(());
+    };
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| InferError::Metal(format!("trace source: {e}")))?;
+    let lib = compile_library(&ex.device, &source, true, "prefill trace")?;
+    for (variant, expected) in ["", "mid_", "long_"].into_iter().zip(original) {
+        let name = format!("{family}_attention_prefill_{variant}f32");
+        let pso = pipeline(&lib, &ex.device, &name)?;
+        // Two scores, max, two shifts and exponentials, sum, reciprocal,
+        // two output-pass shifts and two normalized weights at position 1.
+        let buf = ex.buffer_from_slice(&[f32::NAN; 13], "trace")?;
+        let words = run(&pso, 2, Some(&buf))?;
+        let data = read_u32_buffer(&buf, 13)?;
+        eprintln!(
+            "prefill trace {name} original={expected:08x} instrumented={:08x} data={data:08x?}",
+            words[128]
+        );
     }
     Ok(())
 }
@@ -58,7 +97,10 @@ fn prefill(ex: &MetalExecutor, window: Option<u32>) -> Result<()> {
         let q = ex.buffer_from_slice(&q, "sibling_q")?;
         let k = ex.buffer_from_slice(&k, "sibling_k")?;
         let v = ex.buffer_from_slice(&v, "sibling_v")?;
-        let run = |pipeline: &ComputePipelineState, seq: u32| -> Result<Vec<u32>> {
+        let run = |pipeline: &ComputePipelineState,
+                   seq: u32,
+                   trace: Option<&Buffer>|
+         -> Result<Vec<u32>> {
             // Only dispatch the common prefix. This exercises the length guards
             // without a quadratic 2049-row fallback on the virtual CI GPU.
             let rows = seq.min(3);
@@ -78,6 +120,9 @@ fn prefill(ex: &MetalExecutor, window: Option<u32>) -> Result<()> {
                     "dims",
                 )?;
                 set_f32_bytes(enc, 5, &scale, "scale")?;
+                if let Some(trace) = trace {
+                    enc.set_buffer(6, Some(trace), 0);
+                }
                 enc.dispatch_thread_groups(
                     MTLSize::new(1, rows.into(), 1),
                     MTLSize::new(256, 1, 1),
@@ -85,15 +130,30 @@ fn prefill(ex: &MetalExecutor, window: Option<u32>) -> Result<()> {
                 Ok(())
             })?;
             let words = read_u32_buffer(&out, len)?;
-            assert!(words.iter().all(|&x| f32::from_bits(x).is_finite()));
-            assert!((0.5..0.6).contains(&f32::from_bits(words[d])));
+            if trace.is_none() {
+                assert!(words.iter().all(|&x| f32::from_bits(x).is_finite()));
+                assert!((0.5..0.6).contains(&f32::from_bits(words[d])));
+            }
             Ok(words)
         };
         for seq in [2, 256, 257, 2048] {
-            let stored = run(mid, seq)?;
-            let recomputed = run(long, if seq == 2048 { 2049 } else { seq })?;
+            let stored = run(mid, seq, None)?;
+            let recomputed = run(long, if seq == 2048 { 2049 } else { seq }, None)?;
             if seq <= 256 {
-                same("short/long", &run(short, seq)?, &recomputed)?;
+                let reference = run(short, seq, None)?;
+                if seq == 2 && scale[1] == 1.0 && window != Some(2049) {
+                    let family = if window.is_some() {
+                        "windowed"
+                    } else {
+                        "causal"
+                    };
+                    if let Err(e) =
+                        trace_prefill(ex, family, [reference[d], stored[d], recomputed[d]], run)
+                    {
+                        eprintln!("prefill trace error {e}");
+                    }
+                }
+                same("short/long", &reference, &recomputed)?;
             }
             same("mid/long", &stored, &recomputed)?;
         }

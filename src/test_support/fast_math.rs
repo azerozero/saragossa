@@ -75,7 +75,10 @@ const SITES: &[(&str, &[&str])] = &[
     ("src/metal_backend/tests/na_gemm_delta.rs", &[GLOBAL; 2]),
     ("src/metal_backend/tests/na_gemm_u8.rs", &[GLOBAL; 2]),
     ("src/metal_backend/tests/rows_exact.rs", &[GLOBAL]),
-    ("src/metal_backend/tests/sibling_arithmetic.rs", &[GLOBAL]),
+    (
+        "src/metal_backend/tests/sibling_arithmetic.rs",
+        &[GLOBAL; 2],
+    ),
     ("src/tts_codec_gpu.rs", &[GLOBAL]),
     ("src/tts_codec_gpu/prefix.rs", &[PRECISE]),
 ];
