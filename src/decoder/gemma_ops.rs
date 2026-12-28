@@ -1,9 +1,103 @@
-//! Frozen replay of the long MLX prompts, including their first forced tokens.
+//! Synthetic resident decode and frozen replay of the long MLX prompts.
 //! Numerical qualification remains in golden::kld, with its own gates.
 use super::*;
 use crate::golden::external::{json, TestResult};
 use crate::metal_backend::ops::shadow::{self, gemma};
 use crate::runtime_flags as flags;
+
+fn sliding_decoder() -> Result<CausalDecoder> {
+    let mut weights = tests::test_weights();
+    for norm in [
+        "post_attention_layernorm",
+        "pre_feedforward_layernorm",
+        "post_feedforward_layernorm",
+        "self_attn.q_norm",
+        "self_attn.k_norm",
+    ] {
+        weights.insert(
+            format!("layers.0.{norm}.weight"),
+            Tensor::from_vec(vec![2], vec![0.75, 1.25])?,
+        );
+    }
+    for projection in ["gate_proj", "up_proj", "down_proj"] {
+        weights.insert(
+            format!("layers.0.mlp.{projection}.weight"),
+            Tensor::from_vec(vec![2, 2], vec![0.3, -0.5, 0.1, 0.4])?,
+        );
+    }
+    CausalDecoder::from_tensors(
+        weights,
+        CausalDecoderConfig {
+            is_gemma4: true,
+            layer_types: vec!["sliding_attention".into()],
+            sliding_window: Some(2),
+            head_dim: Some(2),
+            attention_value_norm: true,
+            query_pre_attn_scalar: Some(256.0),
+            activation: crate::Activation::GeluTanh,
+            ..CausalDecoderConfig::default()
+        },
+    )?
+    .with_metal_runtime()
+}
+
+#[test]
+#[ignore = "synthetic Metal Gemma decode across the sliding window boundary"]
+fn gemma_decode_witness_synthetic() -> Result<()> {
+    let mut model = sliding_decoder()?;
+    assert_eq!(model.plan.layers[0].resident.sliding_window, Some(2));
+    let mut cache = model.empty_cache();
+    assert!(model.setup_resident_full_decode(&mut cache, 3, 0, false)?);
+    let mut reference = None;
+    for ops in gemma::switch_cases() {
+        // Attachment resolves process defaults. Override only this test's executor.
+        model
+            .runtime
+            .metal
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .expect("invariant: the fixture owns its executor")
+            .gemma_ops = ops;
+        model.reset_resident_decode_cache(&mut cache)?;
+        let mut bits = Vec::new();
+        for token in [0, 1, 2] {
+            // At position 2 the window excludes key 0, which stays in the cache.
+            let trace = shadow::capture(|| model.resident_reference_step(&mut cache, token))?;
+            for (site, enabled) in [
+                ("gemma_dense", ops.linear),
+                ("gemma_norm", ops.norm),
+                ("gemma_value", ops.norm),
+                ("gemma_decode_window", ops.window),
+            ] {
+                assert_eq!(
+                    trace.visited.contains(site),
+                    enabled,
+                    "{ops:?} {site} token={token}"
+                );
+            }
+            assert_eq!(trace.output.len(), 3);
+            assert!(trace.output.iter().all(|v| v.is_finite()));
+            bits.extend(trace.output.into_iter().map(f32::to_bits));
+        }
+        assert_eq!(cache.position, 3);
+        let kv = cache.layers[0]
+            .full
+            .as_ref()
+            .expect("invariant: resident KV");
+        assert_eq!(kv.len(), 3);
+        let (keys, values) = kv.read_rows(0, kv.len())?;
+        assert_eq!((keys.len(), values.len()), (6, 6));
+        assert!(keys.iter().chain(&values).all(|v| v.is_finite()));
+        bits.extend(keys.into_iter().chain(values).map(f32::to_bits));
+        if let Some(expected) = &reference {
+            assert_eq!(&bits, expected, "{ops:?} logits and KV");
+        } else {
+            assert_eq!(ops, flags::GemmaOps::default());
+            reference = Some(bits);
+        }
+    }
+    Ok(())
+}
 
 #[derive(serde::Deserialize)]
 struct Prompt {

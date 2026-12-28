@@ -3,6 +3,22 @@ use super::*;
 use crate::{runtime_flags as flags, InferError};
 use sha2::{Digest, Sha256};
 
+/// Exercise each plan in isolation before checking their composition.
+pub(crate) fn switch_cases() -> [flags::GemmaOps; 5] {
+    [
+        [false; 3],
+        [true, false, false],
+        [false, true, false],
+        [false, false, true],
+        [true; 3],
+    ]
+    .map(|[linear, norm, window]| flags::GemmaOps {
+        linear,
+        norm,
+        window,
+    })
+}
+
 pub(crate) fn routes(
     ex: &MetalExecutor,
     encoder: &ComputeCommandEncoderRef,

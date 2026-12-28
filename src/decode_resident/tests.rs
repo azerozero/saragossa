@@ -3,6 +3,7 @@ use super::*;
 use crate::metal_backend::ops::shadow::{self, gemma};
 use crate::metal_backend::rope::create_rope_frequencies;
 use crate::metal_backend::EncoderEndGuard;
+use crate::runtime_flags::GemmaOps;
 
 // Minimal kernels for the synthetic chain: `scale` (out = in*s) and
 // `add` (out = a+b). Enough to exercise ping-pong + scratch + persistent
@@ -748,12 +749,18 @@ struct GemmaTailCase {
     layer_scalar: f32,
 }
 
-fn run_gemma_dense_tail_case(case: GemmaTailCase) -> Result<()> {
+fn check_gemma_tail_routes(trace: &shadow::Capture<()>, ops: GemmaOps) {
+    for (site, enabled) in [("gemma_dense", ops.linear), ("gemma_norm", ops.norm)] {
+        assert_eq!(trace.visited.contains(site), enabled, "{ops:?} {site}");
+    }
+}
+
+fn run_gemma_dense_tail_case(case: GemmaTailCase, ops: GemmaOps) -> Result<()> {
     let Some(mut state) = try_state()? else {
         return Ok(());
     };
     let mut executor = MetalExecutor::new()?;
-    executor.gemma_ops = crate::runtime_flags::GemmaOps::resolve();
+    executor.gemma_ops = ops;
     let eps = 1.0e-6_f32;
     let hidden_data: Vec<f32> = (0..case.rows * case.hidden)
         .map(|idx| gemma_tail_value(case.seed, idx, 0.7) * case.embed_scale)
@@ -824,6 +831,7 @@ fn run_gemma_dense_tail_case(case: GemmaTailCase) -> Result<()> {
         "ops8-path dense-decode rows={} {:?}",
         case.rows, trace.visited
     );
+    check_gemma_tail_routes(&trace, ops);
 
     let gpu = read_f32(&out_buf);
     gemma::digest("dense decode", &gpu);
@@ -838,6 +846,10 @@ fn run_gemma_dense_tail_case(case: GemmaTailCase) -> Result<()> {
 #[test]
 fn gemma_dense_tail_resident_matches_per_op_oracle() -> Result<()> {
     gemma::policy()?;
+    run_gemma_dense_tails(GemmaOps::resolve())
+}
+
+fn run_gemma_dense_tails(ops: GemmaOps) -> Result<()> {
     for case in [
         GemmaTailCase {
             rows: 1,
@@ -864,7 +876,7 @@ fn gemma_dense_tail_resident_matches_per_op_oracle() -> Result<()> {
             layer_scalar: 0.8,
         },
     ] {
-        run_gemma_dense_tail_case(case)?;
+        run_gemma_dense_tail_case(case, ops)?;
     }
     Ok(())
 }
@@ -987,6 +999,25 @@ fn gemma_parallel_tail_decode_resident_matches_cpu() -> Result<()> {
     let Some(mut state) = try_state()? else {
         return Ok(());
     };
+    run_gemma_parallel_tail(&mut state, GemmaOps::resolve())
+}
+
+#[test]
+#[ignore = "synthetic Metal Gemma decode tails with shared projections and RMS"]
+fn gemma_decode_tails_synthetic() -> Result<()> {
+    let mut state =
+        try_state()?.ok_or_else(|| InferError::Metal("Gemma tails require Metal".into()))?;
+    // Attention runs before both tails. The full decoder witness checks its window.
+    let ops = GemmaOps {
+        linear: true,
+        norm: true,
+        window: false,
+    };
+    run_gemma_dense_tails(ops)?;
+    run_gemma_parallel_tail(&mut state, ops)
+}
+
+fn run_gemma_parallel_tail(state: &mut DecodeResidentState, ops: GemmaOps) -> Result<()> {
     const HIDDEN: usize = 4;
     const DENSE_INTER: usize = 6;
     const MOE_INTER: usize = 4;
@@ -996,7 +1027,7 @@ fn gemma_parallel_tail_decode_resident_matches_cpu() -> Result<()> {
     const LAYER_SCALE: f32 = 0.93;
 
     let mut executor = MetalExecutor::new()?;
-    executor.gemma_ops = crate::runtime_flags::GemmaOps::resolve();
+    executor.gemma_ops = ops;
     let hidden = crate::Tensor::row(vec![0.8, -0.4, 0.3, -0.2])?;
     let pre_ffn = gemma_tail_norm(HIDDEN, 311)?;
     let post_ffn_1 = gemma_tail_norm(HIDDEN, 313)?;
@@ -1101,6 +1132,7 @@ fn gemma_parallel_tail_decode_resident_matches_cpu() -> Result<()> {
         commit_and_wait(command_buffer)
     })?;
     eprintln!("ops8-path parallel-decode rows=1 {:?}", trace.visited);
+    check_gemma_tail_routes(&trace, ops);
 
     let gpu = read_f32(&out_buf);
     gemma::digest("parallel decode", &gpu);

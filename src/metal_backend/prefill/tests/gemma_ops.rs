@@ -153,18 +153,7 @@ fn witness(parallel: bool) -> Result<()> {
             eprintln!("ops8-path {label} {:?}", trace.visited);
             if compare {
                 // A new prefill owns fresh KV and the exact same input every time.
-                for [linear, norm, window] in [
-                    [false; 3],
-                    [true, false, false],
-                    [false, true, false],
-                    [false, false, true],
-                    [true; 3],
-                ] {
-                    let ops = GemmaOps {
-                        linear,
-                        norm,
-                        window,
-                    };
+                for ops in gemma::switch_cases() {
                     if ops == selected {
                         continue;
                     }
