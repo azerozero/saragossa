@@ -26,11 +26,52 @@ fn state(cache: &CausalDecoderCache) -> Result<()> {
             let (k, v) = kv.read_rows(0, kv.len())?;
             digest(&format!("{name} k"), &k);
             digest(&format!("{name} v"), &v);
+        } else if cache.resident.is_none() && layer.kv_dim.is_some() {
+            assert_eq!(layer.len(), cache.position);
+            assert_eq!(layer.keys.len(), layer.values.len());
+            digest(&format!("{name} k"), &layer.keys.to_vec());
+            digest(&format!("{name} v"), &layer.values.to_vec());
         } else {
             return Err(InferError::Metal(format!("missing resident state {name}")));
         }
     }
     assert!(scans > 0);
+    Ok(())
+}
+
+/// Exercise the ordinary exact prefill entry. The strict KL entry requires
+/// a resident arena and returns an unnormalized hidden state instead.
+#[test]
+#[ignore = "requires a local hybrid Qwen target and Metal"]
+fn qwen_per_op_witness_real() -> Result<()> {
+    shadow::qwen_witness_policy()?;
+    assert!(!crate::runtime_flags::prefill_resident_enabled());
+    assert!(!crate::runtime_flags::mtp_prefill_resident_enabled());
+    assert!(!crate::runtime_flags::prefill_batched_enabled());
+    let dir = crate::runtime_flags::env_var_os("SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL")
+        .ok_or_else(|| InferError::Config("missing Qwen target".into()))?;
+    let assets = crate::ModelAssets::load_local(std::path::Path::new(&dir))?;
+    let model = crate::load_causal_decoder(&assets)?.with_metal_runtime()?;
+    let prompt: Vec<_> = (0..33).map(|i| 7 + i * 31).collect();
+    // Capture only prefill. The head and continuation must not satisfy its route checks.
+    let trace = shadow::capture_routes(|| model.prefill_cache_state_reused(&prompt))?;
+    eprintln!("ops7-path {:?}", trace.visited);
+    let (mut cache, mut hidden, reused) = trace.output;
+    assert_eq!(reused, 0);
+    assert!(cache.resident.is_none());
+    for (offset, name) in ["initial logits", "continuation"].into_iter().enumerate() {
+        if offset != 0 {
+            hidden = model.next_final_state_cached(&mut cache, 42)?;
+        }
+        assert_eq!(cache.position, prompt.len() + offset);
+        state(&cache)?;
+        digest("per-op state", hidden.data());
+        let logits = model
+            .lm_head
+            .forward_with_runtime(&hidden, model.forward_runtime())?;
+        assert!(logits.data().iter().all(|v| v.is_finite()));
+        digest(name, logits.data());
+    }
     Ok(())
 }
 

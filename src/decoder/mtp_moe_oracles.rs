@@ -8,6 +8,7 @@ use super::mtp::{MtpLoadContext, MtpMoeQuant};
 use super::*;
 use crate::oracle::cosine;
 use safetensors::SafeTensors;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 /// Draft agreement prompts: ≥ 1024 generated positions (Fable 4).
@@ -424,7 +425,7 @@ fn mtp_moe_draft_agreement_and_quantization_loss() -> Result<()> {
 
 /// Router logit gap between the 8th and 9th expert: below a threshold,
 /// CPU and GPU may route differently without a bug.
-fn router_margin(head: &MtpHead, mlp_input: &Tensor) -> Result<f32> {
+fn router_margin(head: &MtpHead, mlp_input: &Tensor, router_bits: &mut Sha256) -> Result<f32> {
     let FeedForward::Moe(moe) = &head.layer.mlp else {
         return Err(InferError::Config("non-MoE MTP head".to_string()));
     };
@@ -433,6 +434,8 @@ fn router_margin(head: &MtpHead, mlp_input: &Tensor) -> Result<f32> {
         .forward_with_runtime(mlp_input, ForwardRuntime::cpu())?
         .data()
         .to_vec();
+    // Preserve expert order. Equal margins can hide a change of expert IDs.
+    router_bits.update(bytemuck::cast_slice(&logits));
     logits.sort_by(|a, b| b.total_cmp(a));
     Ok(logits[top_k - 1] - logits[top_k])
 }
@@ -486,6 +489,8 @@ fn mtp_moe_resident_block_matches_cpu_oracle() -> Result<()> {
     assert!(model.setup_resident_full_decode(&mut cache, sequence.len() + 4, 0, false)?);
     let mut cpu_cache = LayerKvCache::default();
     let (mut cosines, mut ties, mut flips, mut max_rel) = (Vec::new(), 0usize, 0usize, 0f32);
+    let mut router_bits = Sha256::new();
+    let mut resident_bits = Sha256::new();
     let first = sequence.len() - 1 - POSITIONS.min(sequence.len() - 1);
     for position in 0..sequence.len() - 1 {
         let row = Tensor::row(states.row_slice(position)?.to_vec())?;
@@ -512,7 +517,8 @@ fn mtp_moe_resident_block_matches_cpu_oracle() -> Result<()> {
         }
         let cos = cosine(cpu_post.data(), &gpu_post);
         cosines.push(cos);
-        let margin = router_margin(head, &mlp_input)?;
+        let margin = router_margin(head, &mlp_input, &mut router_bits)?;
+        resident_bits.update(bytemuck::cast_slice(&gpu_post));
         let tie = margin < ROUTER_TIE;
         ties += usize::from(tie);
         let diff = cpu_post
@@ -548,10 +554,20 @@ fn mtp_moe_resident_block_matches_cpu_oracle() -> Result<()> {
     }
     let count = cosines.len();
     let cos = median(cosines);
+    // Keep the evidence even when a guard fails. The CPU router consumes
+    // states from a GPU-generated sequence, which can differ between arms.
+    eprintln!(
+        "G2-bits sequence={:02x?} states={:02x?} cpu_router={:02x?} resident={:02x?}",
+        Sha256::digest(bytemuck::cast_slice(&sequence)),
+        Sha256::digest(bytemuck::cast_slice(states.data())),
+        router_bits.finalize(),
+        resident_bits.finalize(),
+    );
     eprintln!(
         "G2 positions={count} median_cosine={cos:.6} max_rel_excl_ties={max_rel:.4e} \
          router_ties={ties} argmax_flips={flips}"
     );
+    assert_eq!(count, POSITIONS, "G2: incomplete sample");
     assert!(cos >= 0.999, "G2: median cosine {cos}");
     assert!(max_rel <= 2e-2, "G2: relative gap {max_rel}");
     assert!(
