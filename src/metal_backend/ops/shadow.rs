@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 /// Test processes install the same preset as the CLI before the first
 /// executor is built. No profile is installed during ordinary test runs.
 pub(crate) fn qwen_witness_policy() -> Result<()> {
-    let Ok(name) = std::env::var("OPS7_PROFILE") else {
+    let Some(name) = crate::runtime_flags::env_var_exact("OPS7_PROFILE") else {
         return Ok(());
     };
     let preset = match name.as_str() {
@@ -36,7 +36,7 @@ pub(crate) fn qwen_witness_policy() -> Result<()> {
 }
 
 pub(crate) fn qwen_witness_rows() -> &'static [usize] {
-    if std::env::var("OPS7_EDGES").as_deref() == Ok("1") {
+    if crate::runtime_flags::env_var_exact("OPS7_EDGES").as_deref() == Some("1") {
         &[
             1, 2, 8, 31, 32, 33, 255, 256, 257, 1023, 1024, 1025, 2047, 2048, 2049,
         ]

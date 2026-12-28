@@ -86,22 +86,22 @@ fn rollback_matrix(model: &CausalDecoder, cache: &mut CausalDecoderCache) -> Res
 #[ignore = "requires a local hybrid Qwen target and Metal"]
 fn qwen_resident_witness_real() -> Result<()> {
     shadow::qwen_witness_policy()?;
-    let dir = std::env::var_os("SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL")
+    let dir = crate::runtime_flags::env_var_os("SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL")
         .ok_or_else(|| InferError::Config("missing Qwen target".into()))?;
     let assets = crate::ModelAssets::load_local(std::path::Path::new(&dir))?;
     let mut model = crate::load_causal_decoder(&assets)?.with_metal_runtime()?;
-    let mtp = std::env::var("OPS7_MTP").as_deref() == Ok("1");
+    let mtp = crate::runtime_flags::env_var_exact("OPS7_MTP").as_deref() == Some("1");
     if mtp {
         model = model.with_mtp_weights(&assets.mtp)?;
         assert!(model.mtp.is_some());
     }
-    let rows = std::env::var("OPS7_PROMPT")
+    let rows = crate::runtime_flags::env_var_exact("OPS7_PROMPT")
         .map_or(Ok(33), |s| s.parse::<usize>())
         .map_err(|e| InferError::Config(e.to_string()))?;
     assert!(shadow::qwen_witness_rows().contains(&rows));
     let prompt: Vec<_> = (0..rows).map(|i| 7 + i * 31).collect();
     let trace = shadow::capture_routes(|| -> Result<()> {
-        let blocking = std::env::var("OPS7_ROLLBACK").as_deref() == Ok("1");
+        let blocking = crate::runtime_flags::env_var_exact("OPS7_ROLLBACK").as_deref() == Some("1");
         let (mut cache, hidden) =
             model.resident_reference_start(&prompt, if blocking { 160 } else { 32 }, false)?;
         assert!(model.resident_layer_batch_supported(

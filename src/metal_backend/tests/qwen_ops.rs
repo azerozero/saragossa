@@ -119,7 +119,7 @@ fn qwen_projection_witness_synthetic() -> Result<()> {
         LinearWeight::Dense(Tensor::from_vec(vec![n, k], data)?),
     )?;
     // NOTE: Compiling the micro library requires a tensor-capable host.
-    if std::env::var("OPS7_MICRO").as_deref() == Ok("1") {
+    if crate::runtime_flags::env_var_exact("OPS7_MICRO").as_deref() == Some("1") {
         use crate::MicroMode::*;
         // NOTE: Both independent products already use the rounded GEMM input.
         let pair = [Nvfp4, Mxfp4].map(|mode| -> Result<_> {
