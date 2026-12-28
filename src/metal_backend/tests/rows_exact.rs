@@ -491,16 +491,36 @@ fn rows_exact_linear_block() -> Result<()> {
 }
 
 fn rows_exact_linear_block_body() -> Result<()> {
+    check_linear_blocks(
+        &[
+            ("35B", 2048, 32, false),
+            ("27B", 5120, 48, false),
+            ("Qwen4", 2048, 32, true),
+        ],
+        1..=9,
+    )
+}
+
+/// The second 35B row exposes a Q/K RMS contraction order that differs
+/// from solo decode only when Metal fast math is disabled.
+#[test]
+#[ignore = "synthetic Metal two-row Qwen DeltaNet regression"]
+fn qwen_two_row_linear_precise_synthetic() -> Result<()> {
+    with_metal_fast_math_override(false, || {
+        check_linear_blocks(&[("35B", 2048, 32, false)], 2..=2)
+    })
+}
+
+fn check_linear_blocks(
+    cases: &[(&str, usize, usize, bool)],
+    counts: std::ops::RangeInclusive<usize>,
+) -> Result<()> {
     let executor = rows_exact_executor()?;
-    for (model, hidden, value_heads, l2) in [
-        ("35B", 2048usize, 32usize, false),
-        ("27B", 5120, 48, false),
-        ("Qwen4", 2048, 32, true),
-    ] {
+    for &(model, hidden, value_heads, l2) in cases {
         let layer = RowsExactLinear::new(&executor, hidden, value_heads, l2)?;
         let norm = executor.buffer_from_slice(&varied_row(hidden, 33), "rexact_la_norm")?;
         let x = rows_exact_lhs(9, hidden, 400, 1.0);
-        for rows in 1..=9 {
+        for rows in counts.clone() {
             let mono_state = layer.state(&executor)?;
             let mut mono = Vec::new();
             for r in 0..rows {

@@ -10,6 +10,20 @@ Before the fixes below, a drift sometimes flipped a top-1/top-2 near-tie:
 - 2 prompts out of 5 with DFlash on the 35B, an unexposed path (see
   [mtp-pairwise.md](mtp-pairwise.md), "DFlash 2 on the 35B-A3B").
 
+## Qwen 3.x DeltaNet in precise mode
+
+With `SARAGOSSA_RUST_METAL_FAST_MATH=0`, the dk128 batch and tree kernels
+now accumulate the four Q/K squares in each lane in solo decode order.
+Previously Metal could round the second square first, changing the RMS
+inverse and the recurrent state. This affects Qwen 3.x resident prefill
+and MTP verification with R ≥ 2, batched prefill and DFlash tree verification.
+Flash-Next uses L2 normalization and Olala uses separate kernels.
+
+The change is confined to precise mode. An offline comparison of all 252
+compiled function bodies found no change with fast math (the default).
+The synthetic two-row 35B regression compares both outputs and the final
+convolution and SSM states bit for bit against solo decode.
+
 ## Current limits
 
 The bf16 qmv kernel with 256-wide blocks (`dense_qmv_rhs_bf16_stage_f32`,

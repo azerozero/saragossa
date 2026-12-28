@@ -4004,6 +4004,18 @@ static inline float linear_attn_conv_k4_tree_channel(
     return acc / (1.0f + exp(-acc));
 }
 
+// Keep the solo order in every RMS DeltaNet path. Even without fast math,
+// a single a*a + b*b expression can round b*b first and contract a*a
+// into the addition. A different inverse then changes the recurrent state.
+static inline float linear_attn_lane_sumsq(float a, float b, float c, float d) {
+    float ss = 0.0f;
+    ss += a * a;
+    ss += b * b;
+    ss += c * c;
+    ss += d * d;
+    return ss;
+}
+
 // Batched conv/norms/gates of a verification tree: copy of the kernel
 // `linear_attn_conv_norm_gates_k4_dk128_batch_f32` (left intact) except for the
 // conv taps, read along the parents.
@@ -4060,8 +4072,8 @@ kernel void linear_attn_conv_norm_gates_k4_dk128_tree_f32(
         const float kk1 = linear_attn_conv_k4_tree_channel(qkv, conv_weight, conv_state0, conv_dim, qkv_stride, k1c, token, batch, tree);
         const float kk2 = linear_attn_conv_k4_tree_channel(qkv, conv_weight, conv_state0, conv_dim, qkv_stride, k2c, token, batch, tree);
         const float kk3 = linear_attn_conv_k4_tree_channel(qkv, conv_weight, conv_state0, conv_dim, qkv_stride, k3c, token, batch, tree);
-        float q_ss = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
-        float k_ss = kk0 * kk0 + kk1 * kk1 + kk2 * kk2 + kk3 * kk3;
+        const float q_ss = linear_attn_lane_sumsq(q0, q1, q2, q3);
+        const float k_ss = linear_attn_lane_sumsq(kk0, kk1, kk2, kk3);
         const float q_inv = rsqrt(simd_sum(q_ss) / float(key_head_dim) + 1.0e-6f) * scales.x;
         const float k_inv = rsqrt(simd_sum(k_ss) / float(key_head_dim) + 1.0e-6f) * scales.y;
         q_norm[qrow + l0] = q0 * q_inv;
@@ -4145,8 +4157,8 @@ kernel void linear_attn_conv_norm_gates_k4_dk128_batch_f32(
         const float kk1 = linear_attn_conv_k4_batch_channel(qkv, conv_weight, conv_state0, conv_dim, qkv_stride, k1c, token, batch);
         const float kk2 = linear_attn_conv_k4_batch_channel(qkv, conv_weight, conv_state0, conv_dim, qkv_stride, k2c, token, batch);
         const float kk3 = linear_attn_conv_k4_batch_channel(qkv, conv_weight, conv_state0, conv_dim, qkv_stride, k3c, token, batch);
-        float q_ss = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
-        float k_ss = kk0 * kk0 + kk1 * kk1 + kk2 * kk2 + kk3 * kk3;
+        const float q_ss = linear_attn_lane_sumsq(q0, q1, q2, q3);
+        const float k_ss = linear_attn_lane_sumsq(kk0, kk1, kk2, kk3);
         const float q_inv = rsqrt(simd_sum(q_ss) / float(key_head_dim) + 1.0e-6f) * scales.x;
         const float k_inv = rsqrt(simd_sum(k_ss) / float(key_head_dim) + 1.0e-6f) * scales.y;
         q_norm[qrow + l0] = q0 * q_inv;
