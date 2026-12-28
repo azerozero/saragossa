@@ -11,7 +11,7 @@ mod gemma4_oracles;
 #[path = "../../tests/support/resident_qwen.rs"]
 mod resident_qwen;
 #[cfg(gpu_metal)]
-use resident_qwen::resident_bf16_qwen_weights;
+pub(super) use resident_qwen::resident_bf16_qwen_weights;
 #[path = "mtp_generation_tests.rs"]
 mod mtp_generation_tests;
 #[cfg(all(gpu_metal, feature = "devtools"))]
@@ -6556,25 +6556,113 @@ fn mtp_seed_shared_prefix_keeps_allocations() -> Result<()> {
     Ok(())
 }
 
-/// Fixed MTP depths 1 to 4 (fused cycle at D2, general path otherwise):
-/// the greedy output stays that of AR, with acceptances at each position and
-/// rejections, so the MTP KV rollback is exercised at each depth.
+/// Read only the live rows after the last committed draft is materialized.
+#[cfg(gpu_metal)]
+pub(super) fn capture_mtp_history(cache: &CausalDecoderCache, history_len: usize) -> Result<()> {
+    use crate::metal_backend::ops::shadow;
+    let save = |label: &str, kv: &FullAttentionMetalState, len| -> Result<()> {
+        assert_eq!(kv.len(), len, "{label}");
+        let (k, v) = kv.read_rows(0, len)?;
+        shadow::terminal(label, k.into_iter().chain(v).map(f32::to_bits).collect());
+        Ok(())
+    };
+    for kv in cache.layers.iter().filter_map(|layer| layer.full.as_ref()) {
+        save("trunk KV", kv, cache.position)?;
+    }
+    let mtp = cache
+        .resident
+        .as_ref()
+        .and_then(|arena| arena.mtp.as_ref())
+        .ok_or_else(|| InferError::Metal("missing resident MTP history".into()))?;
+    save("draft KV", &mtp.kv, history_len)
+}
+
+/// Fixed MTP depths 1 to 4 (fused D1/D2 and the general path) must match
+/// greedy AR, with acceptances at every position and rejections at each depth.
 #[cfg(gpu_metal)]
 #[test]
 #[ignore = "Metal device required, synthetic data"]
 fn mtp_fixed_depths_match_ar_synthetic() -> Result<()> {
+    use crate::metal_backend::ops::shadow;
     assert_eq!(mtp_history_policy(), MtpHistoryPolicy::Committed);
-    let (model, prompt) = mtp_sign_synthetic_model()?;
+    // Install the requested switches through the real Qwen decoder path.
+    // In a shadow run only the independent control has its flags cleared.
+    let compare = crate::runtime_flags::ops_shadow();
+    let ops = crate::runtime_flags::QwenOps::resolve();
+    let (model, prompt) = mtp_sign_synthetic_model(compare || ops != Default::default())?;
+    let control = if compare {
+        assert!(
+            ops.linear && ops.norm,
+            "MTP shadow requires Qwen linear and norm"
+        );
+        let (mut reference, _) = mtp_sign_synthetic_model(true)?;
+        let executor = reference
+            .runtime
+            .metal
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .ok_or_else(|| InferError::Metal("expected an independent MTP session".into()))?;
+        executor.qwen_ops = Default::default();
+        Some(reference)
+    } else {
+        None
+    };
     let options = GenerationOptions::default();
     crate::metal_backend::with_prefill_kv_layout_override(512, usize::MAX, || -> Result<()> {
         model.clear_prefix_cache();
         let ar = model.generate_greedy_cached_with_options(&prompt, 48, &options)?;
         assert_eq!(ar.len(), 48);
         for depth in 1..=4 {
-            model.clear_prefix_cache();
-            let output = crate::runtime_flags::with_mtp_fixed_depth_override(|| {
-                model.generate_greedy_mtp_batched_with_options(&prompt, 48, &options, depth)
-            })?;
+            let replay = |decoder: &CausalDecoder| {
+                decoder.clear_prefix_cache();
+                crate::runtime_flags::with_mtp_fixed_depth_override(|| {
+                    decoder.generate_greedy_mtp_batched_with_options(&prompt, 48, &options, depth)
+                })
+            };
+            let output = if let Some(reference) = &control {
+                let old = shadow::capture(|| replay(reference))?;
+                let new = shadow::capture(|| replay(&model))?;
+                assert!(!old.visited.contains("qwen_norm") && !old.visited.contains("qwen_dense"));
+                assert!(new.visited.contains("qwen_norm") && new.visited.contains("qwen_dense"));
+                for name in [
+                    "draft state",
+                    "draft logits",
+                    "head state",
+                    "head logits",
+                    "trunk KV",
+                    "draft KV",
+                ] {
+                    assert!(
+                        old.words
+                            .iter()
+                            .any(|(label, bits)| label.ends_with(name) && !bits.is_empty()),
+                        "D{depth} missing {name}"
+                    );
+                }
+                assert_eq!(old.words.len(), new.words.len(), "D{depth} capture count");
+                for ((name, a), (other, b)) in old.words.iter().zip(&new.words) {
+                    assert_eq!(name, other, "D{depth} recording order");
+                    assert_eq!(a.len(), b.len(), "D{depth} {name}");
+                    assert_eq!(
+                        a.iter().zip(b).position(|(x, y)| x != y),
+                        None,
+                        "D{depth} {name} first differing word"
+                    );
+                }
+                assert_eq!(new.output.tokens, old.output.tokens);
+                assert_eq!(
+                    new.output.stats.accepted_by_position,
+                    old.output.stats.accepted_by_position
+                );
+                assert_eq!(
+                    new.output.stats.proposed_by_position,
+                    old.output.stats.proposed_by_position
+                );
+                assert_eq!(new.output.stats.rejected, old.output.stats.rejected);
+                new.output
+            } else {
+                replay(&model)?
+            };
             let accepted = &output.stats.accepted_by_position;
             eprintln!(
                 "D{depth}: proposed={:?} accepted={accepted:?}",
@@ -6610,7 +6698,7 @@ fn gpu_share_keeps_greedy_output_synthetic() -> Result<()> {
             crate::set_gpu_share(100);
         }
     }
-    let (model, prompt) = mtp_sign_synthetic_model()?;
+    let (model, prompt) = mtp_sign_synthetic_model(false)?;
     let options = GenerationOptions::default();
     let run = |share: u8| -> Result<(Vec<usize>, Vec<usize>)> {
         let _reset = Reset;
@@ -6772,7 +6860,7 @@ fn gpu_share_drop_mid_pipeline_holds_duty_synthetic() -> Result<()> {
 #[ignore = "Metal device required, synthetic data"]
 fn mtp_d2_u4_draft_head_matches_ar_synthetic() -> Result<()> {
     assert_eq!(mtp_history_policy(), MtpHistoryPolicy::Committed);
-    let (mut model, prompt) = mtp_sign_synthetic_model()?;
+    let (mut model, prompt) = mtp_sign_synthetic_model(false)?;
     let device = metal::Device::system_default()
         .ok_or_else(|| InferError::Config("device Metal absent".into()))?;
     // Trunk bf16 head: same sign pattern as the fixture, plus noise
@@ -6820,7 +6908,7 @@ fn mtp_d2_u4_draft_head_matches_ar_synthetic() -> Result<()> {
 
 #[cfg(gpu_metal)]
 pub(super) fn mtp_seed_synthetic_model() -> Result<(CausalDecoder, Vec<usize>)> {
-    mtp_synthetic_model_with(|_| Ok(()))
+    mtp_synthetic_model_with(false, |_| Ok(()))
 }
 
 /// Like [`mtp_seed_synthetic_model`], logits restricted to tokens 0 to 2: the
@@ -6831,8 +6919,8 @@ pub(super) fn mtp_seed_synthetic_model() -> Result<(CausalDecoder, Vec<usize>)> 
 /// `−2` leave only acceptances or only rejections), each depth
 /// 1 to 4 sees acceptances at all positions and rejections.
 #[cfg(gpu_metal)]
-fn mtp_sign_synthetic_model() -> Result<(CausalDecoder, Vec<usize>)> {
-    mtp_synthetic_model_with(|weights| {
+fn mtp_sign_synthetic_model(is_qwen: bool) -> Result<(CausalDecoder, Vec<usize>)> {
+    mtp_synthetic_model_with(is_qwen, |weights| {
         let hidden = weights["norm.weight"].data().len();
         let vocab = weights["lm_head.weight"].data().len() / hidden;
         let mut norm = vec![0.0; hidden];
@@ -6853,11 +6941,13 @@ fn mtp_sign_synthetic_model() -> Result<(CausalDecoder, Vec<usize>)> {
 
 #[cfg(gpu_metal)]
 fn mtp_synthetic_model_with(
+    is_qwen: bool,
     tweak: impl FnOnce(&mut HashMap<String, Tensor>) -> Result<()>,
 ) -> Result<(CausalDecoder, Vec<usize>)> {
     const VOCAB: usize = 97;
     const HIDDEN: usize = 64;
     let config = CausalDecoderConfig {
+        is_qwen,
         num_attention_heads: 16,
         num_key_value_heads: 2,
         head_dim: Some(256),

@@ -1168,6 +1168,7 @@ impl MetalExecutor {
         let moe_g_perm = compile_na("moe_g_perm");
 
         Ok(Self {
+            qwen_ops: Default::default(),
             kernel_profile,
             rope_frequencies: super::rope::RopeFrequencyCache::default(),
             device,

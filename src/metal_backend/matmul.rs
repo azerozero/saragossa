@@ -1,6 +1,7 @@
 //! Metal matmuls and linear weight resolution.
 
 use super::matmul_select::{select_u6_matmul_kernel, AffineMatmulKernel};
+use super::ops::linear::qwen;
 use super::*;
 
 // Phase 2 instrumentation (byte-id, outside the prod path): cumulated time spent
@@ -183,32 +184,42 @@ impl MetalExecutor {
             byte_len::<f32>(output_len)?,
             MTLResourceOptions::StorageModeShared,
         );
-        let dims = [
-            checked_u32(batch, "batch")?,
-            checked_u32(out_dim, "out_dim")?,
-            checked_u32(in_dim, "in_dim")?,
-        ];
-        let dims_buffer = self.buffer_from_u32(&dims, "dims")?;
-
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         let encoder_guard = EncoderEndGuard::new(encoder);
-        encoder.set_compute_pipeline_state(&self.dense_matmul_rhs_t_f32);
-        encoder.set_buffer(0, Some(&lhs_buffer), 0);
-        encoder.set_buffer(1, Some(&rhs_buffer), 0);
-        encoder.set_buffer(2, Some(&output_buffer), 0);
-        encoder.set_buffer(3, Some(&dims_buffer), 0);
-        let threads_per_group = self.qmv_thread_group_size(&self.dense_matmul_rhs_t_f32);
-        profile_dispatch();
-        encoder.dispatch_thread_groups(
-            MTLSize::new(
-                checked_nsuint(out_dim, "out_dim")?,
-                checked_nsuint(batch, "batch")?,
-                1,
-            ),
-            MTLSize::new(threads_per_group, 1, 1),
-        );
-        post_dispatch_barrier(encoder);
+        if self.qwen_ops.linear {
+            qwen::encode_standalone_dense(
+                self,
+                encoder,
+                [&lhs_buffer, &rhs_buffer, &output_buffer],
+                LinearLayout::rhs_t(batch, in_dim, out_dim),
+                false,
+            )?;
+        } else {
+            let dims = [
+                checked_u32(batch, "batch")?,
+                checked_u32(out_dim, "out_dim")?,
+                checked_u32(in_dim, "in_dim")?,
+            ];
+            let dims_buffer = self.buffer_from_u32(&dims, "dims")?;
+
+            encoder.set_compute_pipeline_state(&self.dense_matmul_rhs_t_f32);
+            encoder.set_buffer(0, Some(&lhs_buffer), 0);
+            encoder.set_buffer(1, Some(&rhs_buffer), 0);
+            encoder.set_buffer(2, Some(&output_buffer), 0);
+            encoder.set_buffer(3, Some(&dims_buffer), 0);
+            let threads_per_group = self.qmv_thread_group_size(&self.dense_matmul_rhs_t_f32);
+            profile_dispatch();
+            encoder.dispatch_thread_groups(
+                MTLSize::new(
+                    checked_nsuint(out_dim, "out_dim")?,
+                    checked_nsuint(batch, "batch")?,
+                    1,
+                ),
+                MTLSize::new(threads_per_group, 1, 1),
+            );
+            post_dispatch_barrier(encoder);
+        }
         encoder_guard.end();
         commit_and_wait(command_buffer)?;
 
@@ -282,7 +293,15 @@ impl MetalExecutor {
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         let guard = EncoderEndGuard::new(encoder);
-        if tiled && batch > 1 {
+        if self.qwen_ops.linear {
+            qwen::encode_standalone_dense(
+                self,
+                encoder,
+                [&lhs, weight.buffer(), &out],
+                LinearLayout::rhs_t(batch, in_dim, out_dim),
+                tiled,
+            )?;
+        } else if tiled && batch > 1 {
             self.encode_dense_gemm(encoder, &lhs, weight.buffer(), &out, batch, out_dim, in_dim)?;
         } else {
             self.encode_dense_qmv(
@@ -350,11 +369,17 @@ impl MetalExecutor {
         // prefill of a dense bf16 Qwen LLM (`DenseBf16X1Scope`); elsewhere
         // (decode, verification, MTP head, drafter, Gemma, quantized models)
         // hi + lo. KL of the 27B BF16 in docs/perf/prefill-bf16.md.
-        if let Some(pso) = self
-            .na_gemm_bf16_nt_bn128
-            .as_ref()
-            .filter(|_| uses_dense_bf16_gemm_x1(batch, in_dim, out_dim))
-        {
+        let x1 = if self.qwen_ops.linear {
+            qwen::bf16_x1(
+                self.na_gemm_bf16_nt_bn128.as_ref(),
+                LinearLayout::rhs_t(batch, in_dim, out_dim),
+            )
+        } else {
+            self.na_gemm_bf16_nt_bn128
+                .as_ref()
+                .filter(|_| uses_dense_bf16_gemm_x1(batch, in_dim, out_dim))
+        };
+        if let Some(pso) = x1 {
             // NOTE: bf16 MxK scratch cached by length: one buffer per distinct
             // K (5120, 6144, 17408 on the 27B), i.e. 2*M*K bytes,
             // 142 MB for the down_proj at 4096 rows and 285 MB at 8192.
@@ -536,13 +561,7 @@ impl MetalExecutor {
             checked_u32(out_dim, "bf16 qmv out_dim")?,
             checked_u32(in_dim, "bf16 qmv in_dim")?,
         ];
-        // The 256-block kernel keeps the accumulation order of the per-row qmv.
-        let stage =
-            in_dim.is_multiple_of(256) && crate::runtime_flags::dense_bf16_qmv_stage_enabled();
-        // Several rows (MTP/DFlash verification): the weight block is read once
-        // for R <= 16 rows instead of once per row, same arithmetic per row.
-        let rows = (stage && batch > 1 && crate::runtime_flags::dense_bf16_qmv_rows_enabled())
-            .then(|| batch.min(16));
+        let (stage, rows) = dense_bf16_qmv_layout(batch, in_dim);
         // Weight rows per simdgroup: 1 up to 8 activation rows, 4 beyond, to
         // reuse each loaded activation. Probe
         // `dense_bf16_qmv_rows_variants_probe` (27B, ms, NR = 1 vs NR = 4):
@@ -787,30 +806,47 @@ impl MetalExecutor {
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         let encoder_guard = EncoderEndGuard::new(encoder);
-        if aligned_weights
-            && (can_use_fast_affine_qmm2(batch, in_dim, weight)
-                || can_use_fast_affine_qmm2_u3(batch, in_dim, weight)
-                || can_use_fast_affine_qmm2_u8(batch, in_dim, weight))
+        use AffineMatmulKernel as Kernel;
+        let kernel = if self.qwen_ops.linear {
+            qwen::Entry::Standalone.select(
+                self,
+                LinearLayout::rhs_t(batch, in_dim, *out_dim),
+                AffinePrecision {
+                    bits: weight.bits(),
+                    group_size: weight.group_size(),
+                },
+                false,
+                [packed_offset, scales_offset, biases_offset],
+            )
+        } else if !aligned_weights {
+            Kernel::Fallback
+        } else if can_use_fast_affine_qmm2(batch, in_dim, weight)
+            || can_use_fast_affine_qmm2_u3(batch, in_dim, weight)
+            || can_use_fast_affine_qmm2_u8(batch, in_dim, weight)
         {
+            Kernel::Qmm2
+        } else if can_use_fast_affine_qmv(batch, in_dim, weight) {
+            Kernel::FastQmvU4
+        } else if can_use_fast_affine_qmv_u2(batch, in_dim, weight) {
+            Kernel::FastQmvU2
+        } else if can_use_fast_affine_qmv_u3(batch, in_dim, weight) {
+            Kernel::FastQmvU3
+        } else if can_use_fast_affine_qmv_u5(batch, in_dim, weight) {
+            Kernel::FastQmvU5
+        } else if can_use_fast_affine_qmv_u6(batch, in_dim, weight) {
+            select_u6_matmul_kernel(batch, qmm_u6_enabled())
+        } else if can_use_fast_affine_qmv_u8(batch, in_dim, weight) {
+            Kernel::FastQmvU8
+        } else {
+            Kernel::Fallback
+        };
+        if kernel == Kernel::Qmm2 {
             crate::chrome_trace::paths::Choice::Simd.record();
             trace_dispatch_path("standalone_qmm2", batch, *out_dim, in_dim);
-            let fast_dims = [
-                checked_u32(*out_dim, "qmm2 out_dim")?,
-                checked_u32(in_dim, "qmm2 in_dim")?,
-                checked_u32(*packed_cols, "qmm2 packed_cols")?,
-                checked_u32(groups, "qmm2 groups")?,
-            ];
+            let fast_dims = qwen::vector_dims!("qmm2", *out_dim, in_dim, *packed_cols, groups);
             let fast_dims_buffer = self.buffer_from_u32(&fast_dims, "qmm2_dims")?;
             owned_buffers.push(fast_dims_buffer.clone());
-            let pipeline = if weight.bits() == FAST_QMV_BITS {
-                &self.affine_qmm2_fast_aligned_u4_gs64_f32
-            } else if weight.bits() == FAST_QMV_U3_BITS {
-                &self.affine_qmm2_fast_aligned_u3_gs64_f32
-            } else if weight.group_size() == FAST_QMV_GROUP_SIZE {
-                &self.affine_qmm2_fast_aligned_u8_gs64_f32
-            } else {
-                &self.affine_qmm2_fast_aligned_u8_gs128_f32
-            };
+            let (pipeline, _) = qwen::qmm2(self, weight.bits(), weight.group_size());
             encoder.set_compute_pipeline_state(pipeline);
             encoder.set_buffer(0, Some(&lhs_buffer), 0);
             encoder.set_buffer(1, Some(&packed_buffer), packed_offset);
@@ -828,15 +864,10 @@ impl MetalExecutor {
                 MTLSize::new(64, 1, 1),
             );
             post_dispatch_barrier(encoder);
-        } else if aligned_weights && can_use_fast_affine_qmv(batch, in_dim, weight) {
+        } else if kernel == Kernel::FastQmvU4 {
             crate::chrome_trace::paths::Choice::Qmv.record();
             trace_dispatch_path("standalone_qmv_u4", batch, *out_dim, in_dim);
-            let fast_dims = [
-                checked_u32(*out_dim, "fast out_dim")?,
-                checked_u32(in_dim, "fast in_dim")?,
-                checked_u32(*packed_cols, "fast packed_cols")?,
-                checked_u32(groups, "fast groups")?,
-            ];
+            let fast_dims = qwen::vector_dims!("fast", *out_dim, in_dim, *packed_cols, groups);
             let fast_dims_buffer = self.buffer_from_u32(&fast_dims, "fast_dims")?;
             owned_buffers.push(fast_dims_buffer.clone());
             let pipeline = if *out_dim % 8 == 0 {
@@ -861,7 +892,7 @@ impl MetalExecutor {
                 MTLSize::new(64, 1, 1),
             );
             post_dispatch_barrier(encoder);
-        } else if aligned_weights && can_use_fast_affine_qmv_u2(batch, in_dim, weight) {
+        } else if kernel == Kernel::FastQmvU2 {
             self.encode_affine_qmv_u2_buffers(
                 encoder,
                 &lhs_buffer,
@@ -878,7 +909,7 @@ impl MetalExecutor {
                 *packed_cols,
                 groups,
             )?;
-        } else if aligned_weights && can_use_fast_affine_qmv_u3(batch, in_dim, weight) {
+        } else if kernel == Kernel::FastQmvU3 {
             self.encode_affine_qmv_u3_buffers(
                 encoder,
                 &lhs_buffer,
@@ -895,7 +926,7 @@ impl MetalExecutor {
                 *packed_cols,
                 groups,
             )?;
-        } else if aligned_weights && can_use_fast_affine_qmv_u5(batch, in_dim, weight) {
+        } else if kernel == Kernel::FastQmvU5 {
             self.encode_affine_qmv_u5_buffers(
                 encoder,
                 &lhs_buffer,
@@ -912,11 +943,8 @@ impl MetalExecutor {
                 *packed_cols,
                 groups,
             )?;
-        } else if aligned_weights && can_use_fast_affine_qmv_u6(batch, in_dim, weight) {
-            let encode = if matches!(
-                select_u6_matmul_kernel(batch, qmm_u6_enabled()),
-                AffineMatmulKernel::QmmBatchedU6
-            ) {
+        } else if matches!(kernel, Kernel::FastQmvU6 | Kernel::QmmBatchedU6) {
+            let encode = if matches!(kernel, AffineMatmulKernel::QmmBatchedU6) {
                 Self::encode_affine_qmm_batched_u6_buffers
             } else {
                 Self::encode_affine_qmv_u6_buffers
@@ -938,15 +966,10 @@ impl MetalExecutor {
                 *packed_cols,
                 groups,
             )?;
-        } else if aligned_weights && can_use_fast_affine_qmv_u8(batch, in_dim, weight) {
+        } else if kernel == Kernel::FastQmvU8 {
             crate::chrome_trace::paths::Choice::Qmv.record();
             trace_dispatch_path("standalone_qmv_u8", batch, *out_dim, in_dim);
-            let fast_dims = [
-                checked_u32(*out_dim, "fast u8 out_dim")?,
-                checked_u32(in_dim, "fast u8 in_dim")?,
-                checked_u32(*packed_cols, "fast u8 packed_cols")?,
-                checked_u32(groups, "fast u8 groups")?,
-            ];
+            let fast_dims = qwen::vector_dims!("fast u8", *out_dim, in_dim, *packed_cols, groups);
             let fast_dims_buffer = self.buffer_from_u32(&fast_dims, "fast_u8_dims")?;
             owned_buffers.push(fast_dims_buffer.clone());
             let pipeline = match weight.group_size() == FAST_QMV_GROUP_SIZE {
@@ -1652,6 +1675,16 @@ impl MetalExecutor {
 /// range, the floor stays 64. The automatic alignment of resumes
 /// (`runtime_flags::prefix_align_for_model`) assumes the floor of 64.
 pub(crate) const DENSE_BF16_GEMM_MIN_BATCH: usize = 64;
+
+pub(super) fn dense_bf16_qmv_layout(batch: usize, in_dim: usize) -> (bool, Option<usize>) {
+    // The 256-block kernel keeps the accumulation order of the per-row qmv.
+    let stage = in_dim.is_multiple_of(256) && crate::runtime_flags::dense_bf16_qmv_stage_enabled();
+    // Several rows (MTP/DFlash verification): the weight block is read once
+    // for R <= 16 rows instead of once per row, same arithmetic per row.
+    let rows = (stage && batch > 1 && crate::runtime_flags::dense_bf16_qmv_rows_enabled())
+        .then(|| batch.min(16));
+    (stage, rows)
+}
 
 fn dense_bf16_gemm_min_batch() -> usize {
     static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();

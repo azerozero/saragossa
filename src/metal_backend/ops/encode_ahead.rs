@@ -22,7 +22,7 @@ use crate::{InferError, Result};
 // NOTE: metal-rs exposes both nullable selectors as unconditional references.
 // Check the raw +0 results before borrowing and retain them inside the pool.
 #[expect(unsafe_code, reason = "nullable Metal commandBuffer result")]
-fn checked_command(queue: &CommandQueueRef) -> Result<CommandBuffer> {
+pub(crate) fn checked_command(queue: &CommandQueueRef) -> Result<CommandBuffer> {
     // SAFETY: The live queue accepts commandBuffer with no arguments and
     // returns an autoreleased id<MTLCommandBuffer> or nil.
     let raw = unsafe {
@@ -38,7 +38,7 @@ fn checked_command(queue: &CommandQueueRef) -> Result<CommandBuffer> {
 }
 
 #[expect(unsafe_code, reason = "nullable Metal computeCommandEncoder result")]
-pub(in crate::metal_backend) fn checked_encoder<'a>(
+pub(crate) fn checked_encoder<'a>(
     command: &'a CommandBufferRef,
     descriptor: Option<&ComputePassDescriptorRef>,
 ) -> Result<&'a ComputeCommandEncoderRef> {
@@ -199,6 +199,17 @@ pub(crate) struct Completion {
     pub(crate) next: Option<Result<Recording>>,
 }
 
+/// Record a model-owned successor while exactly one command is in flight.
+/// Its error belongs to the next token, and is irrelevant on stop. The
+/// submission guard always drains the current command first, even on unwind.
+pub(crate) fn submit_one<T>(current: &CommandBufferRef, record: impl FnOnce() -> T) -> Result<T> {
+    let mut next = None;
+    crate::metal_backend::submit_unobserved(current, || {
+        next = Some(record());
+    })?;
+    next.ok_or_else(|| InferError::Metal("missing encode-ahead callback".into()))
+}
+
 /// Also accepts a model's ordinary first command (e.g. a draft). The backend
 /// guards admission, drains on unwind and checks GPU status before returning
 /// the next recording. A submission failure discards any speculative result.
@@ -209,9 +220,7 @@ pub(crate) fn submit<O: Observer>(
 ) -> Result<Completion> {
     let mut recorded = None;
     let wait = if !O::ENABLED {
-        crate::metal_backend::submit_unobserved(current, || {
-            recorded = next.map(|record| record());
-        })?;
+        recorded = submit_one(current, || next.map(|record| record()))?;
         Duration::ZERO
     } else if let Some(record) = next {
         trace.blocking_wait_with(

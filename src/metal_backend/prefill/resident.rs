@@ -2167,7 +2167,7 @@ impl MetalExecutor {
                 PrefillResidentTailShape::Shared { weights },
                 PrefillResidentTailScratch::Shared,
             ) => {
-                if moe_coop_enabled() && weights.coop_compatible() {
+                if self.qwen_cooperative(spec.seq, &weights, top_k, true)? {
                     self.run_resident_prefill_section(
                         context,
                         "moe_shared_coop",
@@ -2248,28 +2248,38 @@ impl MetalExecutor {
                 &scratch.down,
             );
         };
-        let gate_dim = self.encode_matmul_weight_buffers(
-            encoder,
-            input,
-            seq,
-            hidden_dim,
-            &mlp.gate_proj,
-            gate,
-            false,
-        )?;
-        let up_dim = self.encode_matmul_weight_buffers(
-            encoder,
-            input,
-            seq,
-            hidden_dim,
-            &mlp.up_proj,
-            up,
-            false,
-        )?;
-        if gate_dim != inter_dim || up_dim != inter_dim {
-            return Err(InferError::Dimension(format!(
+        if !(self.qwen_ops.linear
+            && ops::linear::qwen::try_pair(
+                self,
+                encoder,
+                input,
+                LinearLayout::rhs_t(seq, hidden_dim, inter_dim),
+                [(&mlp.gate_proj, gate), (&mlp.up_proj, up)],
+            )?)
+        {
+            let gate_dim = self.encode_matmul_weight_buffers(
+                encoder,
+                input,
+                seq,
+                hidden_dim,
+                &mlp.gate_proj,
+                gate,
+                false,
+            )?;
+            let up_dim = self.encode_matmul_weight_buffers(
+                encoder,
+                input,
+                seq,
+                hidden_dim,
+                &mlp.up_proj,
+                up,
+                false,
+            )?;
+            if gate_dim != inter_dim || up_dim != inter_dim {
+                return Err(InferError::Dimension(format!(
                 "resident prefill dense gate/up output gate={gate_dim} up={up_dim}, expected {inter_dim}"
             )));
+            }
         }
         let inter_len = checked_len(seq, inter_dim, "resident dense inter")?;
         self.encode_swiglu(encoder, owned, gate, up, hidden, inter_len)?;

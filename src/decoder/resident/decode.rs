@@ -40,7 +40,7 @@ impl CausalDecoder {
         cache: &mut CausalDecoderCache,
         token_id: usize,
     ) -> Result<usize> {
-        let inflight = self.enqueue_decode_token_resident(
+        let inflight = self.encode_resident_token::<true>(
             cache,
             ResidentDecodeInput::CpuToken(token_id),
             None,
@@ -65,7 +65,7 @@ impl CausalDecoder {
         sampler: &mut DeterministicSampler,
     ) -> Result<usize> {
         let sample = resident_sample_spec_for_solo(options, sampler)?;
-        let inflight = self.enqueue_decode_token_resident(
+        let inflight = self.encode_resident_token::<true>(
             cache,
             ResidentDecodeInput::CpuToken(token_id),
             None,
@@ -244,7 +244,7 @@ impl CausalDecoder {
             rng_state: 0,
             mode: ResidentSampleMode::Readback,
         };
-        let inflight = self.enqueue_decode_token_resident(
+        let inflight = self.encode_resident_token::<true>(
             cache,
             ResidentDecodeInput::CpuToken(token),
             None,
@@ -268,6 +268,11 @@ impl CausalDecoder {
         options: &GenerationOptions,
         sampler: &mut DeterministicSampler,
     ) -> Result<Option<ResidentPipelineOutput>> {
+        if self.qwen_ahead_eligible(cache, options, max_new_tokens) {
+            return self
+                .decode_qwen_ahead(cache, first_token, max_new_tokens, options)
+                .map(Some);
+        }
         self.decode_tokens_resident_pipelined_until(
             cache,
             first_token,
@@ -350,7 +355,7 @@ impl CausalDecoder {
                     None
                 };
                 let pipeline_slot = self.config.parallel_moe.then_some(slot);
-                let step = self.enqueue_decode_token_resident(
+                let step = self.encode_resident_token::<true>(
                     cache,
                     input,
                     Some(&output_index),
@@ -400,14 +405,14 @@ impl CausalDecoder {
     }
 
     #[cfg(gpu_metal)]
-    fn enqueue_decode_token_resident(
+    pub(super) fn encode_resident_token<const SUBMIT: bool>(
         &self,
         cache: &mut CausalDecoderCache,
         input: ResidentDecodeInput<'_>,
         output_index: Option<&metal::BufferRef>,
         pipeline_slot: Option<usize>,
         sample: Option<ResidentSampleSpec>,
-    ) -> Result<ResidentDecodeInflight> {
+    ) -> Result<ResidentDecodeInflight<SUBMIT>> {
         let Some(metal) = self.resident_metal() else {
             return Err(InferError::Metal(
                 "resident decode without a Metal executor".to_string(),
@@ -464,7 +469,22 @@ impl CausalDecoder {
         // state (ping-pong/KV/ssm) → identical numerical result.
         let timer = arena.state.gpu_timer();
 
-        let mut command_buffer = arena.state.queue().new_command_buffer();
+        let recording;
+        let mut command_buffer = if SUBMIT {
+            arena.state.queue().new_command_buffer()
+        } else {
+            if timer.is_some()
+                || sample.is_some()
+                || pipeline_slot.is_none()
+                || crate::metal_backend::resident_concurrent_enabled()
+                || crate::decoder::flags::oracle_dump_logits_topk().is_some()
+            {
+                return Err(InferError::Metal("invalid deferred Qwen decode".into()));
+            }
+            recording =
+                crate::metal_backend::ops::encode_ahead::checked_command(arena.state.queue())?;
+            recording.as_ref()
+        };
         let _barrier_guard = crate::metal_backend::resident_concurrent_enabled()
             .then(crate::metal_backend::install_dispatch_barrier_scope);
         let scratch_namespace = match pipeline_slot {
@@ -473,7 +493,17 @@ impl CausalDecoder {
         };
         let _namespace_guard = crate::metal_backend::install_scratch_namespace(scratch_namespace);
         let _resident_scratch_guard = pipeline_slot.map(install_pipeline_scratch_slot);
-        let mut encoder = new_resident_compute_encoder(command_buffer);
+        let deferred_guard = if SUBMIT {
+            None
+        } else {
+            let enc =
+                crate::metal_backend::ops::encode_ahead::checked_encoder(command_buffer, None)?;
+            Some(crate::metal_backend::EncoderEndGuard::new(enc))
+        };
+        let mut encoder = match &deferred_guard {
+            Some(guard) => guard.encoder(),
+            None => new_resident_compute_encoder(command_buffer),
+        };
         let mut owned: Vec<metal::Buffer> = Vec::new();
 
         let (hidden_a, hidden_b) = match pipeline_slot {
@@ -654,8 +684,12 @@ impl CausalDecoder {
         }
         // lm_head section (instrumented) or single commit of the token (1c.4 path).
         let lmhead_started = timer.map(|_| Instant::now());
-        encoder.end_encoding();
-        crate::metal_backend::commit_nonblocking(command_buffer)?;
+        if let Some(guard) = deferred_guard {
+            guard.end();
+        } else {
+            encoder.end_encoding();
+            crate::metal_backend::commit_nonblocking(command_buffer)?;
+        }
         if let (Some(timer), Some(started)) = (timer, lmhead_started) {
             timer.record_lmhead(started.elapsed().as_nanos());
         }
@@ -687,7 +721,9 @@ impl CausalDecoder {
             stderrln!("oracle_logit_topk pos={position} {top}");
         }
         drop(final_normed);
-        *cache_position += 1;
+        if SUBMIT {
+            *cache_position += 1;
+        }
         Ok(ResidentDecodeInflight {
             command_buffer: command_buffer.to_owned(),
             index: output_index

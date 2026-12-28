@@ -394,6 +394,19 @@ impl CausalDecoder {
         }
 
         let loop_duration = decode_started.elapsed();
+        #[cfg(all(test, gpu_metal))]
+        if crate::metal_backend::ops::shadow::active() {
+            // Materialize the last deferred append just as the next draft
+            // would. Never compare the uncommitted tail of either cache.
+            self.flush_mtp_resident_pending_append(
+                &mut state.cache,
+                state.resident_mtp_history_len,
+            )?;
+            crate::decoder::tests::capture_mtp_history(
+                &state.cache,
+                state.resident_mtp_history_len,
+            )?;
+        }
         #[cfg(gpu_metal)]
         DecodeProfiler::report_gpu_sections(self, &state.cache);
         state.finish_stream(

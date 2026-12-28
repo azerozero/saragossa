@@ -85,6 +85,7 @@ jobs:
           # A missing Metal device fails the job through the mandatory tests.
           # Keep the #[ignore] attributes until three stable CI passes.
           tests_1=(
+            metal_backend::tests::qwen_ops::qwen_state_shadow_synthetic
             decode_resident::flash_next::tests::qwen4_gpu_sections_mtp_identity_synthetic
             decode_resident::flash_next::tests::qwen4_gpu_sections_dispatch_identity_synthetic
             decoder::tests::mtp_bf16_busy_claim_memory_guard_cleans_setup
@@ -137,6 +138,7 @@ jobs:
             metal_backend::tests::native_bf16_file_load_writes_directly_into_storage
             metal_backend::tests::rows_exact_matmul_formats
             metal_backend::tests::rows_exact_linear_block
+            metal_backend::tests::qwen_two_row_linear_precise_synthetic
             metal_backend::tests::dn_prefill::dn_pipelined_matches_current_scan
             metal_backend::tests::dn_prefill::dn_ba_reuses_projection_input
             metal_backend::tests::rows_exact_moe_tail
@@ -177,6 +179,8 @@ jobs:
             decode_resident::olala::session_tests::witnesses::olala_ops_quantized_session_synthetic
           )
           tests_2=(
+            decoder::resident::qwen_ahead::qwen_ahead_wrap_stop_and_rejection_synthetic
+            metal_backend::tests::qwen_ops::qwen_projection_witness_synthetic
             decoder::tests::mtp_generation_publishes_shared_seed_history
             decoder::tests::mtp_seed_shared_prefix_keeps_allocations
             decoder::state_snapshot::persistent::tests::synthetic_metal_bf16_greedy_survives_restart
@@ -226,7 +230,6 @@ jobs:
             metal_backend::transfer::tests::shared_rows_staging_preserves_bytes_across_chunks
             metal_backend::tests::shared_rows_affine_fill_preserves_values_and_errors
             metal_backend::tests::rows_exact_norms_and_prologue
-            metal_backend::tests::qwen_two_row_linear_precise_synthetic
             metal_backend::tests::rows_exact_linear_stages
             metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
             metal_backend::tests::dn_prefill::dn_ba_nax_matches_cpu
@@ -324,6 +327,16 @@ jobs:
                      --ignored --exact "$test" --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/sections.log"
                    grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/sections.log"
                  done) ;;
+              *::mtp_fixed_depths_match_ar_synthetic)
+                # Run the original non-Qwen fixture in the ordinary suite too.
+                suite+=("$test")
+                # Keep the calibrated two-channel sign fixture in f32.
+                SARAGOSSA_OPS_SHADOW=1 SARAGOSSA_OPS_QWEN_LINEAR=1 SARAGOSSA_OPS_QWEN_NORM=1 \
+                  SARAGOSSA_RUST_QWEN_EMBED_BF16=0 run_oracles "$test" ;;
+              *::qwen_ahead_wrap_stop_and_rejection_synthetic)
+                SARAGOSSA_OPS_QWEN_ENCODE_AHEAD=1 SARAGOSSA_OPS_QWEN_LINEAR=1 \
+                  SARAGOSSA_OPS_QWEN_NORM=1 SARAGOSSA_OPS_QWEN_SCAN=1 SARAGOSSA_OPS_QWEN_MOE=1 \
+                  run_oracles "$test" ;;
               decoder::tests::mtp_bf16_*) bf16+=("$test") ;;
               *::moe_decode_default_bitwise|*::qwen4_decode_defaults_fallback_synthetic)
                 (unset SARAGOSSA_QWEN4_MOE_DECODE RETI_QWEN4_MOE_DECODE

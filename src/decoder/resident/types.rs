@@ -43,7 +43,9 @@ pub(super) enum ResidentDecodeInput<'a> {
 }
 
 #[cfg(gpu_metal)]
-pub(super) struct ResidentDecodeInflight {
+/// Only the historical pipeline owns a command already in flight.
+/// A recorded successor is drained by the shared submission guard.
+pub(super) struct ResidentDecodeInflight<const SUBMITTED: bool = true> {
     pub(super) command_buffer: metal::CommandBuffer,
     pub(super) index: metal::Buffer,
     pub(super) logits_readback: Option<ResidentLogitsReadback>,
@@ -51,13 +53,14 @@ pub(super) struct ResidentDecodeInflight {
 }
 
 #[cfg(gpu_metal)]
-impl Drop for ResidentDecodeInflight {
+impl<const SUBMITTED: bool> Drop for ResidentDecodeInflight<SUBMITTED> {
     fn drop(&mut self) {
         // An admission error on the next step or an interrupted callback can
-        // skip the explicit pipeline drain. Each value only holds an already
-        // committed buffer: wait for it before returning the scratch leases,
-        // without going through the thermal admission gate again.
-        self.command_buffer.wait_until_completed();
+        // skip the explicit pipeline drain. Never wait on an unsubmitted
+        // recording. A rejected or cancelled successor has no GPU work.
+        if SUBMITTED {
+            self.command_buffer.wait_until_completed();
+        }
     }
 }
 
@@ -78,7 +81,7 @@ mod thermal_tests {
             encoder.fill_buffer(&output, metal::NSRange::new(0, 4), 0x7f);
             encoder.end_encoding();
             crate::thermal_guard::commit(command)?;
-            let inflight = ResidentDecodeInflight {
+            let inflight = ResidentDecodeInflight::<true> {
                 command_buffer: command.to_owned(),
                 index: output.clone(),
                 logits_readback: None,

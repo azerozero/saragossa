@@ -95,6 +95,8 @@ mod mtp_moe_oracles;
 mod prefix_align_tests;
 #[cfg(all(test, gpu_metal, feature = "devtools"))]
 mod qwen35_oracles;
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+mod qwen_ops;
 #[cfg(test)]
 mod tests;
 
@@ -2642,6 +2644,9 @@ impl CausalDecoder {
         // floor here touches no other model. Learned sinks and an ungated
         // shared expert identify flint; Qwen and Gemma have neither.
         let flint = self.config.attention_sinks && self.config.ungated_shared_expert;
+        if self.config.is_qwen && !flint {
+            executor.qwen_ops = crate::runtime_flags::QwenOps::resolve();
+        }
         // NOTE: on a MoE Qwen, the lowered floor applies to the whole executor,
         // MTP head seeding included (batch >= 32): no effect on the output,
         // the greedy verification stays exact; only acceptance may move.

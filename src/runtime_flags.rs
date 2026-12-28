@@ -3695,6 +3695,51 @@ pub(crate) fn arena_compile_enabled() -> bool {
     *GROUPED.get_or_init(|| env_flag("SARAGOSSA_OPS_ARENA_COMPILE", false))
 }
 
+/// Bound to the decoder's executor. Generic and Flash-Next executors keep
+/// their own policies even if the process also loads a Qwen checkpoint.
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QwenOps {
+    pub(crate) linear: bool,
+    pub(crate) norm: bool,
+    pub(crate) scan: bool,
+    pub(crate) moe: bool,
+    pub(crate) encode_ahead: bool,
+}
+
+#[cfg(gpu_metal)]
+impl QwenOps {
+    pub(crate) fn resolve() -> Self {
+        Self::read(|key| env_flag(key, false))
+    }
+
+    fn read(enabled: impl Fn(&str) -> bool) -> Self {
+        Self {
+            linear: enabled("SARAGOSSA_OPS_QWEN_LINEAR"),
+            norm: enabled("SARAGOSSA_OPS_QWEN_NORM"),
+            scan: enabled("SARAGOSSA_OPS_QWEN_SCAN"),
+            moe: enabled("SARAGOSSA_OPS_QWEN_MOE"),
+            encode_ahead: enabled("SARAGOSSA_OPS_QWEN_ENCODE_AHEAD"),
+        }
+    }
+}
+
+#[cfg(gpu_metal)]
+#[test]
+fn qwen_ops_are_independent_and_off_by_default() {
+    assert_eq!(QwenOps::read(|_| false), QwenOps::default());
+    for name in ["LINEAR", "NORM", "SCAN", "MOE", "ENCODE_AHEAD"] {
+        let ops = QwenOps::read(|key| key == format!("SARAGOSSA_OPS_QWEN_{name}"));
+        assert_eq!(
+            [ops.linear, ops.norm, ops.scan, ops.moe, ops.encode_ahead]
+                .into_iter()
+                .filter(|v| *v)
+                .count(),
+            1
+        );
+    }
+}
+
 /// Olala migration switches. Resolve once per process, with isolated
 /// thread-local overrides for comparisons of two sessions in the same test.
 #[cfg(gpu_metal)]

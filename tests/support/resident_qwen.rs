@@ -4,7 +4,7 @@ use std::collections::HashMap;
 /// Weights of a synthetic dense Qwen with one d256 full-attention layer
 /// (16 Q heads, 2 K/V, QK-norm, SwiGLU MLP): the shape taken by the
 /// chunked resident prefill with K/V stored in bf16 (NAX d256).
-pub(super) fn resident_bf16_qwen_weights(
+pub(crate) fn resident_bf16_qwen_weights(
     vocab: usize,
     hidden: usize,
     attn_output_gate: bool,

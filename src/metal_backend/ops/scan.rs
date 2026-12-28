@@ -1,6 +1,8 @@
 //! In-place recurrences over checked state. History and capture policies
 //! remain with the model.
 
+pub(in crate::metal_backend) mod qwen;
+
 mod delta;
 pub(in crate::metal_backend) use delta::{use_sequence, DeltaScan};
 

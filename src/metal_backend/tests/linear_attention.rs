@@ -402,9 +402,10 @@ fn linear_attn_gated_delta_seq_dk128_matches_step_loop() -> Result<()> {
 
 #[test]
 fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Result<()> {
-    let Some(executor) = test_executor()? else {
+    let Some(mut executor) = test_executor()? else {
         return Ok(());
     };
+    executor.qwen_ops = crate::runtime_flags::QwenOps::resolve();
     let spec = LinearAttentionStepSpec {
         num_key_heads: 2,
         num_value_heads: 4,

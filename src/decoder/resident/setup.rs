@@ -969,6 +969,8 @@ impl CausalDecoder {
         arena.set_scratch_namespace(slot);
         if self.config.parallel_moe {
             arena.prepare_pipeline_scratch(RESIDENT_PIPELINE_WINDOW);
+        } else if self.qwen_moe_ahead_enabled() {
+            arena.prepare_pipeline_scratch(2);
         }
         let t_kv_seed = trace_setup.then(std::time::Instant::now);
         for (index, layer_cache) in cache.layers.iter_mut().enumerate() {

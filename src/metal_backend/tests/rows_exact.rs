@@ -56,8 +56,11 @@ fn rows_exact_both_modes(body: fn() -> Result<()>) -> Result<()> {
 }
 
 fn rows_exact_executor() -> Result<MetalExecutor> {
-    test_executor()?
-        .ok_or_else(|| InferError::Metal("rows oracle: no Metal device, test not run".to_string()))
+    let mut ex = test_executor()?.ok_or_else(|| {
+        InferError::Metal("rows oracle: no Metal device, test not run".to_string())
+    })?;
+    ex.qwen_ops = crate::runtime_flags::QwenOps::resolve();
+    Ok(ex)
 }
 
 /// Number of outputs whose bits differ (lengths checked).
@@ -942,7 +945,7 @@ fn rows_exact_linear_stages_body() -> Result<()> {
 }
 
 /// Pseudo-random u8 gs64 router (non-degenerate top-8).
-fn rows_exact_router_u8(out_dim: usize, in_dim: usize) -> Result<AffineQuantizedTensor> {
+pub(crate) fn rows_exact_router_u8(out_dim: usize, in_dim: usize) -> Result<AffineQuantizedTensor> {
     let mut state = 0x9e37_79b9_u64;
     let mut next = move || {
         state ^= state << 13;

@@ -1,6 +1,7 @@
 //! Dispatch of the matmuls whose weights are already resident on the GPU.
 
 use super::matmul_select::AffineMatmulKernel;
+use super::ops::linear::qwen;
 use super::*;
 
 #[expect(
@@ -137,7 +138,12 @@ impl MetalExecutor {
                 "resolved Metal matmul x=[{batch},{in_dim}] rhs=[{out_dim},{rhs_in_dim}]"
             )));
         }
-        if can_use_dense_qmv_fast(batch, in_dim, out_dim) {
+        let fast = if self.qwen_ops.linear {
+            qwen::dense(LinearLayout::rhs_t(batch, in_dim, out_dim), None) == qwen::Dense::Fast
+        } else {
+            can_use_dense_qmv_fast(batch, in_dim, out_dim)
+        };
+        if fast {
             self.encode_resident_dense_qmv_fast(
                 encoder,
                 lhs_buffer,
@@ -366,8 +372,16 @@ impl MetalExecutor {
             checked_u32(groups, "groups")?,
             0,
         ];
-        match self
-            .select_affine_kernel(
+        let kernel = if self.qwen_ops.linear {
+            qwen::Entry::Resident { suffix: qmv_suffix }.select(
+                self,
+                LinearLayout::rhs_t(batch, in_dim, full_out_dim),
+                AffinePrecision { bits, group_size },
+                prefer_fast_affine,
+                [packed_offset, scales_offset, biases_offset],
+            )
+        } else {
+            self.select_affine_kernel(
                 LinearLayout::rhs_t(selection_batch, in_dim, full_out_dim),
                 AffinePrecision { bits, group_size },
                 LinearPolicy::affine(),
@@ -375,7 +389,8 @@ impl MetalExecutor {
                 None,
             )
             .with_offsets(packed_offset, scales_offset, biases_offset)
-        {
+        };
+        match kernel {
             AffineMatmulKernel::Qmm2 => self.encode_resident_affine_qmm2(
                 encoder,
                 lhs_buffer,
@@ -747,12 +762,7 @@ impl MetalExecutor {
         bits: usize,
         groups: usize,
     ) -> Result<()> {
-        let fast_dims = [
-            checked_u32(out_dim, "qmm8 out_dim")?,
-            checked_u32(in_dim, "qmm8 in_dim")?,
-            checked_u32(packed_cols, "qmm8 packed_cols")?,
-            checked_u32(groups, "qmm8 groups")?,
-        ];
+        let fast_dims = qwen::vector_dims!("qmm8", out_dim, in_dim, packed_cols, groups);
         let batch_u32 = [checked_u32(batch, "qmm8 batch")?];
         encoder.bind_pipeline(&self.affine_qmm8_fast_aligned_u4_gs64_f32)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
@@ -814,33 +824,8 @@ impl MetalExecutor {
         bits: usize,
         groups: usize,
     ) -> Result<()> {
-        let fast_dims = [
-            checked_u32(out_dim, "qmm2 out_dim")?,
-            checked_u32(in_dim, "qmm2 in_dim")?,
-            checked_u32(packed_cols, "qmm2 packed_cols")?,
-            checked_u32(groups, "qmm2 groups")?,
-        ];
-        let (pipeline, kernel_name) = if bits == FAST_QMV_BITS {
-            (
-                &self.affine_qmm2_fast_aligned_u4_gs64_f32,
-                "affine_qmm2_fast_aligned_u4_gs64_f32",
-            )
-        } else if bits == FAST_QMV_U3_BITS {
-            (
-                &self.affine_qmm2_fast_aligned_u3_gs64_f32,
-                "affine_qmm2_fast_aligned_u3_gs64_f32",
-            )
-        } else if group_size == FAST_QMV_GROUP_SIZE {
-            (
-                &self.affine_qmm2_fast_aligned_u8_gs64_f32,
-                "affine_qmm2_fast_aligned_u8_gs64_f32",
-            )
-        } else {
-            (
-                &self.affine_qmm2_fast_aligned_u8_gs128_f32,
-                "affine_qmm2_fast_aligned_u8_gs128_f32",
-            )
-        };
+        let fast_dims = qwen::vector_dims!("qmm2", out_dim, in_dim, packed_cols, groups);
+        let (pipeline, kernel_name) = qwen::qmm2(self, bits, group_size);
         encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed), packed_offset);
@@ -995,12 +980,7 @@ impl MetalExecutor {
         bits: usize,
         groups: usize,
     ) -> Result<()> {
-        let fast_dims = [
-            checked_u32(out_dim, "fast out_dim")?,
-            checked_u32(in_dim, "fast in_dim")?,
-            checked_u32(packed_cols, "fast packed_cols")?,
-            checked_u32(groups, "fast groups")?,
-        ];
+        let fast_dims = qwen::vector_dims!("fast", out_dim, in_dim, packed_cols, groups);
         let (pipeline, kernel_name) = if out_dim.is_multiple_of(8) {
             (
                 &self.affine_qmv_fast_aligned_u4_gs64_f32,
@@ -1068,12 +1048,7 @@ impl MetalExecutor {
         bits: usize,
         groups: usize,
     ) -> Result<()> {
-        let fast_dims = [
-            checked_u32(out_dim, "fast u8 out_dim")?,
-            checked_u32(in_dim, "fast u8 in_dim")?,
-            checked_u32(packed_cols, "fast u8 packed_cols")?,
-            checked_u32(groups, "fast u8 groups")?,
-        ];
+        let fast_dims = qwen::vector_dims!("fast u8", out_dim, in_dim, packed_cols, groups);
         let use_dot4 = self.kernel_profile.qmv_u8_dot4;
         let use_tg256 = !use_dot4 && self.kernel_profile.qmv_u8_tg256;
         let use_tg128 = !use_dot4 && !use_tg256 && self.kernel_profile.qmv_u8_tg128;
