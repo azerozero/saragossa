@@ -226,6 +226,7 @@ jobs:
             metal_backend::transfer::tests::shared_rows_staging_preserves_bytes_across_chunks
             metal_backend::tests::shared_rows_affine_fill_preserves_values_and_errors
             metal_backend::tests::rows_exact_norms_and_prologue
+            metal_backend::tests::qwen_two_row_linear_precise_synthetic
             metal_backend::tests::rows_exact_linear_stages
             metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
             metal_backend::tests::dn_prefill::dn_ba_nax_matches_cpu
