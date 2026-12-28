@@ -2,7 +2,7 @@
 
 use crate::metal_backend::observer::DispatchEncoder;
 mod prefill;
-pub(in crate::metal_backend) mod qwen;
+pub(in crate::metal_backend) mod projection;
 
 use crate::metal_backend::eligibility::LinearLayout;
 use crate::metal_backend::{LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers};

@@ -136,7 +136,7 @@ fn qwen_projection_witness_synthetic() -> Result<()> {
         let short = ex.buffer_from_slice(&[0xface_feed_u32], "pair_short")?;
         run_verify_rows_cb(&ex, |enc| {
             let layout = LinearLayout::rhs_t(rows, k, n);
-            assert!(ops::linear::qwen::try_pair(
+            assert!(ops::linear::projection::try_pair(
                 &ex,
                 enc,
                 &x,
@@ -144,7 +144,7 @@ fn qwen_projection_witness_synthetic() -> Result<()> {
                 [(&gate, &a), (&up, &short)]
             )
             .is_err());
-            assert!(!ops::linear::qwen::try_pair(
+            assert!(!ops::linear::projection::try_pair(
                 &ex,
                 enc,
                 &x,
@@ -158,7 +158,7 @@ fn qwen_projection_witness_synthetic() -> Result<()> {
         run_verify_rows_cb(&ex, |enc| {
             ex.encode_matmul_weight_buffers(enc, &x, rows, k, &gate, &a, false)?;
             ex.encode_matmul_weight_buffers(enc, &x, rows, k, &up, &b, false)?;
-            assert!(ops::linear::qwen::try_pair(
+            assert!(ops::linear::projection::try_pair(
                 &ex,
                 enc,
                 &x,

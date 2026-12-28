@@ -3741,6 +3741,49 @@ fn qwen_ops_are_independent_and_off_by_default() {
     }
 }
 
+/// Resolved only when attaching a Gemma decoder to an executor.
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GemmaOps {
+    pub(crate) linear: bool,
+    pub(crate) norm: bool,
+    pub(crate) window: bool,
+}
+
+#[cfg(gpu_metal)]
+impl GemmaOps {
+    pub(crate) fn resolve() -> Self {
+        Self::read(|key| env_flag(key, false))
+    }
+
+    fn read(enabled: impl Fn(&str) -> bool) -> Self {
+        Self {
+            linear: enabled("SARAGOSSA_OPS_GEMMA_LINEAR"),
+            norm: enabled("SARAGOSSA_OPS_GEMMA_NORM"),
+            window: enabled("SARAGOSSA_OPS_GEMMA_WINDOW"),
+        }
+    }
+}
+
+#[cfg(gpu_metal)]
+#[test]
+fn gemma_ops_are_independent_and_off_by_default() {
+    assert_eq!(GemmaOps::read(|_| false), GemmaOps::default());
+    for (index, name) in ["LINEAR", "NORM", "WINDOW"].into_iter().enumerate() {
+        let enabled = |key: &str| key == format!("SARAGOSSA_OPS_GEMMA_{name}");
+        let ops = GemmaOps::read(enabled);
+        assert_eq!(
+            [ops.linear, ops.norm, ops.window],
+            [index == 0, index == 1, index == 2]
+        );
+        assert_eq!(QwenOps::read(enabled), QwenOps::default());
+    }
+    assert_eq!(
+        GemmaOps::read(|key| key.starts_with("SARAGOSSA_OPS_QWEN_")),
+        GemmaOps::default()
+    );
+}
+
 /// Olala migration switches. Resolve once per process, with isolated
 /// thread-local overrides for comparisons of two sessions in the same test.
 #[cfg(gpu_metal)]

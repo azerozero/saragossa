@@ -2249,7 +2249,7 @@ impl MetalExecutor {
             );
         };
         if !(self.qwen_ops.linear
-            && ops::linear::qwen::try_pair(
+            && ops::linear::projection::try_pair(
                 self,
                 encoder,
                 input,

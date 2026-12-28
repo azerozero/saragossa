@@ -1355,12 +1355,17 @@ impl MetalExecutor {
         heads: usize,
         position_offset: usize,
     ) -> Result<()> {
-        let dims = [
-            checked_u32(spec.seq, "rope seq")?,
-            checked_u32(heads, "rope heads")?,
-            checked_u32(spec.head_dim, "rope head_dim")?,
-            checked_u32(spec.rope_dims, "rope dims")?,
-        ];
+        let dims = if self.gemma_ops.norm {
+            ops::norm::Heads::new(spec.seq, heads, spec.head_dim)?
+                .rotary_dims([input_buffer, weight_buffer, output_buffer], spec.rope_dims)?
+        } else {
+            [
+                checked_u32(spec.seq, "rope seq")?,
+                checked_u32(heads, "rope heads")?,
+                checked_u32(spec.head_dim, "rope head_dim")?,
+                checked_u32(spec.rope_dims, "rope dims")?,
+            ]
+        };
         let frequencies = self.rope_frequencies(spec.rope_theta, spec.rope_frequency_dim)?;
         encoder.set_compute_pipeline_state(&self.rms_norm_rope_heads_f32);
         encoder.set_buffer(0, Some(input_buffer), 0);

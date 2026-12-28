@@ -78,6 +78,17 @@ impl MetalExecutor {
                     o: o_buffer,
                     sinks: sinks_buffer,
                 } = full_scratch;
+                // Resolve the mask before any KV writes. A covering mask must
+                // retain the exact causal path, including its tiled variants.
+                let attention_spec = if sinks_buffer.is_some() || kv_only {
+                    spec
+                } else if self.gemma_ops.window {
+                    let window =
+                        ops::window::CausalWindow::prefill(chunk.start, chunk.rows, spec.window)?;
+                    PrefillAttentionSpec { window, ..spec }
+                } else {
+                    spec.with_effective_window(chunk.start + chunk.rows)
+                };
                 self.run_resident_prefill_section(context, "qkv", |encoder, owned| {
                     if let Some((from, keep)) = compaction {
                         for cache in [key_cache, value_cache] {
@@ -233,13 +244,7 @@ impl MetalExecutor {
                 if kv_only {
                     return Ok(o_buffer);
                 }
-                // Without sinks, a window covering the prefix follows exactly
-                // the same causal dispatch, including the chunked NAX.
-                let spec = if sinks_buffer.is_none() {
-                    spec.with_effective_window(chunk.start + chunk.rows)
-                } else {
-                    spec
-                };
+                let spec = attention_spec;
                 self.run_resident_prefill_section(
                     context,
                     if spec.window.is_some() {
@@ -455,6 +460,15 @@ impl MetalExecutor {
         head_dim: usize,
         eps: f32,
     ) -> Result<()> {
+        if self.gemma_ops.norm {
+            return ops::norm::Heads::new(rows, heads, head_dim)?.value(
+                self,
+                encoder,
+                input_buffer,
+                output_buffer,
+                eps,
+            );
+        }
         let dims = [
             checked_u32(rows, "value norm rows")?,
             checked_u32(heads, "value norm heads")?,

@@ -1,6 +1,6 @@
 //! Dispatch of micro-scaled weights, without dense materialization of the weights.
 
-use super::ops::linear::qwen;
+use super::ops::linear::projection;
 use super::*;
 use crate::{MicroMode, MicroQuantizedTensor};
 
@@ -136,8 +136,8 @@ impl MetalExecutor {
         if in_dim != weight.in_dim || batch == 0 {
             return Err(InferError::Dimension("matmul micro incompatible".into()));
         }
-        let use_gemm = if self.qwen_ops.linear {
-            qwen::micro_gemm(batch, in_dim)
+        let use_gemm = if self.shared_linear() {
+            projection::micro_gemm(batch, in_dim)
         } else {
             batch >= 16 && in_dim.is_multiple_of(64)
         };

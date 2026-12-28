@@ -1,4 +1,4 @@
-//! Qwen's three historical entries. Selection uses the full matrix width.
+//! Historical Qwen and Gemma entries. Selection uses the full matrix width.
 //! A suffix changes the bound views and dispatch width, never the QMV policy.
 
 use crate::metal_backend::matmul_select::AffineMatmulKernel as Kernel;
@@ -27,6 +27,19 @@ impl Entry<'_> {
         prefer_fast: bool,
         offsets: [u64; 3],
     ) -> Kernel {
+        #[cfg(test)]
+        ops::shadow::visit_rows(
+            match (ex.gemma_ops.linear, self) {
+                (true, Self::Standalone) => "gemma_standalone",
+                (true, Self::Owned(_)) => "gemma_owned",
+                (true, Self::Resident { .. }) => "gemma_resident",
+                (false, Self::Standalone) => "qwen_standalone",
+                (false, Self::Owned(_)) => "qwen_owned",
+                (false, Self::Resident { suffix: Some(_) }) => "qwen_suffix",
+                (false, Self::Resident { .. }) => "qwen_resident",
+            },
+            layout.rows,
+        );
         self.select_with(
             layout,
             precision,
@@ -74,16 +87,6 @@ impl Entry<'_> {
                 )
             }
         };
-        #[cfg(test)]
-        ops::shadow::visit_rows(
-            match self {
-                Self::Standalone => "qwen_standalone",
-                Self::Owned(_) => "qwen_owned",
-                Self::Resident { suffix: Some(_) } => "qwen_suffix",
-                Self::Resident { .. } => "qwen_resident",
-            },
-            layout.rows,
-        );
         kernel.with_offsets(packed, scales, biases)
     }
 }
@@ -146,12 +149,24 @@ pub(in crate::metal_backend) enum Dense {
     Tiled,
 }
 
-pub(in crate::metal_backend) fn dense(
+pub(in crate::metal_backend) fn dense_plan(
+    _ex: &MetalExecutor,
     layout: LinearLayout,
     standalone_tiled: Option<bool>,
 ) -> Dense {
     #[cfg(test)]
-    ops::shadow::visit_rows("qwen_dense", layout.rows);
+    ops::shadow::visit_rows(
+        if _ex.gemma_ops.linear {
+            "gemma_dense"
+        } else {
+            "qwen_dense"
+        },
+        layout.rows,
+    );
+    dense(layout, standalone_tiled)
+}
+
+fn dense(layout: LinearLayout, standalone_tiled: Option<bool>) -> Dense {
     match standalone_tiled {
         Some(true) if layout.rows > 1 => Dense::Tiled,
         Some(_) => Dense::Scalar,
@@ -172,7 +187,7 @@ pub(in crate::metal_backend) fn encode_standalone_dense(
         in_dim: k,
         out_dim: n,
     } = layout;
-    if dense(layout, Some(tiled)) == Dense::Tiled {
+    if dense_plan(ex, layout, Some(tiled)) == Dense::Tiled {
         ex.encode_dense_gemm(enc, x, w, y, rows, n, k)
     } else {
         ex.encode_dense_qmv(enc, x, w, y, 0, rows, n, k)
