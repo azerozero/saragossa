@@ -232,7 +232,7 @@ mod fixture;
 fn qwen_ahead_wrap_stop_and_rejection_synthetic() -> Result<()> {
     let model = fixture::hybrid_moe()?.with_metal_runtime()?;
     let prompt: Vec<_> = (0..33).map(|i| (7 + i * 31) % 97).collect();
-    check_ahead(&model, &prompt)
+    fixture::with_resident_prefill(|| check_ahead(&model, &prompt))
 }
 
 #[cfg(all(test, feature = "devtools"))]

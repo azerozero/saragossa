@@ -3,6 +3,30 @@
 use super::*;
 use crate::metal_backend::tests::{rows_exact_router_u8, test_affine_random_u4};
 
+// The u4 experts qualify for cooperative prefill even on runners without
+// Metal tensor kernels. Keep the strict resident start with per-row QMV.
+pub(super) fn with_resident_prefill<R>(run: impl FnOnce() -> R) -> R {
+    crate::runtime_flags::with_prefill_resident_override(true, || {
+        crate::metal_backend::with_moe_coop_override(false, run)
+    })
+}
+
+#[test]
+fn synthetic_prefill_is_scoped_without_device() {
+    use crate::runtime_flags::{metal_flags::moe_coop_enabled, prefill_resident_enabled};
+
+    crate::runtime_flags::with_prefill_resident_override(false, || {
+        crate::metal_backend::with_moe_coop_override(true, || {
+            with_resident_prefill(|| {
+                assert!(prefill_resident_enabled());
+                assert!(!moe_coop_enabled());
+            });
+            assert!(!prefill_resident_enabled());
+            assert!(moe_coop_enabled());
+        });
+    });
+}
+
 pub(super) fn hybrid_moe() -> Result<CausalDecoder> {
     const H: usize = 512;
     const EXPERTS: usize = 8;
