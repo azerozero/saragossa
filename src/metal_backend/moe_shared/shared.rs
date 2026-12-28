@@ -3,6 +3,7 @@
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 
 use super::*;
+use crate::metal_backend::ops::moe::qwen::{Phase, Plan, Route};
 
 mod phases;
 
@@ -91,8 +92,19 @@ impl MetalExecutor {
             shared_gate,
         )?;
 
+        let slots = if self.qwen_ops.moe {
+            Plan::new(
+                Phase::Owned,
+                1,
+                [shape.expert_count, top_k, in_dim, shape.inter_dim],
+                residual.is_some(),
+            )?
+            .slots
+        } else {
+            top_k
+        };
         let scratch = self.allocate_moe_shared_scratch(
-            top_k,
+            slots,
             shape.expert_count,
             shape.inter_dim,
             shape.out_dim,
@@ -135,7 +147,7 @@ impl MetalExecutor {
             up: &scratch.up,
             hidden: &scratch.hidden,
             down: &scratch.down,
-            slots: top_k,
+            slots,
             inter_dim: shape.inter_dim,
             swiglu_label: "moe shared swiglu",
         };
@@ -232,6 +244,20 @@ impl MetalExecutor {
         mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
+        let overlap = moe_shared_route_overlap_enabled();
+        let overlap = if self.qwen_ops.moe {
+            Plan::resolved(
+                Phase::Decode { overlap },
+                1,
+                weights,
+                top_k,
+                residual.is_some(),
+            )?
+            .route
+                == Route::Overlap
+        } else {
+            overlap
+        };
         let scratch = self.allocate_moe_shared_scratch(
             top_k,
             shape.expert_count,
@@ -273,10 +299,34 @@ impl MetalExecutor {
                 top_k,
             )?;
         }
-        if moe_shared_route_overlap_enabled() {
+        #[cfg(test)]
+        if !qwen4_resident_decode && context.residual.is_some() {
+            ops::shadow::save(
+                self,
+                &context.encoder,
+                &[
+                    (
+                        "router",
+                        &context.scratch.router,
+                        context.shape.expert_count,
+                    ),
+                    ("indices", &context.scratch.indices, top_k),
+                    ("scores", &context.scratch.scores, top_k),
+                ],
+            )?;
+        }
+        if overlap {
             self.encode_moe_shared_overlap_phases(&mut context, &mut stages)?;
         } else {
             self.encode_moe_shared_sequential_phases(&mut context, &mut stages)?;
+        }
+        #[cfg(test)]
+        if !qwen4_resident_decode && context.residual.is_some() {
+            ops::shadow::save(
+                self,
+                &context.encoder,
+                &[("combined", output_buffer, context.shape.out_dim)],
+            )?;
         }
         encoder.observe(|| {
             let Some(before) = before else { return };
@@ -346,7 +396,18 @@ impl MetalExecutor {
         let out_dim = shape.out_dim;
         let shared_inter_dim = shape.shared_inter_dim;
         encoder.observe(|| trace_dispatch_path("moe_shared_rows", rows, out_dim, in_dim));
-        let total_topk = checked_len(rows, top_k, "moe shared rows topk total")?;
+        let total_topk = if self.qwen_ops.moe {
+            Plan::resolved(
+                Phase::Prefill { cooperative: false },
+                rows,
+                weights,
+                top_k,
+                residual.is_some(),
+            )?
+            .slots
+        } else {
+            checked_len(rows, top_k, "moe shared rows topk total")?
+        };
         let scratch =
             self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool.as_deref_mut())?;
         let gather = self.allocate_moe_gather_rows_scratch(total_topk, inter_dim, pool)?;
@@ -382,6 +443,18 @@ impl MetalExecutor {
             &scratch.scores,
             rows * top_k,
         )?;
+        #[cfg(test)]
+        if residual.is_some() {
+            ops::shadow::save(
+                self,
+                &encoder,
+                &[
+                    ("router", &scratch.router, rows * expert_count),
+                    ("indices", &scratch.indices, total_topk),
+                    ("scores", &scratch.scores, total_topk),
+                ],
+            )?;
+        }
 
         let mut routed_phase = MoeRoutedSharedPhase {
             encoder,
@@ -459,7 +532,21 @@ impl MetalExecutor {
         mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let level = crate::runtime_flags::moe_verify_tail_level();
-        if rows <= 1 || level == 0 {
+        let plan = if self.qwen_ops.moe {
+            Some(Plan::resolved(
+                Phase::Verify { level },
+                rows,
+                weights,
+                top_k,
+                true,
+            )?)
+        } else {
+            None
+        };
+        if plan
+            .as_ref()
+            .map_or(rows <= 1 || level == 0, |p| p.route == Route::Gather)
+        {
             encoder.choice(crate::chrome_trace::paths::Choice::GenericRows);
             let encoder = at_encoder_stage(encoder, &mut stages, "generic MoE (merged)")?;
             return self.encode_moe_shared_buffers_rows(
@@ -481,7 +568,10 @@ impl MetalExecutor {
         let out_dim = shape.out_dim;
         let shared_inter_dim = shape.shared_inter_dim;
         encoder.observe(|| trace_dispatch_path("moe_shared_verify_rows", rows, out_dim, in_dim));
-        let total_topk = checked_len(rows, top_k, "moe shared verify rows topk total")?;
+        let total_topk = match plan {
+            Some(p) => p.slots,
+            None => checked_len(rows, top_k, "moe shared verify rows topk total")?,
+        };
         let scratch =
             self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool.as_deref_mut())?;
         let gather = self.allocate_moe_gather_rows_scratch(total_topk, inter_dim, pool)?;
@@ -518,6 +608,18 @@ impl MetalExecutor {
             &scratch.scores,
             rows * top_k,
         )?;
+        #[cfg(test)]
+        if !flash_next_verify {
+            ops::shadow::save(
+                self,
+                &encoder,
+                &[
+                    ("router", &scratch.router, rows * expert_count),
+                    ("indices", &scratch.indices, total_topk),
+                    ("scores", &scratch.scores, total_topk),
+                ],
+            )?;
+        }
         if level == 1 {
             encoder.choice(crate::chrome_trace::paths::Choice::TopkRowsOnly);
             let encoder = at_encoder_stage(encoder, &mut stages, "routed expert (merged)")?;

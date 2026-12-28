@@ -532,7 +532,7 @@ impl MetalExecutor {
         // enabled. The MoE of the linear layers ignored it
         // (encode_moe_shared_buffers_rows non-coop), while the full-attn path uses
         // it. It was 66% of the prefill (post_linear).
-        if moe_coop_enabled() && weights.coop_compatible() {
+        if self.qwen_cooperative(batch, &weights, top_k, false)? {
             self.moe_shared_rows_coop(
                 &input_buffer,
                 None,

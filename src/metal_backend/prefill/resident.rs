@@ -2167,7 +2167,7 @@ impl MetalExecutor {
                 PrefillResidentTailShape::Shared { weights },
                 PrefillResidentTailScratch::Shared,
             ) => {
-                if moe_coop_enabled() && weights.coop_compatible() {
+                if self.qwen_cooperative(spec.seq, &weights, top_k, true)? {
                     self.run_resident_prefill_section(
                         context,
                         "moe_shared_coop",

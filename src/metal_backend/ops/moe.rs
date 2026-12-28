@@ -1,6 +1,8 @@
 //! Routed expert plans. ReLU² products consume router order, while the
 //! affine SwiGLU decode also owns selection. Routes stay on the GPU.
 
+pub(in crate::metal_backend) mod qwen;
+
 pub(crate) mod decode;
 #[cfg(test)]
 pub(in crate::metal_backend) mod oracle;

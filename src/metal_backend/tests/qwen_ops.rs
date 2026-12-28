@@ -120,12 +120,148 @@ fn qwen_projection_witness_synthetic() -> Result<()> {
     // NOTE: Compiling the micro library requires a tensor-capable host.
     if std::env::var("OPS7_MICRO").as_deref() == Ok("1") {
         use crate::MicroMode::*;
+        // NOTE: Both independent products already use the rounded GEMM input.
+        let pair = [Nvfp4, Mxfp4].map(|mode| -> Result<_> {
+            let w = LinearWeight::MicroScaled(micro::weight(mode, n, k)?);
+            ex.resolve_linear_weight_buffers(&w, "paired_micro")
+        });
+        let [gate, up] = pair;
+        let (gate, up) = (gate?, up?);
+        let rows = 32;
+        let x = ex.buffer_from_f32(&varied_row(rows * k, 13), "pair_x")?;
+        let alloc = || ex.uncached_f32_buffer(rows * n, "pair_out");
+        let (a, b, c, d) = (alloc()?, alloc()?, alloc()?, alloc()?);
+        let before = ex.linear_by_quant_shape_lhs_conversions();
+        run_verify_rows_cb(&ex, |enc| {
+            ex.encode_matmul_weight_buffers(enc, &x, rows, k, &gate, &a, false)?;
+            ex.encode_matmul_weight_buffers(enc, &x, rows, k, &up, &b, false)?;
+            assert!(ops::linear::qwen::try_pair(
+                &ex,
+                enc,
+                &x,
+                LinearLayout::rhs_t(rows, k, n),
+                [(&gate, &c), (&up, &d)]
+            )?);
+            Ok(())
+        })?;
+        assert_eq!(ex.linear_by_quant_shape_lhs_conversions() - before, 1);
+        for (reference, shared) in [(&a, &c), (&b, &d)] {
+            assert_eq!(
+                read_u32_buffer(reference, rows * n)?,
+                read_u32_buffer(shared, rows * n)?
+            );
+        }
         for mode in [Nvfp4, Mxfp4, Mxfp8] {
             projections(
                 &mut ex,
                 &format!("{mode:?}"),
                 LinearWeight::MicroScaled(micro::weight(mode, n, k)?),
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// Independent recurrent states and nonzero residuals for both arms.
+/// Shadow copies cannot be read until the producing submission completes.
+#[test]
+#[ignore = "synthetic Metal DeltaNet state and shared expert replay"]
+fn qwen_state_shadow_synthetic() -> Result<()> {
+    let mut ex = MetalExecutor::new()?;
+    let hidden = 512;
+    let layer = RowsExactLinear::new(&ex, hidden, 16, false)?;
+    let norm = ex.buffer_from_slice(&varied_row(hidden, 17), "gain")?;
+    let experts = (0..8)
+        .map(|i| {
+            Ok(GatedMlp::new(
+                rows_exact_u4(hidden, hidden, 3 * i + 1)?,
+                rows_exact_u4(hidden, hidden, 3 * i + 2)?,
+                rows_exact_u4(hidden, hidden, 3 * i + 3)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let router = Linear::new_quantized(rows_exact_router_u8(8, hidden)?, None)?;
+    let gate = Linear::new_quantized(test_affine_varied_u8_group(1, hidden, 64)?, None)?;
+    let moe = ex.resolve_moe_shared_weights(&router, &experts, &experts[0], &gate)?;
+    for rows in [1, 2, 8, 31, 32, 33] {
+        let len = rows * hidden;
+        let x = ex.buffer_from_slice(&rows_exact_lhs(rows, hidden, 7, 0.125), "x")?;
+        let residual = ex.buffer_from_slice(&rows_exact_lhs(rows, hidden, 31, 0.25), "residual")?;
+        let run = |ex: &MetalExecutor| {
+            ops::shadow::capture(|| -> Result<_> {
+                let state = layer.state(ex)?;
+                let alloc = || ex.uncached_f32_buffer(len, "output");
+                let (y, sum, z, out) = (alloc()?, alloc()?, alloc()?, alloc()?);
+                let mut owned = Vec::new();
+                run_verify_rows_cb(ex, |enc| {
+                    if rows == 1 {
+                        ex.encode_linear_attn_resident_dense_buffers(
+                            enc,
+                            &x,
+                            Some((&norm, 1e-6)),
+                            &y,
+                            &layer.weights,
+                            &state,
+                            layer.spec,
+                            layer.dims,
+                        )?;
+                    } else {
+                        ex.encode_linear_attn_resident_dense_buffers_rows(
+                            enc,
+                            &x,
+                            Some((&norm, 1e-6)),
+                            &y,
+                            rows,
+                            &layer.weights,
+                            &state,
+                            None,
+                            layer.spec,
+                            layer.dims,
+                            None,
+                            #[cfg(feature = "devtools")]
+                            None,
+                        )?;
+                    }
+                    ex.encode_add_rms_norm_rows(
+                        enc, &residual, &y, &norm, &sum, &z, rows, hidden, 1e-6,
+                    )?;
+                    ops::shadow::save(
+                        ex,
+                        enc,
+                        &[("delta", &y, len), ("sum", &sum, len), ("norm", &z, len)],
+                    )?;
+                    ex.encode_moe_shared_buffers_verify_rows(
+                        enc, &mut owned, &z, &sum, &out, rows, hidden, &moe, 4, false, None, None,
+                    )
+                })?;
+                let output = read_u32_buffer(&out, len)?;
+                assert!(output.iter().all(|v| f32::from_bits(*v).is_finite()));
+                Ok((output, state.state_bits()?))
+            })
+        };
+        ex.qwen_ops = Default::default();
+        let old = run(&ex)?;
+        assert!(old.visited.is_empty());
+        for [linear, norm, scan, moe] in [
+            [true, false, false, false],
+            [false, true, false, false],
+            [false, false, true, false],
+            [false, false, false, true],
+            [true; 4],
+        ] {
+            ex.qwen_ops = crate::runtime_flags::QwenOps {
+                linear,
+                norm,
+                scan,
+                moe,
+            };
+            let new = run(&ex)?;
+            for (enabled, name) in [(norm, "qwen_norm"), (scan, "qwen_scan"), (moe, "qwen_moe")] {
+                assert_eq!(enabled, new.visited.contains(name), "{name} rows={rows}");
+            }
+            assert_eq!(old.words, new.words, "intermediates rows={rows}");
+            assert_eq!(old.output.0, new.output.0, "residual rows={rows}");
+            assert_eq!(old.output.1, new.output.1, "conv and SSM rows={rows}");
         }
     }
     Ok(())

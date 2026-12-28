@@ -128,7 +128,8 @@ fn affine_offsets_alignment_without_device() {
 #[ignore = "Metal device with NA pipelines required; synthetic weights"]
 fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
     use AffineMatmulKernel::*;
-    let metal = MetalExecutor::new()?;
+    let mut metal = MetalExecutor::new()?;
+    metal.qwen_ops = crate::runtime_flags::QwenOps::resolve();
     let _reset = OffsetKernelGuard;
     // (kernel, bits, group_size, M, N, K). Minimal sizes, N and K edges
     // included; the two bf16/x3 branches of tiled u4 are distinct.
@@ -266,7 +267,8 @@ fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
 #[test]
 #[ignore = "synthetic Metal QMV with weight offsets"]
 fn affine_qmv_suffix_matches_full_projection_bitwise() -> Result<()> {
-    let metal = MetalExecutor::new()?;
+    let mut metal = MetalExecutor::new()?;
+    metal.qwen_ops = crate::runtime_flags::QwenOps::resolve();
     let _reset = OffsetKernelGuard;
     let (n, k, first) = (640, 2048, 512);
     let lhs = metal.upload_f32_buffer(
@@ -312,7 +314,8 @@ fn affine_qmv_suffix_matches_full_projection_bitwise() -> Result<()> {
 #[test]
 #[ignore = "Metal device with NA pipelines required; synthetic weights, no override"]
 fn affine_offsets_natural_selection_and_standalone() -> Result<()> {
-    let metal = MetalExecutor::new()?;
+    let mut metal = MetalExecutor::new()?;
+    metal.qwen_ops = crate::runtime_flags::QwenOps::resolve();
     let _reset = OffsetKernelGuard;
     for bits in [2, 3, 4, 6, 8] {
         let weight = match bits {
@@ -375,7 +378,8 @@ fn affine_offsets_natural_selection_and_standalone() -> Result<()> {
 #[ignore = "Metal device required; residual pairwise p2 path"]
 fn affine_offsets_residual_bit_exact() -> Result<()> {
     use crate::runtime_flags::pairwise::{Case, Guard};
-    let metal = MetalExecutor::new()?;
+    let mut metal = MetalExecutor::new()?;
+    metal.qwen_ops = crate::runtime_flags::QwenOps::resolve();
     let _p2 = Guard::set(
         Case {
             p2: true,

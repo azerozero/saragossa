@@ -85,6 +85,7 @@ jobs:
           # A missing Metal device fails the job through the mandatory tests.
           # Keep the #[ignore] attributes until three stable CI passes.
           tests_1=(
+            metal_backend::tests::qwen_ops::qwen_state_shadow_synthetic
             decode_resident::flash_next::tests::qwen4_gpu_sections_mtp_identity_synthetic
             decode_resident::flash_next::tests::qwen4_gpu_sections_dispatch_identity_synthetic
             decoder::tests::mtp_bf16_busy_claim_memory_guard_cleans_setup

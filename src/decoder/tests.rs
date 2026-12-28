@@ -6565,6 +6565,24 @@ fn mtp_seed_shared_prefix_keeps_allocations() -> Result<()> {
 fn mtp_fixed_depths_match_ar_synthetic() -> Result<()> {
     assert_eq!(mtp_history_policy(), MtpHistoryPolicy::Committed);
     let (model, prompt) = mtp_sign_synthetic_model()?;
+    let shadow = if crate::runtime_flags::ops_shadow() {
+        let (mut second, _) = mtp_sign_synthetic_model()?;
+        let executor = second
+            .runtime
+            .metal
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .ok_or_else(|| InferError::Metal("expected an independent MTP session".into()))?;
+        executor.qwen_ops = crate::runtime_flags::QwenOps {
+            linear: true,
+            norm: true,
+            scan: true,
+            moe: true,
+        };
+        Some(second)
+    } else {
+        None
+    };
     let options = GenerationOptions::default();
     crate::metal_backend::with_prefill_kv_layout_override(512, usize::MAX, || -> Result<()> {
         model.clear_prefix_cache();
@@ -6575,6 +6593,28 @@ fn mtp_fixed_depths_match_ar_synthetic() -> Result<()> {
             let output = crate::runtime_flags::with_mtp_fixed_depth_override(|| {
                 model.generate_greedy_mtp_batched_with_options(&prompt, 48, &options, depth)
             })?;
+            if let Some(second) = &shadow {
+                second.clear_prefix_cache();
+                let trace = crate::metal_backend::ops::shadow::capture(|| {
+                    crate::runtime_flags::with_mtp_fixed_depth_override(|| {
+                        second
+                            .generate_greedy_mtp_batched_with_options(&prompt, 48, &options, depth)
+                    })
+                })?;
+                assert!(trace.visited.contains("qwen_norm"));
+                assert!(trace.visited.contains("qwen_dense"));
+                let new = trace.output;
+                assert_eq!(new.tokens, output.tokens);
+                assert_eq!(
+                    new.stats.accepted_by_position,
+                    output.stats.accepted_by_position
+                );
+                assert_eq!(
+                    new.stats.proposed_by_position,
+                    output.stats.proposed_by_position
+                );
+                assert_eq!(new.stats.rejected, output.stats.rejected);
+            }
             let accepted = &output.stats.accepted_by_position;
             eprintln!(
                 "D{depth}: proposed={:?} accepted={accepted:?}",
