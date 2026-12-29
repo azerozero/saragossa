@@ -270,3 +270,75 @@ fn tts_input_bias_synthetic() -> Result<()> {
     }
     Ok(())
 }
+
+/// One matrix supplies all three views. K and V are deliberately distinct,
+/// so swapping equal-width parts cannot pass the comparison.
+#[test]
+#[ignore = "Metal GPU, synthetic predictor split and concatenated QKV"]
+fn tts_qkv_views_synthetic() -> Result<()> {
+    use crate::metal_backend::{
+        commit_and_wait, read_f32_buffer, tests::audio_u6, EncoderEndGuard,
+    };
+    let ex = MetalExecutor::new()?;
+    let all = audio_u6(&ex, 1024, 128)?;
+    let square = audio_u6(&ex, 512, 64)?;
+    let view = |start: u64, rows| -> Result<Weight> {
+        let mut part = all.clone();
+        let Weight::AffineQuantized {
+            packed_offset,
+            scales_offset,
+            biases_offset,
+            packed_cols,
+            groups,
+            out_dim,
+            ..
+        } = &mut part
+        else {
+            return Err(InferError::Config("missing u6 view".into()));
+        };
+        // NOTE: offsets are bytes, packed words are u32 and affine parameters bf16.
+        *packed_offset += start * *packed_cols as u64 * 4;
+        *scales_offset += start * *groups as u64 * 2;
+        *biases_offset += start * *groups as u64 * 2;
+        *out_dim = rows;
+        Ok(part)
+    };
+    let parts = [view(0, 512)?, view(512, 256)?, view(768, 256)?];
+    let row = (0..512)
+        .map(|i| (i % 37) as f32 / 32. - 0.5)
+        .collect::<Vec<_>>();
+    let x = ex.buffer_from_slice(&row, "qkv input")?;
+    let run = |parts: &[Weight], merged, cells| -> Result<Vec<u32>> {
+        let out = ex.buffer_from_slice(&vec![-7.0_f32; cells], "qkv output")?;
+        let cb = ex.queue.new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(enc);
+        if parts.is_empty() {
+            ex.encode_matmul_weight_buffers(enc, &x, 1, 512, &all, &out, false)?;
+        } else {
+            let plan = PredictorLayer::plan(&ex, parts, [512, 512, 256], [&square; 4], merged)?
+                .ok_or_else(|| InferError::Metal("declined valid QKV views".into()))?;
+            let result = plan.encode_qkv(&ex, enc, &x, &out);
+            if cells < 1024 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?, 1024);
+            }
+        }
+        guard.end();
+        commit_and_wait(cb)?;
+        let values = read_f32_buffer(&out, cells)?;
+        assert!(values.iter().all(|v| v.is_finite()));
+        Ok(values.into_iter().map(f32::to_bits).collect())
+    };
+    let reference = run(&[], false, 1025)?;
+    assert_ne!(reference[512..768], reference[768..1024]);
+    assert_eq!(reference[1024], (-7.0_f32).to_bits());
+    for parts in [std::slice::from_ref(&all), parts.as_slice()] {
+        for merged in [false, true] {
+            assert_eq!(run(parts, merged, 1025)?, reference);
+            assert_eq!(run(parts, merged, 1023)?, vec![(-7.0_f32).to_bits(); 1023]);
+        }
+    }
+    Ok(())
+}

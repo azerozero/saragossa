@@ -44,6 +44,14 @@ fn naive_nearest_by_squared_distance(
     best
 }
 
+/// Check both arithmetic paths against the same distance and tie oracles.
+fn nearest_code_both(row: &[f32], embed: &Tensor, bins: usize, dim: usize, c2: &[f32]) -> usize {
+    let pick = |shared| nearest_code(row, embed, bins, dim, c2, AudioMath::select(shared).dot);
+    let original = pick(false);
+    assert_eq!(pick(true), original);
+    original
+}
+
 #[test]
 fn nearest_code_matches_naive_argmin_search() -> Result<()> {
     // Deterministic synthetic codebook (4 bins, dim 3).
@@ -60,14 +68,7 @@ fn nearest_code_matches_naive_argmin_search() -> Result<()> {
     let c2 = codebook_half_norms(&embed, bins, dim);
     let row = [1.0_f32, 2.0, 2.0];
 
-    let via_half_norm_trick = nearest_code(
-        &row,
-        &embed,
-        bins,
-        dim,
-        &c2,
-        AudioMath::resolve("shared_mimi_rvq").dot,
-    );
+    let via_half_norm_trick = nearest_code_both(&row, &embed, bins, dim, &c2);
     let via_naive_search = naive_nearest_by_squared_distance(&row, &embed, bins, dim);
 
     assert_eq!(via_half_norm_trick, via_naive_search);
@@ -89,14 +90,7 @@ fn nearest_code_exact_match_gives_zero_residual() -> Result<()> {
     let c2 = codebook_half_norms(&embed, bins, dim);
     let row = [1.0_f32, 0.0];
 
-    let idx = nearest_code(
-        &row,
-        &embed,
-        bins,
-        dim,
-        &c2,
-        AudioMath::resolve("shared_mimi_rvq").dot,
-    );
+    let idx = nearest_code_both(&row, &embed, bins, dim, &c2);
     assert_eq!(idx, 2);
 
     let code = embed.row_slice(idx)?;
@@ -115,17 +109,7 @@ fn nearest_code_tie_breaks_to_lowest_index() {
     let c2 = codebook_half_norms(&embed, bins, dim);
     let row = [0.0_f32];
 
-    assert_eq!(
-        nearest_code(
-            &row,
-            &embed,
-            bins,
-            dim,
-            &c2,
-            AudioMath::resolve("shared_mimi_rvq").dot
-        ),
-        0
-    );
+    assert_eq!(nearest_code_both(&row, &embed, bins, dim, &c2), 0);
 }
 
 #[test]
@@ -160,28 +144,14 @@ fn rvq_two_stage_encode_reduces_residual_error_each_stage() -> Result<()> {
 
     let (bins1, dim1) = matrix_shape(&stage1)?;
     let c2_1 = codebook_half_norms(&stage1, bins1, dim1);
-    let idx1 = nearest_code(
-        &target,
-        &stage1,
-        bins1,
-        dim1,
-        &c2_1,
-        AudioMath::resolve("shared_mimi_rvq").dot,
-    );
+    let idx1 = nearest_code_both(&target, &stage1, bins1, dim1, &c2_1);
     let mut residual1 = target;
     subtract_residual_row(&mut residual1, stage1.row_slice(idx1)?);
     let residual1_norm = l2_norm(&residual1);
 
     let (bins2, dim2) = matrix_shape(&stage2)?;
     let c2_2 = codebook_half_norms(&stage2, bins2, dim2);
-    let idx2 = nearest_code(
-        &residual1,
-        &stage2,
-        bins2,
-        dim2,
-        &c2_2,
-        AudioMath::resolve("shared_mimi_rvq").dot,
-    );
+    let idx2 = nearest_code_both(&residual1, &stage2, bins2, dim2, &c2_2);
     let mut residual2 = residual1;
     subtract_residual_row(&mut residual2, stage2.row_slice(idx2)?);
     let residual2_norm = l2_norm(&residual2);

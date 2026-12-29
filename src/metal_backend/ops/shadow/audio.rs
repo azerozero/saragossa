@@ -63,11 +63,13 @@ pub(crate) fn replay(family: &str, run: impl Fn() -> Result<()>) -> Result<()> {
                     .rows
                     .iter()
                     .filter(|(op, _, _)| *op == "shared_whisper");
-                if family == "whisper-synthetic" {
+                if family.ends_with("-synthetic") {
                     let actual: Vec<_> = rows.map(|&(_, _, m)| m).collect();
-                    let expected: Vec<_> = [1, 2, 8, 31, 32, 33]
-                        .into_iter()
-                        .flat_map(|m| [m, 1, 1])
+                    let expected: Vec<_> = trace
+                        .words
+                        .iter()
+                        .filter(|(name, _)| name.starts_with("gemm "))
+                        .flat_map(|(_, data)| [data.len() / 64, 1, 1])
                         .collect();
                     assert_eq!(actual, expected);
                 } else {

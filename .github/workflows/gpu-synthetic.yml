@@ -86,6 +86,7 @@ jobs:
           # Keep the #[ignore] attributes until three stable CI passes.
           tests_1=(
             metal_backend::whisper_encode::tests::whisper_projection_synthetic
+            metal_backend::whisper_encode::tests::whisper_projection_edges_synthetic
             metal_backend::prefill::tests::gemma_ops::gemma_parallel_witness_synthetic
             decoder::gemma_ops::gemma_decode_witness_synthetic
             metal_backend::tests::qwen_ops::qwen_state_shadow_synthetic
@@ -189,6 +190,7 @@ jobs:
           tests_2=(
             decode_resident::tests::audio::tts_predictor_synthetic
             metal_backend::ops::linear::predictor::tts_input_bias_synthetic
+            metal_backend::ops::linear::predictor::tts_qkv_views_synthetic
             metal_backend::prefill::tests::gemma_ops::gemma_dense_witness_synthetic
             decode_resident::tests::gemma_decode_tails_synthetic
             decoder::resident::qwen_ahead::qwen_ahead_wrap_stop_and_rejection_synthetic

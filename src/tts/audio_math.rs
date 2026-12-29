@@ -20,7 +20,7 @@ impl AudioMath {
         Self::select(shared)
     }
 
-    fn select(shared: bool) -> Self {
+    pub(crate) fn select(shared: bool) -> Self {
         if shared {
             Self {
                 dot: cpu::dot,

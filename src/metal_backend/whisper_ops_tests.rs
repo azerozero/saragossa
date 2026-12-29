@@ -5,7 +5,20 @@ use ops::shadow::audio;
 #[test]
 #[ignore = "Metal GPU, synthetic dense projections"]
 fn whisper_projection_synthetic() -> Result<()> {
-    audio::replay("whisper-synthetic", || {
+    check_projection_rows("whisper-synthetic", &[1, 2, 8, 31, 32, 33])
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic dense projections across block boundaries"]
+fn whisper_projection_edges_synthetic() -> Result<()> {
+    check_projection_rows(
+        "whisper-edges-synthetic",
+        &[255, 256, 257, 1023, 1024, 1025, 2047, 2048, 2049],
+    )
+}
+
+fn check_projection_rows(family: &str, sizes: &[usize]) -> Result<()> {
+    audio::replay(family, || {
         let ex = MetalExecutor::new()?;
         let d = 64;
         let w = (0..d * d)
@@ -18,7 +31,7 @@ fn whisper_projection_synthetic() -> Result<()> {
             weight_bf16: Some(ex.buffer_from_f32_as_bf16(&w, "bf16")?),
             bias: Some(ex.buffer_from_slice(&bias, "bias")?),
         };
-        for rows in [1, 2, 8, 31, 32, 33] {
+        for &rows in sizes {
             let data = (0..rows * d)
                 .map(|i| (1 + i % 97) as f32 / 16.)
                 .collect::<Vec<_>>();
