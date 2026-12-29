@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::{required, Case, Dump, TestResult};
 use crate::olala_ref::tests::{mini, REAL_CHAINED_GUARD, REAL_KL_TOL, REVISION};
 use crate::olala_ref::{OlalaCache, OlalaCacheMode, OlalaReference};
-use crate::qwen4_exp::math::relative_error;
+use crate::ops::cpu::relative_error;
 use crate::Tensor;
 
 #[derive(Deserialize)]

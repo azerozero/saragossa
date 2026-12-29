@@ -1,6 +1,7 @@
 //! RMS normalizations used by the decoder layers.
 
-use crate::{InferError, Result, Tensor};
+use crate::ops::cpu::{norm_vector, rms_norm_row};
+use crate::{Result, Tensor};
 use rayon::prelude::*;
 
 /// Row count from which a norm runs in parallel.
@@ -56,11 +57,7 @@ pub fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
     let mut out = vec![0.0_f32; rows * dim];
     let norm_row = |(row, out_row): (usize, &mut [f32])| {
         let xs = &input[row * dim..(row + 1) * dim];
-        let mean_square = xs.iter().map(|v| v * v).sum::<f32>() / dim as f32;
-        let inv_rms = 1.0 / (mean_square + eps).sqrt();
-        for (col, slot) in out_row.iter_mut().enumerate() {
-            *slot = xs[col] * inv_rms * weight_data[col];
-        }
+        rms_norm_row(xs, out_row, weight_data, eps);
     };
     // Parallel per row beyond one batch (same intra-row order, so the result is
     // byte-identical): MTP seeding and the final prefill norm normalize the
@@ -74,17 +71,6 @@ pub fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
         out.chunks_mut(dim.max(1)).enumerate().for_each(norm_row);
     }
     Tensor::from_vec(vec![rows, dim], out)
-}
-
-fn norm_vector<'a>(tensor: &'a Tensor, dim: usize, label: &str) -> Result<&'a [f32]> {
-    match tensor.shape() {
-        [n] if *n == dim => Ok(tensor.data()),
-        [1, n] if *n == dim => Ok(tensor.data()),
-        _ => Err(InferError::Dimension(format!(
-            "{label} expected [{dim}] or [1,{dim}], got {:?}",
-            tensor.shape()
-        ))),
-    }
 }
 
 #[cfg(test)]

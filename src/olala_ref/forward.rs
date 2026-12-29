@@ -10,7 +10,7 @@ use super::attention::{attention_cached, AttnState, AttnWeights};
 use super::attention::{attention_with, FlipStats, ForcedQkv};
 use super::mamba::{mamba, MambaState, MambaWeights, Writeback};
 use super::moe::{moe, MoeOutput, MoeWeights};
-use crate::qwen4_exp::math::{linear, silu};
+use crate::ops::cpu::{linear, silu};
 use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
 use crate::{InferError, Result, Tensor};
 

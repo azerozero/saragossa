@@ -20,7 +20,7 @@ use safetensors::SafeTensors;
 use sha2::{Digest, Sha256};
 
 use super::OlalaReference;
-use crate::qwen4_exp::math::relative_error;
+use crate::ops::cpu::relative_error;
 use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
 use crate::Tensor;
 
@@ -402,7 +402,7 @@ fn real_attention_error_is_explained_by_bf16_flips() {
 fn real_attention_stages_match_modeling() {
     use super::attention::{attention_with, AttnState, ForcedQkv};
     use super::forward::geodesic;
-    use crate::qwen4_exp::math::{linear, silu};
+    use crate::ops::cpu::{linear, silu};
     let dir = env_dir("SARAGOSSA_OLALA_DIR");
     let golden_dir = env_dir("SARAGOSSA_OLALA_GOLDEN");
     let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: weights"));

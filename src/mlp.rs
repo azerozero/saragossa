@@ -1,5 +1,6 @@
 //! Dense MLP, MoE and expert routing of the model.
 
+use crate::ops::cpu::sigmoid;
 #[cfg(gpu_metal)]
 use crate::runtime_flags::trace_moe_enabled;
 use crate::{
@@ -867,10 +868,6 @@ fn add_scaled_row(acc: &mut Option<Vec<f32>>, row: &[f32], scale: f32) -> Result
         *acc = Some(row.iter().map(|value| value * scale).collect());
     }
     Ok(())
-}
-
-fn sigmoid(value: f32) -> f32 {
-    1.0 / (1.0 + (-value).exp())
 }
 
 /// Flint sigmoid routing: top-k on the `sigmoid(logit)` scores (not on the

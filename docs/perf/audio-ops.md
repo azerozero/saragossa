@@ -10,8 +10,9 @@ settings for the process. Use a fresh process for each configuration.
 | `SARAGOSSA_OPS_TTS_PREDICTOR` | The code predictor uses checked input, QKV, output and codebook projections. Only its executor opts in. A rejected fused layer can fall back before the first KV append. |
 | `SARAGOSSA_OPS_AUDIO_CPU` | The CPU codec and Mimi use shared dot products, softmax and erf-based GELU. This includes Mimi's nearest-code search. The speaker encoder shares the attention softmax. |
 
-`src/ops/cpu.rs` works on host slices. The audio code chooses the
-arithmetic before entering Rayon and calls each implementation directly.
+`src/ops/cpu.rs` also provides [CPU reference and BERT operations](cpu-ops.md).
+The audio code chooses the arithmetic before entering Rayon and calls
+each implementation directly.
 `metal_backend::ops` checks device views and encodes operations into the
 caller's command buffer. The model still owns weights, caches and sampling.
 The switches leave diarization, the talker, sampling softmax and the order

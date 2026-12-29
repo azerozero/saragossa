@@ -63,7 +63,6 @@ pub mod olala_chat;
 #[path = "decode_resident/olala/decode_limits.rs"]
 mod olala_decode_limits;
 pub mod olala_ref;
-#[cfg(feature = "tts")]
 mod ops {
     pub(crate) mod cpu;
 }

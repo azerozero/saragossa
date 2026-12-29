@@ -11,23 +11,22 @@
 //!
 //! ## Parity
 //!
-//! Same f32 weights, same ops, same pipeline order as the original mlx-rs
-//! port; only the reduction order (CPU vs GPU) and the erf approximation
-//! differ (~1e-6 relative). Parity is MEASURED on the reti side (golden test
-//! `embed_parity_rust_vs_golden` in `src/memory/embed_rust.rs`): cosine per
-//! sentence and top-5 rank, never assumed.
+//! The synthetic fixture checks every normalized coordinate. The local E5
+//! replay in `golden/embedder.rs` records vector bits separately from the
+//! cosine and maximum absolute error against Sentence Transformers.
 
 use std::path::Path;
 
 use super::config::BertConfig;
 use super::error::TextEmbedError;
-use super::math::{dot, gelu_inplace, layer_norm_inplace, linear, softmax_inplace};
+use super::math::{dot, linear};
 use super::weights::{BertLayerW, BertWeights};
+use crate::ops::cpu::bert::{add_inplace, gelu_inplace, softmax_inplace};
 use rayon::prelude::*;
 use tokenizers::Tokenizer;
 
 /// HF repo of the default embedding model. `multilingual-e5-small` (MIT,
-/// 384-dim, multilingual). First use downloads ~470 MB into the HF cache.
+/// 384-dim, multilingual). The caller supplies the local snapshot.
 pub const DEFAULT_TEXT_EMBED_REPO: &str = "intfloat/multilingual-e5-small";
 
 /// Output dimensionality of the model (`hidden_size`). Must stay consistent
@@ -172,7 +171,7 @@ impl TextEmbedder {
                 dst[d] = word[d] + pos[d] + self.w.tok_type0[d];
             }
         }
-        layer_norm_inplace(&mut hs, h, &self.w.ln_emb, eps);
+        self.w.ln_emb.apply(&mut hs, eps);
 
         // ----- N BertLayers (post-LayerNorm). -----
         for layer in &self.w.layers {
@@ -203,14 +202,14 @@ impl TextEmbedder {
         let ctx = self.attention(&q, &k, &v, l);
         let attn = linear(&ctx, l, &lw.o);
         add_inplace(hs, &attn);
-        layer_norm_inplace(hs, self.w.h, &lw.ln_attn, eps);
+        lw.ln_attn.apply(hs, eps);
 
         // FFN: intermediate.dense → gelu → output.dense.
         let mut ff = linear(hs, l, &lw.ff_in);
         gelu_inplace(&mut ff);
         let ff2 = linear(&ff, l, &lw.ff_out);
         add_inplace(hs, &ff2);
-        layer_norm_inplace(hs, self.w.h, &lw.ln_ffn, eps);
+        lw.ln_ffn.apply(hs, eps);
     }
 
     /// BERT multi-head self-attention (non-causal): for each row i and each
@@ -251,14 +250,6 @@ impl TextEmbedder {
     }
 }
 
-/// Element-wise in-place addition (residual).
-fn add_inplace(x: &mut [f32], y: &[f32]) {
-    debug_assert_eq!(x.len(), y.len(), "residual: shapes differ");
-    for (a, b) in x.iter_mut().zip(y.iter()) {
-        *a += b;
-    }
-}
-
 /// L2-normalizes the pooled vector into `[f32; TEXT_EMBED_DIM]` (cosine is then
 /// a plain dot product). Floor of 1e-9: a zero vector stays zero, no NaN.
 fn l2_normalize(v: &[f32]) -> [f32; TEXT_EMBED_DIM] {
@@ -282,14 +273,12 @@ mod tests {
     use safetensors::tensor::TensorView;
     use safetensors::Dtype;
 
-    /// Builds a synthetic mini-BERT (h=8, 1 layer, 2 heads, vocab=16, max_pos=8,
-    /// ffn=16) serialized as in-memory safetensors: exercises the WHOLE
-    /// load + forward path with no network and no real checkpoint.
-    fn tiny_bert() -> BertWeights {
-        const H: usize = 8;
+    /// One synthetic layer with two heads. The full width also exercises
+    /// the fixed-size E5 output without a local checkpoint.
+    fn tiny_bert<const H: usize>() -> BertWeights {
         const FFN: usize = 16;
         const VOCAB: usize = 16;
-        const POS: usize = 8;
+        const POS: usize = 33;
 
         // Small deterministic pseudo-random values (stable network).
         let gen = |n: usize, seed: u32| -> Vec<f32> {
@@ -368,16 +357,16 @@ mod tests {
         BertWeights::from_safetensors_bytes(&buf, H, 1, 2).expect("invariant: mini-BERT loads")
     }
 
-    fn tiny_embedder() -> TextEmbedder {
+    fn tiny_embedder<const H: usize>() -> TextEmbedder {
         // Minimal tokenizer never used by `forward` (called directly); an empty
         // WordLevel is enough to build the struct.
         let model = tokenizers::models::wordlevel::WordLevel::builder()
             .build()
             .expect("invariant: empty wordlevel");
         TextEmbedder {
-            w: tiny_bert(),
+            w: tiny_bert::<H>(),
             cfg: BertConfig {
-                hidden_size: 8,
+                hidden_size: H as i32,
                 num_hidden_layers: 1,
                 num_attention_heads: 2,
                 layer_norm_eps: 1e-12,
@@ -388,40 +377,52 @@ mod tests {
     }
 
     #[test]
-    fn forward_is_deterministic_and_finite() {
-        let emb = tiny_embedder();
-        let ids = [1u32, 5, 9, 3];
-        let mask = [1.0f32; 4];
-        let a = emb.forward(&ids, &mask);
-        let b = emb.forward(&ids, &mask);
-        assert_eq!(a, b, "same input gives same output (bit-exact, CPU)");
-        assert_eq!(a.len(), 8);
-        assert!(a.iter().all(|v| v.is_finite()));
+    fn forward_bits_are_independent_of_row_scheduling() {
+        let emb = tiny_embedder::<8>();
+        let pool = |n| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .expect("invariant: local test thread pool")
+        };
+        let single = pool(1);
+        let parallel = pool(3);
+        for len in [1, 2, 8, 31, 32, 33] {
+            let ids: Vec<_> = (0..len).map(|i| (i * 7 % 16) as u32).collect();
+            let mask = vec![1.; len];
+            let run = || emb.forward(&ids, &mask);
+            let a = single.install(run);
+            let b = parallel.install(run);
+            assert_eq!(a.len(), emb.w.h);
+            assert!(a.iter().all(|v| v.is_finite()));
+            let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            assert_eq!(bits(a), bits(b), "length {len}");
+        }
     }
 
     #[test]
-    fn masked_tokens_do_not_change_pooling_weighting() {
-        // The masked mean-pool ignores positions with mask=0: the pooled vector of
-        // a sequence [a, b] with mask [1, 0] is the row of a alone (attention
-        // sees b, as in the mlx-rs port which ignores the attention mask, but
-        // the aggregation only weights a).
-        let emb = tiny_embedder();
-        let full = emb.forward(&[2, 7], &[1.0, 1.0]);
-        let half = emb.forward(&[2, 7], &[1.0, 0.0]);
-        assert_ne!(full, half, "the mask must change the aggregation");
-        assert!(half.iter().all(|v| v.is_finite()));
+    fn mask_selects_rows_only_after_bidirectional_attention() {
+        let emb = tiny_embedder::<8>();
+        let ids = [2, 7, 5];
+        let first = emb.forward(&ids, &[1., 0., 0.]);
+        let last = emb.forward(&ids, &[0., 0., 1.]);
+        let both = emb.forward(&ids, &[1., 0., 1.]);
+        for ((a, b), mean) in first.iter().zip(last).zip(both) {
+            assert_eq!(mean.to_bits(), ((a + b) / 2.).to_bits());
+        }
+        // Even a later token excluded from pooling must affect the first row.
+        let changed = emb.forward(&[2, 7, 9], &[1., 0., 0.]);
+        assert_ne!(first, changed);
     }
 
     #[test]
-    fn zero_mask_yields_zero_vector_not_nan() {
-        let emb = tiny_embedder();
-        let pooled = emb.forward(&[1], &[0.0]);
-        assert!(
-            pooled.iter().all(|&v| v == 0.0),
-            "Σmask=0 gives a zero vector"
-        );
-        let out = l2_normalize(&vec![0.0; TEXT_EMBED_DIM]);
-        assert!(out.iter().all(|&v| v == 0.0), "zero norm gives no NaN");
+    fn empty_sequence_and_zero_mask_yield_positive_zero() {
+        let emb = tiny_embedder::<TEXT_EMBED_DIM>();
+        for pooled in [emb.forward(&[], &[]), emb.forward(&[1, 3, 5], &[0.; 3])] {
+            assert_eq!(pooled.len(), emb.w.h);
+            assert!(pooled.iter().all(|v| v.to_bits() == 0));
+            assert_eq!(l2_normalize(&pooled).map(f32::to_bits), [0; TEXT_EMBED_DIM]);
+        }
     }
 
     #[test]

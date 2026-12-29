@@ -1,22 +1,16 @@
 //! Keep CPU oracles independent of the kernels they judge. They share data
-//! types, loaders and CPU math. GPU imports (metal_backend, decode_resident)
-//! and the planned ops facade would make comparisons circular.
+//! types, loaders and CPU math. Only the CPU subtree of `ops` is allowed.
+//! Check its sources too, so it cannot hide a direct GPU dependency.
 //! Only direct dependencies are checked, including inline tests and cfg-disabled
 //! code. Transitive GPU use through allowed roots is outside this guard.
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
-// Crate roots in use today. Olala reuses qwen4_exp::math. The fixture
-// helpers include crate::oracle, the CPU assertion helpers on both targets.
-const COMMON: &[&str] = &[
-    "InferError",
-    "Result",
-    "Tensor",
+const COMMON: &[&str] = &["InferError", "Result", "Tensor"];
+const CPU: &[&str] = &["activation", "tensor"];
+const OLALA: &[&str] = &[
     "qwen_loader",
     "test_support",
-];
-const OLALA: &[&str] = &[
-    "qwen4_exp",
     "olala_ref",
     "hex",
     "linear_attention",
@@ -24,6 +18,8 @@ const OLALA: &[&str] = &[
     "runtime_flags",
 ];
 const QWEN: &[&str] = &[
+    "qwen_loader",
+    "test_support",
     "Linear",
     "argmax",
     "linear_attention",
@@ -33,7 +29,7 @@ const QWEN: &[&str] = &[
     "safetensor",
 ];
 
-// Both trees use the standard Rust file layout. A mod.rs names its parent
+// These trees use the standard Rust file layout. A mod.rs names its parent
 // directory, whereas any other file introduces one more module.
 fn module_depth(path: &str) -> usize {
     path.split('/')
@@ -85,7 +81,9 @@ fn check_root(path: &[TokenTree], depth: usize, allowed: &[&str]) -> Check {
         return Ok(());
     }
     let name = token.to_string();
-    if COMMON.contains(&name.as_str()) || allowed.contains(&name.as_str()) {
+    let cpu_math = name == "ops"
+        && matches!(qualified_tail(rest), Some([TokenTree::Ident(id), ..]) if id == "cpu");
+    if cpu_math || COMMON.contains(&name.as_str()) || allowed.contains(&name.as_str()) {
         Ok(())
     } else {
         Err((
@@ -163,15 +161,23 @@ fn rejected_dependency_names_the_source_and_line() {
 }
 
 #[test]
-fn oracle_guard_distinguishes_standard_ops_from_crate_ops() {
+fn oracle_guard_allows_only_cpu_and_standard_ops() {
     let check = |text: &str| check_source("src/olala_ref/tests.rs", text, OLALA);
     for source in [
+        "use crate::ops::cpu::{linear, sigmoid};",
+        "use super::super::ops::cpu as math;",
         "use std::{fmt, ops::Range};",
         "use std::ops; fn f<T: ops::Add>() {}",
     ] {
         assert!(check(source).is_ok(), "{source}");
     }
-    for source in ["use crate::{Tensor, ops::Range};", "crate::ops::add();"] {
+    for source in [
+        "use crate::{Tensor, ops::Range};",
+        "crate::ops::add();",
+        "use crate::ops as all_ops;",
+        "use crate::ops::{cpu, other};",
+        "use crate::qwen4_exp::math::linear;",
+    ] {
         assert!(check(source).is_err(), "{source}");
     }
 }
@@ -193,7 +199,12 @@ fn oracle_guard_resolves_parent_modules_before_checking_the_root() {
 
 #[test]
 fn cpu_oracles_keep_their_own_math() {
-    for (dir, allowed) in [("src/olala_ref", OLALA), ("src/qwen4_exp", QWEN)] {
+    for (dir, allowed) in [
+        ("src/olala_ref", OLALA),
+        ("src/qwen4_exp", QWEN),
+        ("src/ops", CPU),
+        ("src/text_embedder", &[]),
+    ] {
         super::rust_sources(dir, &mut |path, text| {
             check_source(path, text, allowed).unwrap_or_else(|reason| panic!("{reason}"));
         });
@@ -219,7 +230,7 @@ fn oracle_guard_checks_groups_aliases_and_calls() {
         // use crate::metal_backend::ops;
         use std::ops::Range;
         let ops = 2;
-        use crate::{Tensor, qwen4_exp::math::{silu, linear}};
+        use crate::{Tensor, ops::cpu::{silu, linear}};
         pub(crate) fn label() -> &'static str { "crate::ops" }
     "#
     )

@@ -34,7 +34,7 @@ use std::path::Path;
 
 use super::{argmax, env_dir, kl, mini, Golden};
 use crate::olala_ref::{OlalaCache, OlalaReference};
-use crate::qwen4_exp::math::relative_error;
+use crate::ops::cpu::relative_error;
 use crate::qwen_loader::olala::OlalaCheckpoint;
 use crate::Tensor;
 
