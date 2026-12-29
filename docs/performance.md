@@ -146,6 +146,9 @@ Flash-Next, [configure DFlash explicitly](design/configuration.md#speculative-de
 
 ## Local diagnostics
 
+Use the [shared operations matrix](perf/ops-layer.md) to check which
+plan a switch selects and which kernel handles a declined shape.
+
 Use a local model directory for a Metal benchmark or a single generation.
 
 ```sh
