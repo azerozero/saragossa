@@ -26,7 +26,7 @@ serve as a reference and as a measurable fallback.
 | `src/decode_resident/` | GPU arena, attention, dense/MoE tails and decode kernels |
 | `src/metal_backend/` | buffers, pipelines, matmuls, MoE, prefill and Metal barriers |
 | `src/metal_backend/ops/` | checked plans for resident Metal operations, encoded into the caller's command buffer |
-| `src/ops/` | shared CPU arithmetic on host slices, currently the [audio operations](docs/perf/audio-ops.md) used by TTS, with no Metal dependency |
+| `src/ops/` | shared CPU operations for [reference math, RMSNorm and BERT](docs/perf/cpu-ops.md) and [TTS audio](docs/perf/audio-ops.md), with no Metal dependency |
 | `src/qwen_loader/` | loading and validation of the model families |
 | `src/qwen4_exp/` | uncached f32 CPU reference of Qwen3.8-Flash-Next (`qwen4_exp`) |
 | `src/whisper/` | Whisper STT |
