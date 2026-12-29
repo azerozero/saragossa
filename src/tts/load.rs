@@ -380,6 +380,8 @@ impl TtsModel {
             speaker_id,
             generation_config,
             seed: None,
+            #[cfg(all(test, gpu_metal))]
+            stream_schedule: None,
             assets,
             tokenizer,
             text_embedding,

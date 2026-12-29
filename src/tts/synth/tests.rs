@@ -187,6 +187,41 @@ fn stop_reason_survives_streaming_even_at_the_frame_cap() -> Result<()> {
     Ok(())
 }
 
+#[cfg(gpu_metal)]
+#[test]
+fn overlapped_codec_inherits_audio_ops() -> Result<()> {
+    use crate::runtime_flags::{with_audio_ops, AudioOps};
+
+    let original = AudioOps::resolve();
+    for cpu in [true, false] {
+        let ops = AudioOps { cpu, ..original };
+        let mut seen = None;
+        with_audio_ops(ops, || {
+            synthesize_streaming_overlapped(
+                |on_frame| {
+                    let codes = vec![vec![0]];
+                    on_frame(&codes)?;
+                    Ok(GeneratedCodes {
+                        codes,
+                        stop_reason: TtsStopReason::Cap,
+                    })
+                },
+                |_| Ok(()),
+                |_| {
+                    seen = Some(AudioOps::resolve());
+                    Ok(vec![0.0])
+                },
+                2,
+                true,
+                24_000,
+            )
+        })?;
+        assert_eq!(seen, Some(ops));
+        assert_eq!(AudioOps::resolve(), original);
+    }
+    Ok(())
+}
+
 #[test]
 fn overlapped_lots_match_batch_with_fake_codec() -> Result<()> {
     for (fixed, lot) in [(true, 4), (false, 4), (true, 7), (false, 1)] {

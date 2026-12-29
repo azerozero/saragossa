@@ -25,6 +25,8 @@ pub struct TtsModel {
     pub(super) speaker_id: Option<i32>,
     pub(super) generation_config: Option<super::config::TtsGenerationConfig>,
     pub(super) seed: Option<u64>,
+    #[cfg(all(test, gpu_metal))]
+    pub(super) stream_schedule: Option<super::synth::StreamSchedule>,
     // The cache belongs to the loaded weights: no state outlives the model.
     pub(super) prefill_memo: std::sync::Mutex<super::prefill::TtsPrefillMemo>,
 }

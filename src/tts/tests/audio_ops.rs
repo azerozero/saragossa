@@ -2,10 +2,13 @@
 use super::*;
 use crate::decode_resident::{TtsCodebookSample, TTS_SAMPLER_TRACE_K};
 use crate::metal_backend::ops::shadow::{self, audio};
+use crate::runtime_flags::{with_audio_ops, AudioOps};
+use crate::tts::synth::StreamSchedule;
 
-#[test]
-#[ignore = "inference: local Qwen3-TTS snapshot and Metal required"]
-fn tts_audio_replay_real() -> Result<()> {
+const TEXT: &str = "Bonjour, comment allez-vous ?";
+
+fn replay_snapshot() -> Result<PathBuf> {
+    // Runner only. OPS9_CUSTOM=1 selects CustomVoice instead of VoiceDesign.
     let custom = crate::runtime_flags::env_var_exact("OPS9_CUSTOM").as_deref() == Some("1");
     let (key, repo) = if custom {
         (
@@ -18,10 +21,21 @@ fn tts_audio_replay_real() -> Result<()> {
             "models--mlx-community--Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit",
         )
     };
-    let path = local_tts_snapshot(key, repo)
-        .ok_or_else(|| InferError::Config("missing TTS snapshot".into()))?;
+    local_tts_snapshot(key, repo).ok_or_else(|| InferError::Config("missing TTS snapshot".into()))
+}
+
+#[test]
+#[ignore = "inference: local Qwen3-TTS snapshot and Metal required"]
+fn tts_audio_replay_real() -> Result<()> {
+    let path = replay_snapshot()?;
     audio::replay("tts", || {
         let mut model = TtsModel::load_local(&path)?;
+        // The worker can merge pending lots. Keep callback and dispatch
+        // boundaries identical across both full shadow captures.
+        model.stream_schedule = Some(StreamSchedule {
+            overlap: false,
+            first_lot: 2,
+        });
         let config = model
             .generation_config
             .as_ref()
@@ -37,8 +51,7 @@ fn tts_audio_replay_real() -> Result<()> {
         let mut cache = predictor
             .new_resident_decode_cache(17)?
             .ok_or_else(|| InferError::Metal("missing predictor cache".into()))?;
-        let text = "Bonjour, comment allez-vous ?";
-        let prepared = model.prepare_inputs(text)?;
+        let prepared = model.prepare_inputs(TEXT)?;
         let (_, state) = model.prefill_talker(&prepared.input)?;
         audio::floats(
             "talker",
@@ -88,7 +101,7 @@ fn tts_audio_replay_real() -> Result<()> {
         }
         model.set_seed(Some(17));
         let mut chunks = Vec::new();
-        let stream = model.synthesize_default_streaming(text, 5, |pcm| {
+        let stream = model.synthesize_default_streaming(TEXT, 5, |pcm| {
             audio::floats(&format!("chunk {}", chunks.len()), pcm);
             chunks.extend_from_slice(pcm);
             Ok(())
@@ -122,6 +135,51 @@ fn tts_audio_replay_real() -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "inference: local Qwen3-TTS snapshot and Metal required"]
+fn tts_audio_overlap_real() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let path = replay_snapshot()?;
+    let run = |overlap| {
+        let ops = AudioOps {
+            predictor: overlap,
+            cpu: overlap,
+            ..AudioOps::default()
+        };
+        with_audio_ops(ops, || {
+            let mut model = TtsModel::load_local(&path)?;
+            model.set_seed(Some(17));
+            model.stream_schedule = Some(StreamSchedule {
+                overlap,
+                first_lot: 2,
+            });
+            model.synthesize_default_streaming(TEXT, 5, |_| Ok(()))
+        })
+    };
+    // Compare the public result only. The worker may coalesce any two lots.
+    let control = run(false)?;
+    let stream = run(true)?;
+    assert_eq!(stream.codes, control.codes);
+    assert_eq!(stream.codes.len(), 5);
+    assert!(stream.codes.iter().all(|row| row.len() == 16));
+    let samples = bytemuck::cast_slice::<_, u32>(&stream.samples);
+    assert_eq!(samples.len(), 9600);
+    assert_eq!(samples, bytemuck::cast_slice::<_, u32>(&control.samples));
+
+    // The external runner also compares both records with the frozen stream.
+    let codes = stream.codes.into_iter().flatten().collect::<Vec<_>>();
+    let digest = |bytes: &[u8]| crate::hex(Sha256::digest(bytes));
+    let math = crate::runtime_flags::metal_flags::metal_fast_math_enabled();
+    eprintln!(
+        "ops9-overlap math={} sampled={} stream={}",
+        u8::from(math),
+        digest(bytemuck::cast_slice(&codes)),
+        digest(bytemuck::cast_slice(samples)),
+    );
+    Ok(())
 }
 
 #[test]

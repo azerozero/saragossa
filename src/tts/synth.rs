@@ -9,6 +9,12 @@ use super::{
 use crate::{InferError, Result};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StreamSchedule {
+    pub(super) overlap: bool,
+    pub(super) first_lot: usize,
+}
+
 impl TtsModel {
     /// Per-request seed; `None` restores the deterministic seed 0 outside cloning.
     pub fn set_seed(&mut self, seed: Option<u64>) {
@@ -216,6 +222,17 @@ impl TtsModel {
         }
     }
 
+    fn stream_schedule(&self) -> StreamSchedule {
+        #[cfg(all(test, gpu_metal))]
+        if let Some(schedule) = self.stream_schedule {
+            return schedule;
+        }
+        StreamSchedule {
+            overlap: crate::runtime_flags::tts_codec_overlap_enabled(),
+            first_lot: tts_stream_first_lot(),
+        }
+    }
+
     /// `exact`: CPU codec prefix, bit-exact historical PCM (greedy).
     fn synthesize_streaming_from_frames<F, G>(
         &self,
@@ -231,12 +248,13 @@ impl TtsModel {
         let fixed_lots = uses_fixed_lots(&decode_state);
         let decode =
             |codes: &[Vec<i32>]| self.decode_codes_for_mode_streaming(&mut decode_state, codes);
-        if crate::runtime_flags::tts_codec_overlap_enabled() {
+        let schedule = self.stream_schedule();
+        if schedule.overlap {
             return synthesize_streaming_overlapped(
                 generate_codes,
                 on_audio,
                 decode,
-                tts_stream_first_lot(),
+                schedule.first_lot,
                 fixed_lots,
                 self.codec.sample_rate(),
             );
@@ -245,7 +263,7 @@ impl TtsModel {
             generate_codes,
             on_audio,
             decode,
-            tts_stream_first_lot(),
+            schedule.first_lot,
             fixed_lots,
             self.codec.sample_rate(),
         )
@@ -461,7 +479,15 @@ where
     std::thread::scope(|scope| {
         let (job_tx, job_rx) = mpsc::channel::<Vec<Vec<i32>>>();
         let (pcm_tx, pcm_rx) = mpsc::channel::<Result<Vec<f32>>>();
-        let worker = scope.spawn(move || codec_worker(job_rx, pcm_tx, decode));
+        let run = move || codec_worker(job_rx, pcm_tx, decode);
+        // A shadow arm can override the process-wide switches on its thread.
+        // Install that same selection before the worker picks its CPU math.
+        #[cfg(all(test, gpu_metal))]
+        let run = {
+            let ops = crate::runtime_flags::AudioOps::resolve();
+            move || crate::runtime_flags::with_audio_ops(ops, run)
+        };
+        let worker = scope.spawn(run);
         let mut all_samples: Vec<f32> = Vec::new();
         let mut first_emit = None;
         let mut emit = |pcm: Result<Vec<f32>>, all: &mut Vec<f32>| -> Result<()> {
