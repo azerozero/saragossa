@@ -173,6 +173,7 @@ fn hc_down_flags_g0() -> Result<()> {
         down: u8_weight(&executor, &mut rng, DIMS.lowrank, DIMS.width(), 0.02)?.0,
         up: u8_weight(&executor, &mut rng, DIMS.width(), DIMS.lowrank, 0.02)?.0,
         inject: Some(buffer(&executor, &inject)),
+        up_mix: None,
         inject_bf16: Some(executor.weight_buffer_from_f32_as_bf16(&inject)?),
     };
     with_qwen4_prefill_fast(false, || {

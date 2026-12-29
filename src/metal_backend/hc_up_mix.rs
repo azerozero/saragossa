@@ -1,0 +1,207 @@
+//! FAST Qwen4 HC. Preserve the canonical weight for decode and short tails.
+
+use super::matmul_u8::{U8_MIN_ROWS, U8_UNROLL_BASE};
+use super::observer::DispatchEncoder;
+use super::*;
+
+const HIDDEN: usize = 2048;
+const STREAMS: usize = 4;
+const WIDTH: usize = STREAMS * HIDDEN;
+const RANK: usize = 256;
+const SLICE: usize = 16;
+const KERNEL: &str = "flash_next_hc_up_mix";
+
+/// The three planes have the same output permutation and unchanged K order.
+pub(crate) struct HcUpMix {
+    packed: Buffer,
+    scales: Buffer,
+    biases: Buffer,
+}
+
+/// `[stream, tile, column, K] -> [tile, stream, column, K]`. Copy whole
+/// 16-column slices, including all groups belonging to each output.
+fn interleave<T: Copy>(source: &[T], stride: usize) -> Result<Vec<T>> {
+    if source.len() != WIDTH * stride {
+        return Err(InferError::Shape("HC up plane size".into()));
+    }
+    let mut output = Vec::with_capacity(source.len());
+    for d in (0..HIDDEN).step_by(SLICE) {
+        for stream in 0..STREAMS {
+            let start = (stream * HIDDEN + d) * stride;
+            output.extend_from_slice(&source[start..start + SLICE * stride]);
+        }
+    }
+    Ok(output)
+}
+
+impl HcUpMix {
+    pub(crate) const MIN_ROWS: usize = U8_MIN_ROWS;
+    pub(crate) const RESIDENT_BYTES: u64 = (WIDTH * (RANK + 4 * (RANK / 64))) as u64;
+    // Both smaller metadata uploads finish before the packed permutation.
+    pub(crate) const TRANSIENT_BYTES: u64 = (WIDTH * RANK) as u64;
+
+    pub(crate) fn enabled() -> bool {
+        crate::runtime_flags::qwen4_hc_up_mix()
+            && !crate::runtime_flags::qwen4_ops().linear
+            && !verify_strict_active()
+    }
+
+    pub(crate) fn requested(streams: usize, hidden: usize, rank: usize) -> bool {
+        (streams, hidden, rank) == (STREAMS, HIDDEN, RANK) && Self::enabled()
+    }
+
+    /// Check the original FAST selector before allocating a second copy.
+    /// For N=8192 the plan is independent of M above the small-row cutoff.
+    pub(crate) fn prepare(
+        executor: &MetalExecutor,
+        source: &LinearWeight,
+        original: &MetalLinearWeightBuffers,
+    ) -> Result<Option<Self>> {
+        let LinearWeight::AffineQuantized(source) = source else {
+            return Ok(None);
+        };
+        if source.shape() != [WIDTH, RANK]
+            || source.bits() != 8
+            || source.group_size() != 64
+            || !executor
+                .fast_u8_linear_plan(original, U8_MIN_ROWS)
+                .is_some_and(|p| p.pipeline == U8_UNROLL_BASE && p.split_k == 1)
+        {
+            return Ok(None);
+        }
+        // The precise loader may contract q * scale + bias. An 8-bit code
+        // times a normal bf16 scale is exact in f32 (at most 16 bits).
+        // Leave headroom for bf16 rounding and a factor of 255. Keep the
+        // original path for exceptional metadata outside that proof.
+        let meta = |values: &[f32]| -> Result<Option<Buffer>> {
+            if values
+                .iter()
+                .any(|&v| v != 0.0 && !(f32::MIN_POSITIVE..=f32::MAX / 512.0).contains(&v.abs()))
+            {
+                return Ok(None);
+            }
+            executor
+                .weight_buffer_from_f32_as_bf16(&interleave(values, RANK / 64)?)
+                .map(Some)
+        };
+        let Some(scales) = meta(&source.scales_f32())? else {
+            return Ok(None);
+        };
+        let Some(biases) = meta(&source.biases_f32())? else {
+            return Ok(None);
+        };
+        let packed =
+            executor.weight_buffer_from_u32(&interleave(source.packed_data(), RANK / 4)?)?;
+        Ok(Some(Self {
+            packed,
+            scales,
+            biases,
+        }))
+    }
+
+    pub(crate) fn encode(
+        &self,
+        executor: &MetalExecutor,
+        encoder: impl DispatchEncoder,
+        low: &BufferRef,
+        normed: &BufferRef,
+        x: &BufferRef,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0
+            || rows > u32::MAX as usize / WIDTH
+            || low.length() < (rows * RANK * 4) as u64
+            || normed.length() < (rows * WIDTH * 4) as u64
+            || x.length() < (rows * HIDDEN * 4) as u64
+        {
+            return Err(InferError::Dimension("HC up/mix row span".into()));
+        }
+        let pso = cached_pipeline(&executor.hc_up_mix, || {
+            let source = format!(
+                "{}{}\n{}",
+                flags::nax_source_prelude(),
+                executor.na_source,
+                include_str!("hc_up_mix.metal")
+            );
+            let library = compile_library(&executor.device, &source, false, KERNEL)?;
+            let pso = pipeline(&library, &executor.device, KERNEL)?;
+            if pso.thread_execution_width() != 32 || pso.max_total_threads_per_threadgroup() < 128 {
+                return Err(InferError::Metal(
+                    "HC up/mix requires four SIMD groups of 32".into(),
+                ));
+            }
+            Ok(pso)
+        })?;
+        let mut input = LinearNaxInput::new(low, rows, RANK);
+        let lhs = input.bf16_input(executor, encoder)?;
+        encoder.bind_pipeline(pso)?;
+        for (index, buffer) in [&**lhs, &self.packed, &self.scales, &self.biases, normed, x]
+            .into_iter()
+            .enumerate()
+        {
+            encoder.set_buffer(index as u64, Some(buffer), 0);
+        }
+        byte_helpers::set_u32_bytes(&encoder, 6, &[rows as u32], "HC up/mix rows")?;
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                KERNEL, rows, RANK, WIDTH, 64, 8,
+            ));
+            trace_dispatch_path(KERNEL, rows, WIDTH, RANK);
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+        encoder.profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new((HIDDEN / SLICE) as u64, rows.div_ceil(64) as u64, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        post_dispatch_barrier(&encoder);
+        Ok(())
+    }
+}
+
+#[test]
+fn hc_up_mix_layout_cpu() -> Result<()> {
+    for stride in [RANK / 4, RANK / 64] {
+        let input: Vec<_> = (0..WIDTH * stride).collect();
+        let packed = interleave(&input, stride)?;
+        assert_eq!(packed.len(), input.len());
+        for (row, group) in packed.chunks_exact(stride).enumerate() {
+            let stream = (row / 16) % 4;
+            let col = (row / 64) * 16 + row % 16;
+            let first = (stream * HIDDEN + col) * stride;
+            assert_eq!(group, &input[first..first + stride]);
+        }
+        assert!(interleave(&input[1..], stride).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn hc_up_mix_scope_cpu() {
+    use crate::runtime_flags::{
+        with_qwen4_hc_up_mix, with_qwen4_ops, with_qwen4_prefill_fast, Qwen4Ops,
+    };
+    let allowed = || HcUpMix::requested(4, 2048, 256);
+    with_qwen4_ops(Qwen4Ops::default(), || {
+        with_qwen4_hc_up_mix(true, || {
+            with_qwen4_prefill_fast(false, || assert!(!allowed()));
+            with_qwen4_prefill_fast(true, || {
+                assert!(allowed());
+                assert!(!HcUpMix::requested(4, 2560, 320));
+                assert!(!HcUpMix::requested(2, 2048, 256));
+                with_qwen4_hc_up_mix(false, || assert!(!allowed()));
+                with_verify_strict_override(true, || {
+                    let _verify = install_verify_greedy_scope(true);
+                    assert!(!allowed());
+                });
+                with_qwen4_ops(
+                    Qwen4Ops {
+                        linear: true,
+                        scan: false,
+                    },
+                    || assert!(!allowed()),
+                );
+            });
+        });
+    });
+}

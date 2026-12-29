@@ -9,6 +9,22 @@ use std::borrow::Cow;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
+pub(super) type LazyPipeline<T = ComputePipelineState> = OnceLock<std::result::Result<T, String>>;
+
+pub(super) fn cached_pipeline<T>(
+    slot: &LazyPipeline<T>,
+    build: impl FnOnce() -> Result<T>,
+) -> Result<&T> {
+    slot.get_or_init(|| {
+        build().map_err(|error| match error {
+            InferError::Metal(message) => message,
+            other => other.to_string(),
+        })
+    })
+    .as_ref()
+    .map_err(|error| InferError::Metal(error.clone()))
+}
+
 /// Metal permits a nil label on pipelines built directly from a function.
 /// Give dispatch captures an explicit, stable kernel name at creation.
 pub(crate) fn named_pipeline(
@@ -1252,7 +1268,8 @@ impl MetalExecutor {
             linear_attn_gated_delta_f32,
             linear_attn_gated_delta_dk128_tg4_f32,
             dn_pipelined: OnceLock::new(),
-            dn_na_source: sources.na_gemm,
+            hc_up_mix: OnceLock::new(),
+            na_source: sources.na_gemm,
             dn_u8_library: OnceLock::new(),
             dn_u8_gemm: std::array::from_fn(|_| OnceLock::new()),
             dn_prework: OnceLock::new(),

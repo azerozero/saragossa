@@ -47,6 +47,7 @@ const SITES: &[(&str, &[&str])] = &[
     // Tiled online attention compiles with Steel and follows the global flag.
     ("src/metal_backend/attention/online/tiled.rs", &[GLOBAL]),
     ("src/metal_backend/dn_prefill.rs", &[GLOBAL, GLOBAL]),
+    ("src/metal_backend/hc_up_mix.rs", &[PRECISE]),
     ("src/metal_backend/micro.rs", &["fast"]),
     ("src/metal_backend/moe_shared/shared_u8.rs", &[GLOBAL]),
     ("src/metal_backend/mtp_control.rs", &[GLOBAL]),

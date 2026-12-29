@@ -69,6 +69,8 @@ pub(crate) use encoder_stage::{at_encoder_stage, EncoderStageHook};
 #[cfg(test)]
 pub(crate) use encoder_stage::{capture_dispatch_paths, time_encoder_stages};
 mod flags;
+mod hc_up_mix;
+pub(crate) use hc_up_mix::HcUpMix;
 mod kernel_timing;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use kernel_timing::device_counter_sets;
@@ -230,6 +232,7 @@ use self::na_gemm::NA_GEMM_SRC;
 use self::observer::{DispatchEncoder, StageEncoder};
 #[cfg(test)]
 use self::pipelines::KernelSources;
+use self::pipelines::{cached_pipeline, LazyPipeline};
 pub(crate) use self::pipelines::{compile_batches, compile_library, named_pipeline, pipeline};
 #[cfg(test)]
 pub(crate) use self::profiling::{capturing_paths, take_dispatch_shapes_for_test};
@@ -396,12 +399,13 @@ pub struct MetalExecutor {
     linear_attn_gated_delta_tree_journal_dk128_tg4_f32: ComputePipelineState,
     linear_attn_gated_delta_f32: ComputePipelineState,
     linear_attn_gated_delta_dk128_tg4_f32: ComputePipelineState,
-    dn_pipelined: dn_prefill::LazyPipeline<Option<ComputePipelineState>>,
-    dn_na_source: std::borrow::Cow<'static, str>,
-    dn_u8_library: dn_prefill::LazyPipeline<metal::Library>,
-    dn_u8_gemm: [dn_prefill::LazyPipeline; 2],
-    dn_prework: dn_prefill::LazyPipeline,
-    dn_norm_gate: dn_prefill::LazyPipeline,
+    dn_pipelined: LazyPipeline<Option<ComputePipelineState>>,
+    hc_up_mix: LazyPipeline,
+    na_source: std::borrow::Cow<'static, str>,
+    dn_u8_library: LazyPipeline<metal::Library>,
+    dn_u8_gemm: [LazyPipeline; 2],
+    dn_prework: LazyPipeline,
+    dn_norm_gate: LazyPipeline,
     linear_attn_gated_delta_seq_dk128_tg4_f32: ComputePipelineState,
     linear_attn_gated_delta_seq_capture_dk128_tg4_f32: ComputePipelineState,
     linear_attn_gated_delta_replay_dk128_tg4_f32: ComputePipelineState,

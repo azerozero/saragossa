@@ -4,19 +4,6 @@ use super::*;
 use crate::runtime_flags::DnU8Gemm;
 use std::sync::Once;
 
-pub(super) type LazyPipeline<T = ComputePipelineState> = OnceLock<std::result::Result<T, String>>;
-
-fn cached_pipeline<T>(slot: &LazyPipeline<T>, build: impl FnOnce() -> Result<T>) -> Result<&T> {
-    slot.get_or_init(|| {
-        build().map_err(|error| match error {
-            InferError::Metal(message) => message,
-            other => other.to_string(),
-        })
-    })
-    .as_ref()
-    .map_err(|error| InferError::Metal(error.clone()))
-}
-
 fn bf16_warning_target(
     scan: bool,
     prework: bool,
@@ -209,7 +196,7 @@ impl MetalExecutor {
                 let source = format!(
                     "{}{}\n{}",
                     flags::nax_source_prelude(),
-                    self.dn_na_source,
+                    self.na_source,
                     include_str!("dn_u8.metal")
                 );
                 compile_library(&self.device, &source, true, "DeltaNet u8")

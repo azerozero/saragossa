@@ -13,7 +13,7 @@ use super::attention::{IndexerWeights, QsaLayerWeights};
 use super::hc::HcWeights;
 use super::ple::PleWeights;
 use crate::metal_backend::{
-    LinearAttnResidentWeights, MetalExecutor, MetalLinearAttnResidentDenseWeights,
+    HcUpMix, LinearAttnResidentWeights, MetalExecutor, MetalLinearAttnResidentDenseWeights,
     MetalLinearWeightBuffers, MetalMoeSharedWeights,
 };
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpLayerKind};
@@ -155,10 +155,14 @@ pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
         ),
     ];
     for index in 0..c.layer_kinds.len() {
-        stages.push(
-            LoadStage::from_checkpoint(ckpt, &Qwen4ExpCheckpoint::layer_prefix(index))
-                .with_hc_injections(ckpt),
-        );
+        let mut stage = LoadStage::from_checkpoint(ckpt, &Qwen4ExpCheckpoint::layer_prefix(index))
+            .with_hc_injections(ckpt);
+        if HcUpMix::requested(c.hc_count, c.hidden, c.hc_lowrank) {
+            // Both sites stay resident. Permute one plane at a time.
+            stage.resident += 2 * HcUpMix::RESIDENT_BYTES;
+            stage.transient += HcUpMix::TRANSIENT_BYTES;
+        }
+        stages.push(stage);
     }
     if c.mtp_layers == 1 {
         stages.push(LoadStage::from_checkpoint(ckpt, "mtp.").with_hc_injections(ckpt));
@@ -291,12 +295,8 @@ impl FlashNextWeights {
         inject: bool,
     ) -> Result<HcWeights> {
         let c = &ckpt.config;
-        let resolve = |base: String| -> Result<MetalLinearWeightBuffers> {
-            executor.resolve_linear_weight_buffers(
-                &LinearWeight::AffineQuantized(ckpt.quantized(&base, None)?),
-                "flash_next_hc",
-            )
-        };
+        let resolve =
+            |weight: &LinearWeight| executor.resolve_linear_weight_buffers(weight, "flash_next_hc");
         let (inject, inject_bf16) = if inject {
             // Dedicated buffer (bf16 → f32), read by the dedicated injection kernel.
             let data = ckpt.floats(&format!("{prefix}block_inject_weight.weight"))?;
@@ -313,10 +313,27 @@ impl FlashNextWeights {
         } else {
             (None, None)
         };
+        let norm = f32_buffer(executor, &ckpt.floats(&format!("{prefix}hc_norm.weight"))?);
+        let down = resolve(&LinearWeight::AffineQuantized(
+            ckpt.quantized(&format!("{prefix}input_mix_weight_down"), None)?,
+        ))?;
+        let source = LinearWeight::AffineQuantized(
+            ckpt.quantized(&format!("{prefix}input_mix_weight_up"), None)?,
+        );
+        let up = resolve(&source)?;
+        let up_mix = if inject.is_some()
+            && !prefix.starts_with("mtp.")
+            && HcUpMix::requested(c.hc_count, c.hidden, c.hc_lowrank)
+        {
+            HcUpMix::prepare(executor, &source, &up)?
+        } else {
+            None
+        };
         Ok(HcWeights {
-            norm: f32_buffer(executor, &ckpt.floats(&format!("{prefix}hc_norm.weight"))?),
-            down: resolve(format!("{prefix}input_mix_weight_down"))?,
-            up: resolve(format!("{prefix}input_mix_weight_up"))?,
+            norm,
+            down,
+            up,
+            up_mix,
             inject,
             inject_bf16,
         })

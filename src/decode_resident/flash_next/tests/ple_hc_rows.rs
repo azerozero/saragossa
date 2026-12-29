@@ -324,6 +324,7 @@ fn hc_combine_norm_and_local_mix_match_reference_bits() -> Result<()> {
                 "hc_rows_up",
             )?,
             inject: Some(buffer(&executor, &rng.fill(hc * width, -0.01, 0.01))),
+            up_mix: None,
             inject_bf16: None,
         };
         for fuse_norm in [false, true] {

@@ -34,7 +34,7 @@ use crate::metal_backend::ops::linear::ProjectionRows;
 #[cfg(all(test, feature = "devtools"))]
 use crate::metal_backend::row_trace;
 use crate::metal_backend::{
-    post_dispatch_barrier, with_fast_matmuls, LinearAttnRowPrefill, MetalExecutor,
+    post_dispatch_barrier, with_fast_matmuls, HcUpMix, LinearAttnRowPrefill, MetalExecutor,
     MetalLinearAttnResidentPairWeights, MetalLinearWeightBuffers,
 };
 use crate::qwen4_exp::ngram::NgramContext;
@@ -213,7 +213,12 @@ pub(super) fn row_buffers_bytes(
 
 impl RowBuffers {
     fn fits(&self, rows: usize) -> bool {
-        self.rows >= rows && self.ple.is_some() == fast_prefill_projections(rows, false)
+        self.rows >= rows
+            && self.ple.is_some() == fast_prefill_projections(rows, false)
+            // A retained short up buffer cannot serve a later unfused scope.
+            && (self.hc.up.length() == self.hc.normed.length()
+                || rows < HcUpMix::MIN_ROWS
+                || HcUpMix::enabled())
     }
 
     pub(super) fn allocated_bytes(&self) -> u64 {
@@ -282,6 +287,26 @@ impl FlashNextSession {
         })
     }
 
+    /// Short tails use the old projection. MTP seed also borrows the full
+    /// up allocation for its hidden projection, independently of trunk HC.
+    fn hc_up_rows(&self, rows: usize, fast: bool) -> usize {
+        let dims = self.hc_dims;
+        if fast
+            && rows >= HcUpMix::MIN_ROWS
+            && self.weights.mtp.is_none()
+            && HcUpMix::requested(dims.hc, dims.hidden, dims.lowrank)
+            && self
+                .weights
+                .layers
+                .iter()
+                .all(|l| l.attn_hc.up_mix.is_some() && l.mlp_hc.up_mix.is_some())
+        {
+            HcUpMix::MIN_ROWS - 1
+        } else {
+            rows
+        }
+    }
+
     /// FAST stages PLE directly into its contiguous pair of input buffers.
     fn prefill_buffer_bytes(&self, rows: usize) -> u64 {
         let fast = fast_prefill_projections(rows, false);
@@ -297,7 +322,9 @@ impl FlashNextSession {
         if !fast {
             return base;
         }
-        base + hc_bf16_mirror_bytes(self.hc_dims, rows)
+        let omitted = (rows - self.hc_up_rows(rows, fast)) * self.hc_dims.width() * 4;
+        base - omitted as u64
+            + hc_bf16_mirror_bytes(self.hc_dims, rows)
             + PleRowsScratch::bytes(rows, self.hc_dims, self.weights.ple.ple_dim, ple_bytes)
     }
 
@@ -500,7 +527,7 @@ impl FlashNextSession {
                 normed: zeros(&self.executor, rows * width),
                 normed_bf16: None,
                 low: zeros(&self.executor, rows * c.hc_lowrank),
-                up: zeros(&self.executor, rows * width),
+                up: zeros(&self.executor, self.hc_up_rows(rows, fast) * width),
                 inject: zeros(&self.executor, rows * c.hc_count * INJECT_CHUNKS),
                 down_partial: zeros(&self.executor, rows * c.hc_lowrank * DOWN_CHUNKS),
             },
