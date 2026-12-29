@@ -275,6 +275,7 @@ pub(crate) mod abba;
 mod cpu_oracles;
 mod fast_math;
 mod metal_dependencies;
+mod ops_dependencies;
 pub(crate) mod prefill;
 
 fn rust_tokens(path: &str, text: &str) -> proc_macro2::TokenStream {
