@@ -1169,6 +1169,7 @@ impl MetalExecutor {
 
         Ok(Self {
             qwen_ops: Default::default(),
+            gemma_ops: Default::default(),
             kernel_profile,
             rope_frequencies: super::rope::RopeFrequencyCache::default(),
             device,

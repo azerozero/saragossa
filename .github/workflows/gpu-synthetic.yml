@@ -85,6 +85,8 @@ jobs:
           # A missing Metal device fails the job through the mandatory tests.
           # Keep the #[ignore] attributes until three stable CI passes.
           tests_1=(
+            metal_backend::prefill::tests::gemma_ops::gemma_parallel_witness_synthetic
+            decoder::gemma_ops::gemma_decode_witness_synthetic
             metal_backend::tests::qwen_ops::qwen_state_shadow_synthetic
             decode_resident::flash_next::tests::qwen4_gpu_sections_mtp_identity_synthetic
             decode_resident::flash_next::tests::qwen4_gpu_sections_dispatch_identity_synthetic
@@ -184,6 +186,8 @@ jobs:
             decode_resident::olala::session_tests::witnesses::olala_ops_quantized_session_synthetic
           )
           tests_2=(
+            metal_backend::prefill::tests::gemma_ops::gemma_dense_witness_synthetic
+            decode_resident::tests::gemma_decode_tails_synthetic
             decoder::resident::qwen_ahead::qwen_ahead_wrap_stop_and_rejection_synthetic
             metal_backend::tests::qwen_ops::qwen_projection_witness_synthetic
             decoder::tests::mtp_generation_publishes_shared_seed_history

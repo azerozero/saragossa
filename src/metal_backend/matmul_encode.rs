@@ -2200,8 +2200,8 @@ impl MetalExecutor {
         out_stride: usize,
         eps: f32,
     ) -> Result<()> {
-        if self.qwen_ops.norm {
-            return ops::norm::qwen::Rms::Rows {
+        if self.shared_rms() {
+            return ops::norm::rms::Rms::Rows {
                 offsets: [input_offset, output_offset],
                 stride: out_stride,
             }
@@ -2263,8 +2263,8 @@ impl MetalExecutor {
                 "rms_norm_simd requires dim % 512 == 0, got {dim}"
             )));
         }
-        if self.qwen_ops.norm {
-            return ops::norm::qwen::Rms::Simd { u3: false }.encode(
+        if self.shared_rms() {
+            return ops::norm::rms::Rms::Simd { u3: false }.encode(
                 self,
                 encoder,
                 [input_buffer, weight_buffer, output_buffer],
@@ -2313,8 +2313,8 @@ impl MetalExecutor {
                 "rms_norm_simd_u3 requires dim % 256 == 0, got {dim}"
             )));
         }
-        if self.qwen_ops.norm {
-            return ops::norm::qwen::Rms::Simd { u3: true }.encode(
+        if self.shared_rms() {
+            return ops::norm::rms::Rms::Simd { u3: true }.encode(
                 self,
                 encoder,
                 [input_buffer, weight_buffer, output_buffer],
@@ -2358,8 +2358,8 @@ impl MetalExecutor {
         dim: usize,
         eps: f32,
     ) -> Result<()> {
-        if self.qwen_ops.norm {
-            return ops::norm::qwen::Rms::Add {
+        if self.shared_rms() {
+            return ops::norm::rms::Rms::Add {
                 right: right_buffer,
                 sum: summed_buffer,
             }

@@ -21,6 +21,10 @@ impl CausalDecoder {
         layer_in: &metal::BufferRef,
         layer_out: &metal::BufferRef,
     ) -> Result<()> {
+        #[cfg(test)]
+        if self.config.is_gemma4 {
+            crate::metal_backend::ops::shadow::layer(index);
+        }
         let AttentionBlock::Full(attention) = &layer.attention else {
             return Err(InferError::Config(
                 "full-attn layer expected (resident decode)".to_string(),

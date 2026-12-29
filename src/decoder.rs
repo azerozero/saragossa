@@ -87,6 +87,8 @@ mod flint_oracle_tests;
 pub(crate) fn resident_decode_steps_for_test() -> usize {
     resident::RESIDENT_DECODE_STEPS.with(std::cell::Cell::get)
 }
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+mod gemma_ops;
 #[cfg(test)]
 mod layer_plan_tests;
 #[cfg(all(test, gpu_metal, feature = "devtools"))]
@@ -2644,7 +2646,13 @@ impl CausalDecoder {
         // floor here touches no other model. Learned sinks and an ungated
         // shared expert identify flint; Qwen and Gemma have neither.
         let flint = self.config.attention_sinks && self.config.ungated_shared_expert;
-        if self.config.is_qwen && !flint {
+        // NOTE: ModelConfig supplies an embedding scale only for Gemma.
+        // Gemma 2/3 already folded the gain offset into their loaded weights.
+        if self.config.is_gemma4
+            || (!self.config.is_qwen && !flint && self.config.embed_scale.is_some())
+        {
+            executor.gemma_ops = crate::runtime_flags::GemmaOps::resolve();
+        } else if self.config.is_qwen && !flint {
             executor.qwen_ops = crate::runtime_flags::QwenOps::resolve();
         }
         // NOTE: on a MoE Qwen, the lowered floor applies to the whole executor,

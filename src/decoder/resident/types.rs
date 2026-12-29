@@ -3,6 +3,23 @@ use super::super::*;
 
 #[cfg(gpu_metal)]
 impl FullPlan {
+    pub(in crate::decoder) fn resident_decode_dims(
+        &self,
+        metal: &crate::MetalExecutor,
+        hidden: usize,
+        position: usize,
+        eps: f32,
+        theta: f32,
+    ) -> Result<FullAttnLayerDims> {
+        if !metal.gemma_ops.window {
+            return self.resident_windowed_full_attn_layer_dims(hidden, position, eps, theta);
+        }
+        let mut dims = self.resident_full_attn_layer_dims(hidden, position, eps, theta)?;
+        dims.window_start =
+            crate::metal_backend::ops::window::CausalWindow::decode(position, self.sliding_window)?;
+        Ok(dims)
+    }
+
     pub(in crate::decoder) fn resident_windowed_full_attn_layer_dims(
         &self,
         hidden: usize,

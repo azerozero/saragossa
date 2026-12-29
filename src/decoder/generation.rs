@@ -5247,6 +5247,10 @@ impl CausalDecoder {
         #[cfg(feature = "devtools")]
         crate::devtools::layer_dump::record("embeddings", &hidden)?;
         for (layer_index, layer) in self.layers.iter().enumerate() {
+            #[cfg(all(test, gpu_metal, feature = "devtools"))]
+            if self.config.is_gemma4 {
+                crate::metal_backend::ops::shadow::layer(layer_index);
+            }
             #[cfg(feature = "devtools")]
             let _capture = crate::devtools::layer_dump::enter_layer(layer_index);
             #[cfg(feature = "devtools")]

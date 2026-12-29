@@ -237,14 +237,13 @@ impl CausalDecoder {
                         let kv = layers[index].full.as_mut().ok_or_else(|| {
                             InferError::Metal("full-attn KV missing (multi)".to_string())
                         })?;
-                        let dims = self.plan.layers[index]
-                            .resident
-                            .resident_windowed_full_attn_layer_dims(
-                                hidden,
-                                rope_position,
-                                eps,
-                                theta,
-                            )?;
+                        let dims = self.plan.layers[index].resident.resident_decode_dims(
+                            metal,
+                            hidden,
+                            rope_position,
+                            eps,
+                            theta,
+                        )?;
                         streams.push(MultiFullAttnStream {
                             kv,
                             dims,

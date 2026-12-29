@@ -1,7 +1,9 @@
 use super::utils::write_f32_at;
 use super::*;
+use crate::metal_backend::ops::shadow::{self, gemma};
 use crate::metal_backend::rope::create_rope_frequencies;
 use crate::metal_backend::EncoderEndGuard;
+use crate::runtime_flags::GemmaOps;
 
 // Minimal kernels for the synthetic chain: `scale` (out = in*s) and
 // `add` (out = a+b). Enough to exercise ping-pong + scratch + persistent
@@ -747,11 +749,18 @@ struct GemmaTailCase {
     layer_scalar: f32,
 }
 
-fn run_gemma_dense_tail_case(case: GemmaTailCase) -> Result<()> {
+fn check_gemma_tail_routes(trace: &shadow::Capture<()>, ops: GemmaOps) {
+    for (site, enabled) in [("gemma_dense", ops.linear), ("gemma_norm", ops.norm)] {
+        assert_eq!(trace.visited.contains(site), enabled, "{ops:?} {site}");
+    }
+}
+
+fn run_gemma_dense_tail_case(case: GemmaTailCase, ops: GemmaOps) -> Result<()> {
     let Some(mut state) = try_state()? else {
         return Ok(());
     };
-    let executor = MetalExecutor::new()?;
+    let mut executor = MetalExecutor::new()?;
+    executor.gemma_ops = ops;
     let eps = 1.0e-6_f32;
     let hidden_data: Vec<f32> = (0..case.rows * case.hidden)
         .map(|idx| gemma_tail_value(case.seed, idx, 0.7) * case.embed_scale)
@@ -793,31 +802,39 @@ fn run_gemma_dense_tail_case(case: GemmaTailCase) -> Result<()> {
         "gemma_tail_down",
     )?;
 
-    let command_buffer = state.queue().new_command_buffer();
-    let encoder = command_buffer.new_compute_command_encoder();
-    let mut owned = Vec::new();
-    state.encode_gemma_dense_tail(
-        &executor,
-        encoder,
-        &mut owned,
-        hidden_buf.buffer(),
-        out_buf.buffer(),
-        case.rows,
-        case.hidden,
-        eps,
-        &gate_proj,
-        &up_proj,
-        &down_proj,
-        GemmaDenseTailWeights {
-            pre_feedforward_norm: &pre_norm_buf,
-            post_feedforward_norm: &post_norm_buf,
-            layer_scalar: Some(case.layer_scalar),
-        },
-    )?;
-    encoder.end_encoding();
-    commit_and_wait(command_buffer)?;
+    let trace = shadow::capture(|| {
+        let command_buffer = state.queue().new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        let mut owned = Vec::new();
+        state.encode_gemma_dense_tail(
+            &executor,
+            encoder,
+            &mut owned,
+            hidden_buf.buffer(),
+            out_buf.buffer(),
+            case.rows,
+            case.hidden,
+            eps,
+            &gate_proj,
+            &up_proj,
+            &down_proj,
+            GemmaDenseTailWeights {
+                pre_feedforward_norm: &pre_norm_buf,
+                post_feedforward_norm: &post_norm_buf,
+                layer_scalar: Some(case.layer_scalar),
+            },
+        )?;
+        encoder.end_encoding();
+        commit_and_wait(command_buffer)
+    })?;
+    eprintln!(
+        "ops8-path dense-decode rows={} {:?}",
+        case.rows, trace.visited
+    );
+    check_gemma_tail_routes(&trace, ops);
 
     let gpu = read_f32(&out_buf);
+    gemma::digest("dense decode", &gpu);
     // Documented near-tie: the per-op oracle keeps RMSNorm and gelu_tanh on the
     // CPU, whereas this resident brick evaluates them in Metal (per-threadgroup
     // reductions + fast-math `tanh`). The expected gaps stay at the ULP level.
@@ -828,6 +845,11 @@ fn run_gemma_dense_tail_case(case: GemmaTailCase) -> Result<()> {
 /// Gemma phase 1: the resident dense tail reproduces the generic per-op oracle.
 #[test]
 fn gemma_dense_tail_resident_matches_per_op_oracle() -> Result<()> {
+    gemma::policy()?;
+    run_gemma_dense_tails(GemmaOps::resolve())
+}
+
+fn run_gemma_dense_tails(ops: GemmaOps) -> Result<()> {
     for case in [
         GemmaTailCase {
             rows: 1,
@@ -854,7 +876,7 @@ fn gemma_dense_tail_resident_matches_per_op_oracle() -> Result<()> {
             layer_scalar: 0.8,
         },
     ] {
-        run_gemma_dense_tail_case(case)?;
+        run_gemma_dense_tail_case(case, ops)?;
     }
     Ok(())
 }
@@ -973,9 +995,29 @@ fn gemma_moe_tail_resident_matches_per_op_oracle() -> Result<()> {
 /// The Gemma 4 parallel tail of the resident decode reproduces the CPU reference.
 #[test]
 fn gemma_parallel_tail_decode_resident_matches_cpu() -> Result<()> {
+    gemma::policy()?;
     let Some(mut state) = try_state()? else {
         return Ok(());
     };
+    run_gemma_parallel_tail(&mut state, GemmaOps::resolve())
+}
+
+#[test]
+#[ignore = "synthetic Metal Gemma decode tails with shared projections and RMS"]
+fn gemma_decode_tails_synthetic() -> Result<()> {
+    let mut state =
+        try_state()?.ok_or_else(|| InferError::Metal("Gemma tails require Metal".into()))?;
+    // Attention runs before both tails. The full decoder witness checks its window.
+    let ops = GemmaOps {
+        linear: true,
+        norm: true,
+        window: false,
+    };
+    run_gemma_dense_tails(ops)?;
+    run_gemma_parallel_tail(&mut state, ops)
+}
+
+fn run_gemma_parallel_tail(state: &mut DecodeResidentState, ops: GemmaOps) -> Result<()> {
     const HIDDEN: usize = 4;
     const DENSE_INTER: usize = 6;
     const MOE_INTER: usize = 4;
@@ -984,7 +1026,8 @@ fn gemma_parallel_tail_decode_resident_matches_cpu() -> Result<()> {
     const EPS: f32 = 1.0e-6;
     const LAYER_SCALE: f32 = 0.93;
 
-    let executor = MetalExecutor::new()?;
+    let mut executor = MetalExecutor::new()?;
+    executor.gemma_ops = ops;
     let hidden = crate::Tensor::row(vec![0.8, -0.4, 0.3, -0.2])?;
     let pre_ffn = gemma_tail_norm(HIDDEN, 311)?;
     let post_ffn_1 = gemma_tail_norm(HIDDEN, 313)?;
@@ -1055,39 +1098,45 @@ fn gemma_parallel_tail_decode_resident_matches_cpu() -> Result<()> {
     )?;
     let moe_weights = executor.resolve_moe_routed_weights(&router, &experts)?;
 
-    let command_buffer = state.queue().new_command_buffer();
-    let encoder = command_buffer.new_compute_command_encoder();
-    let mut owned = Vec::new();
-    state.encode_gemma_parallel_moe_tail(
-        &executor,
-        encoder,
-        &mut owned,
-        hidden_buf.buffer(),
-        out_buf.buffer(),
-        1,
-        HIDDEN,
-        EPS,
-        GemmaParallelMoeTailWeights {
-            dense_gate_proj: &dense_gate_proj,
-            dense_up_proj: &dense_up_proj,
-            dense_down_proj: &dense_down_proj,
-            pre_feedforward_norm: &pre_ffn_buf,
-            post_feedforward_norm_1: &post_ffn_1_buf,
-            moe: &moe_weights,
-            top_k: TOP_K,
-            router_norm: Some((&router_norm_buf, EPS)),
-            per_expert_scale: Some(&per_expert_scale_buf),
-            pre_feedforward_norm_2: &pre_ffn_2_buf,
-            post_feedforward_norm_2: &post_ffn_2_buf,
-            post_feedforward_norm: &post_ffn_buf,
-            layer_scalar: Some(LAYER_SCALE),
-            dense_inter_dim: DENSE_INTER,
-        },
-    )?;
-    encoder.end_encoding();
-    commit_and_wait(command_buffer)?;
+    let trace = shadow::capture(|| {
+        let command_buffer = state.queue().new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        let mut owned = Vec::new();
+        state.encode_gemma_parallel_moe_tail(
+            &executor,
+            encoder,
+            &mut owned,
+            hidden_buf.buffer(),
+            out_buf.buffer(),
+            1,
+            HIDDEN,
+            EPS,
+            GemmaParallelMoeTailWeights {
+                dense_gate_proj: &dense_gate_proj,
+                dense_up_proj: &dense_up_proj,
+                dense_down_proj: &dense_down_proj,
+                pre_feedforward_norm: &pre_ffn_buf,
+                post_feedforward_norm_1: &post_ffn_1_buf,
+                moe: &moe_weights,
+                top_k: TOP_K,
+                router_norm: Some((&router_norm_buf, EPS)),
+                per_expert_scale: Some(&per_expert_scale_buf),
+                pre_feedforward_norm_2: &pre_ffn_2_buf,
+                post_feedforward_norm_2: &post_ffn_2_buf,
+                post_feedforward_norm: &post_ffn_buf,
+                layer_scalar: Some(LAYER_SCALE),
+                dense_inter_dim: DENSE_INTER,
+            },
+        )?;
+        encoder.end_encoding();
+        commit_and_wait(command_buffer)
+    })?;
+    eprintln!("ops8-path parallel-decode rows=1 {:?}", trace.visited);
+    check_gemma_tail_routes(&trace, ops);
 
-    assert_close_eps(&read_f32(&out_buf), oracle.data(), 3.0e-5);
+    let gpu = read_f32(&out_buf);
+    gemma::digest("parallel decode", &gpu);
+    assert_close_eps(&gpu, oracle.data(), 3.0e-5);
     Ok(())
 }
 

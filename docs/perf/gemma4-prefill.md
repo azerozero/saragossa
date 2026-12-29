@@ -3,7 +3,8 @@
 ## Decision applied: resident by default up to 4100 tokens
 
 **Case (c)**: at 4100 tokens, resident **and** per-op both fail against MLX
-f32 on the same top-1 guard: **126/128 against 127/128 for MLX bf16**. Their
+f32 on the same top-1 guard: **126/128 against 127/128 for MLX bf16**. After #608 (long fallback rounding), the resident 4100 path measures
+**127/128**, mean KL 0.000848; see [gemma-ops.md](gemma-ops.md). Their
 KL and p99 pass. Both paths pass the three guards at 1024 and 2048 tokens.
 Resident therefore introduces no verdict regression relative to per-op on
 these three measurements. **The failure at 4100 is pre-existing, shared by
@@ -13,6 +14,9 @@ The short noise threshold does not apply to the long qualification; even with
 the noise recalibrated on the long prompt, top-1 fails at 4100. This does not
 show a defect specific to resident and does not justify relaxing the top-1
 guard.
+
+The [shared Metal operation tests](gemma-ops.md) track bit identity
+against a frozen engine separately from this numerical gate.
 
 On the maintainer's decision, `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4` is
 **ON by default up to 4100 tokens inclusive**, chat envelope included;

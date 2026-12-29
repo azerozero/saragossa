@@ -46,7 +46,12 @@ impl Rms<'_> {
             || out.length() < span(rows, dim, stride, dst)?
             || matches!(self, Self::Add{right,sum} if right.length()<len || sum.length()<len)
         {
-            return Err(InferError::Dimension("short Qwen RMS view".into()));
+            let message = if ex.gemma_ops.norm {
+                "short Gemma RMS view"
+            } else {
+                "short Qwen RMS view"
+            };
+            return Err(InferError::Dimension(message.into()));
         }
         let stride = checked_u32(stride, "RMS stride")?;
         let (pso, name, threads) = match self {
@@ -89,7 +94,14 @@ impl Rms<'_> {
             post_dispatch_barrier_buffer(&enc, out);
         }
         #[cfg(test)]
-        ops::shadow::visit_rows("qwen_norm", rows);
+        ops::shadow::visit_rows(
+            if ex.gemma_ops.norm {
+                "gemma_norm"
+            } else {
+                "qwen_norm"
+            },
+            rows,
+        );
         Ok(())
     }
 }

@@ -1,7 +1,7 @@
 //! Metal matmuls and linear weight resolution.
 
 use super::matmul_select::{select_u6_matmul_kernel, AffineMatmulKernel};
-use super::ops::linear::qwen;
+use super::ops::linear::projection;
 use super::*;
 
 // Phase 2 instrumentation (byte-id, outside the prod path): cumulated time spent
@@ -187,8 +187,8 @@ impl MetalExecutor {
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         let encoder_guard = EncoderEndGuard::new(encoder);
-        if self.qwen_ops.linear {
-            qwen::encode_standalone_dense(
+        if self.shared_linear() {
+            projection::encode_standalone_dense(
                 self,
                 encoder,
                 [&lhs_buffer, &rhs_buffer, &output_buffer],
@@ -293,8 +293,8 @@ impl MetalExecutor {
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         let guard = EncoderEndGuard::new(encoder);
-        if self.qwen_ops.linear {
-            qwen::encode_standalone_dense(
+        if self.shared_linear() {
+            projection::encode_standalone_dense(
                 self,
                 encoder,
                 [&lhs, weight.buffer(), &out],
@@ -369,8 +369,8 @@ impl MetalExecutor {
         // prefill of a dense bf16 Qwen LLM (`DenseBf16X1Scope`); elsewhere
         // (decode, verification, MTP head, drafter, Gemma, quantized models)
         // hi + lo. KL of the 27B BF16 in docs/perf/prefill-bf16.md.
-        let x1 = if self.qwen_ops.linear {
-            qwen::bf16_x1(
+        let x1 = if self.shared_linear() {
+            projection::bf16_x1(
                 self.na_gemm_bf16_nt_bn128.as_ref(),
                 LinearLayout::rhs_t(batch, in_dim, out_dim),
             )
@@ -807,8 +807,8 @@ impl MetalExecutor {
         let encoder = command_buffer.new_compute_command_encoder();
         let encoder_guard = EncoderEndGuard::new(encoder);
         use AffineMatmulKernel as Kernel;
-        let kernel = if self.qwen_ops.linear {
-            qwen::Entry::Standalone.select(
+        let kernel = if self.shared_linear() {
+            projection::Entry::Standalone.select(
                 self,
                 LinearLayout::rhs_t(batch, in_dim, *out_dim),
                 AffinePrecision {
@@ -843,10 +843,11 @@ impl MetalExecutor {
         if kernel == Kernel::Qmm2 {
             crate::chrome_trace::paths::Choice::Simd.record();
             trace_dispatch_path("standalone_qmm2", batch, *out_dim, in_dim);
-            let fast_dims = qwen::vector_dims!("qmm2", *out_dim, in_dim, *packed_cols, groups);
+            let fast_dims =
+                projection::vector_dims!("qmm2", *out_dim, in_dim, *packed_cols, groups);
             let fast_dims_buffer = self.buffer_from_u32(&fast_dims, "qmm2_dims")?;
             owned_buffers.push(fast_dims_buffer.clone());
-            let (pipeline, _) = qwen::qmm2(self, weight.bits(), weight.group_size());
+            let (pipeline, _) = projection::qmm2(self, weight.bits(), weight.group_size());
             encoder.set_compute_pipeline_state(pipeline);
             encoder.set_buffer(0, Some(&lhs_buffer), 0);
             encoder.set_buffer(1, Some(&packed_buffer), packed_offset);
@@ -867,7 +868,8 @@ impl MetalExecutor {
         } else if kernel == Kernel::FastQmvU4 {
             crate::chrome_trace::paths::Choice::Qmv.record();
             trace_dispatch_path("standalone_qmv_u4", batch, *out_dim, in_dim);
-            let fast_dims = qwen::vector_dims!("fast", *out_dim, in_dim, *packed_cols, groups);
+            let fast_dims =
+                projection::vector_dims!("fast", *out_dim, in_dim, *packed_cols, groups);
             let fast_dims_buffer = self.buffer_from_u32(&fast_dims, "fast_dims")?;
             owned_buffers.push(fast_dims_buffer.clone());
             let pipeline = if *out_dim % 8 == 0 {
@@ -969,7 +971,8 @@ impl MetalExecutor {
         } else if kernel == Kernel::FastQmvU8 {
             crate::chrome_trace::paths::Choice::Qmv.record();
             trace_dispatch_path("standalone_qmv_u8", batch, *out_dim, in_dim);
-            let fast_dims = qwen::vector_dims!("fast u8", *out_dim, in_dim, *packed_cols, groups);
+            let fast_dims =
+                projection::vector_dims!("fast u8", *out_dim, in_dim, *packed_cols, groups);
             let fast_dims_buffer = self.buffer_from_u32(&fast_dims, "fast_u8_dims")?;
             owned_buffers.push(fast_dims_buffer.clone());
             let pipeline = match weight.group_size() == FAST_QMV_GROUP_SIZE {

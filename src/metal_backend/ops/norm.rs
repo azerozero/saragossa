@@ -1,7 +1,9 @@
 //! Norms of projected rows. The caller supplies the original pipeline and
 //! owns the unrounded history, including the final copy after a ring write.
 
-pub(in crate::metal_backend) mod qwen;
+mod heads;
+pub(in crate::metal_backend) use heads::Heads;
+pub(in crate::metal_backend) mod rms;
 
 use crate::metal_backend::attention::require_rows;
 use crate::metal_backend::byte_helpers::{set_f32_bytes, set_u32_bytes};

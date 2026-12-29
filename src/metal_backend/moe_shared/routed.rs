@@ -192,6 +192,10 @@ impl MetalExecutor {
                 top_k,
             )?;
         }
+        #[cfg(test)]
+        if matches!(activation, crate::Activation::GeluTanh) {
+            ops::shadow::gemma::routes(self, encoder, &scratch.indices, &scratch.scores, top_k)?;
+        }
         match activation {
             crate::Activation::Silu => {
                 if !self.encode_gather_gate_up_swiglu(
@@ -404,6 +408,16 @@ impl MetalExecutor {
                 &scratch.indices,
                 &scratch.scores,
                 scale,
+                total_topk,
+            )?;
+        }
+        #[cfg(test)]
+        if matches!(activation, crate::Activation::GeluTanh) {
+            ops::shadow::gemma::routes(
+                self,
+                encoder,
+                &scratch.indices,
+                &scratch.scores,
                 total_topk,
             )?;
         }

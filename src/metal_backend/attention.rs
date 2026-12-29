@@ -1355,12 +1355,17 @@ impl MetalExecutor {
         heads: usize,
         position_offset: usize,
     ) -> Result<()> {
-        let dims = [
-            checked_u32(spec.seq, "rope seq")?,
-            checked_u32(heads, "rope heads")?,
-            checked_u32(spec.head_dim, "rope head_dim")?,
-            checked_u32(spec.rope_dims, "rope dims")?,
-        ];
+        let dims = if self.gemma_ops.norm {
+            ops::norm::Heads::new(spec.seq, heads, spec.head_dim)?
+                .rotary_dims([input_buffer, weight_buffer, output_buffer], spec.rope_dims)?
+        } else {
+            [
+                checked_u32(spec.seq, "rope seq")?,
+                checked_u32(heads, "rope heads")?,
+                checked_u32(spec.head_dim, "rope head_dim")?,
+                checked_u32(spec.rope_dims, "rope dims")?,
+            ]
+        };
         let frequencies = self.rope_frequencies(spec.rope_theta, spec.rope_frequency_dim)?;
         encoder.set_compute_pipeline_state(&self.rms_norm_rope_heads_f32);
         encoder.set_buffer(0, Some(input_buffer), 0);
@@ -1619,6 +1624,31 @@ impl MetalExecutor {
             ),
             MTLSize::new(tg_width, 1, 1),
         );
+        #[cfg(test)]
+        if spec.value_norm {
+            let kernel = [
+                (
+                    &self.causal_attention_prefill_f32,
+                    "causal_attention_prefill_f32",
+                ),
+                (
+                    &self.causal_attention_prefill_mid_f32,
+                    "causal_attention_prefill_mid_f32",
+                ),
+                (
+                    &self.causal_attention_prefill_long_f32,
+                    "causal_attention_prefill_long_f32",
+                ),
+                (
+                    &self.causal_attention_prefill_long_d512_f32,
+                    "causal_attention_prefill_long_d512_f32",
+                ),
+            ]
+            .into_iter()
+            .find(|(p, _)| std::ptr::eq(*p, pipeline))
+            .map_or("batched attention", |(_, name)| name);
+            trace_dispatch_path(kernel, spec.seq, spec.q_heads, spec.head_dim);
+        }
         let long_d512 = std::ptr::eq(pipeline, &self.causal_attention_prefill_long_d512_f32);
         if long_d512 && crate::runtime_flags::trace_prefill_enabled() {
             stderrln!(
@@ -1712,6 +1742,8 @@ impl MetalExecutor {
             MTLSize::new(FULL_ATTN_PREFILL_TG_WIDTH, 1, 1),
         );
         #[cfg(test)]
+        // The long-prefill oracle counts one (sequence, head width, window)
+        // trace per sliding layer. The Gemma replay hashes that same trace.
         if std::ptr::eq(pipeline, &self.windowed_attention_prefill_long_f32) {
             trace_dispatch_path(
                 "windowed_attention_prefill_long_f32",
@@ -1719,6 +1751,13 @@ impl MetalExecutor {
                 spec.head_dim,
                 window,
             );
+        } else if spec.value_norm {
+            let kernel = if std::ptr::eq(pipeline, &self.windowed_attention_prefill_f32) {
+                "windowed_attention_prefill_f32"
+            } else {
+                "windowed_attention_prefill_mid_f32"
+            };
+            trace_dispatch_path(kernel, spec.seq, spec.q_heads, spec.head_dim);
         }
         post_dispatch_barrier(encoder);
         Ok(())
@@ -2090,6 +2129,15 @@ impl MetalExecutor {
         );
         encoder.profile_dispatch();
         encoder.dispatch_thread_groups(grid, MTLSize::new(32, threads_y, 1));
+        #[cfg(test)]
+        if spec.value_norm {
+            let kernel = if std::ptr::eq(q_in, q_buffer) {
+                "causal_attention_prefill_steel"
+            } else {
+                "causal_attention_prefill_nax"
+            };
+            trace_dispatch_path(kernel, spec.seq, spec.q_heads, spec.head_dim);
+        }
         post_dispatch_barrier(&encoder);
         Ok(true)
     }

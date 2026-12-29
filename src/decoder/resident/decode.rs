@@ -550,7 +550,7 @@ impl CausalDecoder {
             if is_full {
                 let dims = self.plan.layers[index]
                     .resident
-                    .resident_windowed_full_attn_layer_dims(hidden, position, eps, theta)?;
+                    .resident_decode_dims(metal, hidden, position, eps, theta)?;
                 self.encode_resident_full_layer(
                     metal,
                     arena,
@@ -824,7 +824,7 @@ impl CausalDecoder {
             if self.plan.layers[index].resident_full {
                 let dims = self.plan.layers[index]
                     .resident
-                    .resident_windowed_full_attn_layer_dims(hidden, position, eps, theta)?;
+                    .resident_decode_dims(metal, hidden, position, eps, theta)?;
                 #[cfg(feature = "tts")]
                 let fused = match arena.tts_fused_qkv.as_ref().and_then(|qkv| qkv.get(index)) {
                     Some(qkv_proj) => self.encode_tts_cp_fused_layer(

@@ -285,14 +285,13 @@ impl CausalDecoder {
                 if self.plan.layers[index].resident_full {
                     // All rows in one pass, like the fused D2 step:
                     // row by row, each row re-read the layer weights.
-                    let dims = self.plan.layers[index]
-                        .resident
-                        .resident_windowed_full_attn_layer_dims(
-                            hidden,
-                            rope_position,
-                            eps,
-                            theta,
-                        )?;
+                    let dims = self.plan.layers[index].resident.resident_decode_dims(
+                        metal,
+                        hidden,
+                        rope_position,
+                        eps,
+                        theta,
+                    )?;
                     // flint (sigmoid MoE) is resolved as `FullDense`: only the
                     // type of the resident buffers selects the shared MoE tail.
                     if matches!(
@@ -619,7 +618,7 @@ impl CausalDecoder {
                 if self.plan.layers[index].resident_full {
                     let dims = self.plan.layers[index]
                         .resident
-                        .resident_windowed_full_attn_layer_dims(hidden, position, eps, theta)?;
+                        .resident_decode_dims(metal, hidden, position, eps, theta)?;
                     if crate::runtime_flags::verify_skip("full_layer") {
                         metal.encode_copy_with_offsets(encoder, current, 0, other, 0, hidden)?;
                     } else {
