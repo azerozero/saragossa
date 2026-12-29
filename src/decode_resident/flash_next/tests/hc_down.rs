@@ -1,5 +1,7 @@
 //! Card 38 G0 oracles. The orchestrator runs these ignored tests under gpulock.
 
+mod up_mix;
+
 use super::*;
 use crate::decode_resident::flash_next::hc::{
     encode_hc_combine_norm_rows, encode_hc_mix_rows_contig_fast, encode_hc_norm_rows,
