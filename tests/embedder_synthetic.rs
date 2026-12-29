@@ -2,6 +2,14 @@
 #[path = "support/mini_embedder.rs"]
 mod mini_embedder;
 
+// The two orthogonal directions repeat every four coordinates. Pin the
+// normalized f32 bits as well as checking the analytical result below.
+fn assert_embedding_bits(vector: &[f32; 384], pattern: [u32; 4]) {
+    for (i, value) in vector.iter().enumerate() {
+        assert_eq!(value.to_bits(), pattern[i % 4], "coordinate {i}");
+    }
+}
+
 #[test]
 fn golden_synthetic_embedder_cpu() {
     let dir = tempfile::tempdir().expect("invariant: temporary directory");
@@ -9,6 +17,8 @@ fn golden_synthetic_embedder_cpu() {
     let model =
         saragossa::TextEmbedder::load_local(dir.path()).expect("invariant: valid mini BERT");
     for (text, passage, mixed) in [
+        ("", false, false),
+        ("", true, false),
         ("rouge", false, false),
         ("bleu", true, false),
         ("bleu", false, true),
@@ -21,11 +31,23 @@ fn golden_synthetic_embedder_cpu() {
         }
         .expect("invariant: synthetic vocabulary");
         mini_embedder::assert_golden(&got, mixed, passage);
+        let pattern = if mixed {
+            [0x3d93_cd30, 0, 0, 0xbd93_cd30]
+        } else if passage {
+            [0x3d51_05eb, 0x3d51_05eb, 0xbd51_05eb, 0xbd51_05eb]
+        } else {
+            [0x3d51_05eb, 0xbd51_05eb, 0x3d51_05eb, 0xbd51_05eb]
+        };
+        assert_embedding_bits(&got, pattern);
     }
     let uneven = model
         .embed_query("bleu bleu")
         .expect("invariant: three synthetic tokens");
     mini_embedder::assert_uneven_golden(&uneven);
+    assert_embedding_bits(
+        &uneven,
+        [0x3d8d_6db8, 0x3cab_bc6e, 0xbcab_bc6e, 0xbd8d_6db8],
+    );
 }
 
 #[cfg(all(unix, feature = "devtools"))]

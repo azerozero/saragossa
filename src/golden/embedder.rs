@@ -1,5 +1,6 @@
 use super::external::*;
 use crate::text_embedder::TextEmbedder;
+use sha2::{Digest, Sha256};
 
 fn vectors() -> TestResult<Vec<f32>> {
     let (header, _) = read("embedder/e5")?;
@@ -63,7 +64,15 @@ fn compare() -> TestResult<Option<Vec<String>>> {
             .zip(reference)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
-        eprintln!("embedder[{index}]: cosine={cosine:.9} max_abs={max_abs:.9}");
+        // Compare replays on the same host independently of the external tolerances.
+        let mut digest = Sha256::new();
+        for value in actual {
+            digest.update(value.to_le_bytes());
+        }
+        eprintln!(
+            "embedder[{index}]: cosine={cosine:.9} max_abs={max_abs:.9} sha256={}",
+            crate::hex(digest.finalize())
+        );
         if !cosine.is_finite() || cosine < 0.9999 || !max_abs.is_finite() || max_abs > 0.001 {
             failures.push(format!(
                 "{index}/{}",

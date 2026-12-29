@@ -1,5 +1,7 @@
 //! Pure CPU arithmetic. The caller chooses the model, precision and layout.
 
+#[cfg(feature = "embed")]
+pub(crate) mod bert;
 mod norm;
 
 pub(crate) use norm::{norm_vector, rms_norm_1p, rms_norm_heads, rms_norm_row};
@@ -13,16 +15,24 @@ use crate::{Result, Tensor};
 #[cfg(feature = "tts")]
 pub(crate) fn softmax_in_place(values: &mut [f32]) {
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut total = 0.0_f32;
-    for x in &mut *values {
-        *x = (*x - max).exp();
-        total += *x;
-    }
+    let total = exp_sum(values, max);
     if total > 0.0 {
         for x in values {
             *x /= total;
         }
     }
+}
+
+/// Audio and BERT agree on the exponential reduction, but handle non-finite
+/// scores differently before and after it.
+#[cfg(any(feature = "tts", feature = "embed"))]
+fn exp_sum(values: &mut [f32], max: f32) -> f32 {
+    let mut total = 0.0_f32;
+    for x in values {
+        *x = (*x - max).exp();
+        total += *x;
+    }
+    total
 }
 
 /// `x · Wᵀ` for `x` `[T, in]` and `W` `[out, in]`.
