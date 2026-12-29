@@ -385,6 +385,26 @@ pub(crate) struct CodecGpuStream {
     kv: Vec<Option<prefix::GpuKv>>,
 }
 
+#[cfg(test)]
+impl CodecGpuStream {
+    pub(crate) fn capture_audio_state(&self) -> Result<()> {
+        use crate::metal_backend::ops::shadow::audio;
+        let mut contexts = self.contexts.iter().collect::<Vec<_>>();
+        contexts.sort_by_key(|(name, _)| *name);
+        assert!(!contexts.is_empty());
+        for (name, ctx) in contexts {
+            audio::floats(
+                name,
+                &read_f32_buffer(&ctx.buffer, ctx.time * ctx.channels)?,
+            );
+        }
+        for kv in self.kv.iter().flatten() {
+            kv.capture_audio_state()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct GpuContext {
     buffer: Buffer,

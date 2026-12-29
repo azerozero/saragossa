@@ -384,6 +384,22 @@ impl CausalDecoder {
                     )?;
                 }
             }
+            #[cfg(test)]
+            {
+                use crate::metal_backend::ops::shadow;
+                shadow::visit(if biased {
+                    "bias_fused"
+                } else if weights.projection_bias.is_some() {
+                    "bias_separate"
+                } else {
+                    "unbiased"
+                });
+                shadow::save(
+                    metal,
+                    encoder,
+                    &[("projected", arena.hidden_a.buffer(), hidden)],
+                )?;
+            }
             let position = *cache_position;
             let mut current = &arena.hidden_a;
             let mut other = &arena.hidden_b;
@@ -406,6 +422,12 @@ impl CausalDecoder {
                     )?,
                     None => false,
                 };
+                #[cfg(test)]
+                crate::metal_backend::ops::shadow::visit(if fused {
+                    "cp_fused"
+                } else {
+                    "cp_general"
+                });
                 if !fused {
                     self.encode_resident_full_layer(
                         metal,
@@ -502,6 +524,21 @@ impl CausalDecoder {
                 })
             }
         };
+        #[cfg(test)]
+        if crate::metal_backend::ops::shadow::active() {
+            use crate::metal_backend::ops::shadow::{self, audio};
+            shadow::terminal("rng", vec![rng_state as u32, (rng_state >> 32) as u32]);
+            for (index, layer) in layers.iter().enumerate() {
+                let kv = layer
+                    .full
+                    .as_ref()
+                    .ok_or_else(|| InferError::Metal("missing predictor KV".into()))?;
+                assert_eq!(kv.len(), heads + 1);
+                let (k, v) = kv.read_rows(0, heads + 1)?;
+                audio::floats(&format!("cp_k {index}"), &k);
+                audio::floats(&format!("cp_v {index}"), &v);
+            }
+        }
         Ok(Some((codes, trace)))
     }
     /// Layer `index` through [`DecodeResidentState::encode_tts_cp_layer`] with the

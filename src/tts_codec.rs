@@ -38,6 +38,37 @@ pub(crate) struct TtsCodecStreamState {
 }
 
 impl TtsCodecStreamState {
+    #[cfg(all(test, gpu_metal))]
+    pub(crate) fn capture_audio_state(&self) -> Result<()> {
+        use crate::metal_backend::ops::shadow::{self, audio};
+        shadow::terminal(
+            "stream_state",
+            vec![
+                self.generated_frames as u32,
+                self.hidden_time as u32,
+                self.emitted_samples as u32,
+            ],
+        );
+        let save = |name, data: &Option<Nlc>| {
+            if let Some(x) = data {
+                audio::floats(name, &x.data);
+            }
+        };
+        save("pre_conv", &self.prefix.pre_conv.context);
+        for layer in &self.prefix.transformer.layers {
+            save("stream_k", &layer.k);
+            save("stream_v", &layer.v);
+        }
+        for layer in &self.prefix.upsample {
+            save("transpose", &layer.transpose.context);
+            save("convnext", &layer.convnext.context);
+        }
+        self.gpu
+            .as_ref()
+            .ok_or_else(|| InferError::Metal("missing stream".into()))?
+            .capture_audio_state()
+    }
+
     /// The CPU fallback re-decodes the whole prefix despite the name of this state.
     pub(crate) fn is_incremental(&self) -> bool {
         #[cfg(gpu_metal)]

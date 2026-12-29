@@ -310,6 +310,16 @@ pub(super) struct GpuKv {
 }
 
 impl GpuKv {
+    #[cfg(test)]
+    pub(super) fn capture_audio_state(&self) -> Result<()> {
+        use crate::metal_backend::{ops::shadow::audio, read_f32_buffer};
+        // NOTE: append_kv allocates capacity complete f32 rows. Ignore slack.
+        let cells = self.len * (self.keys.length() as usize / 4 / self.capacity);
+        audio::floats("stream_gpu_k", &read_f32_buffer(&self.keys, cells)?);
+        audio::floats("stream_gpu_v", &read_f32_buffer(&self.values, cells)?);
+        Ok(())
+    }
+
     pub(super) fn allocated_bytes(&self) -> usize {
         (self.keys.allocated_size() + self.values.allocated_size()) as usize
     }

@@ -9,6 +9,10 @@
 use super::*;
 use std::ffi::c_void;
 
+#[cfg(all(test, feature = "stt"))]
+#[path = "whisper_ops_tests.rs"]
+mod tests;
+
 impl MetalExecutor {
     /// True if the resident Whisper encoder routes its projections through the bf16
     /// NA GEMM: their f32 GPU weights are then useless.
@@ -843,12 +847,16 @@ impl MetalExecutor {
         k: usize,
     ) -> Result<()> {
         if na {
+            #[cfg(test)]
+            ops::shadow::visit("gemm_na");
             let wna = proj
                 .weight_na
                 .as_ref()
                 .ok_or_else(|| InferError::Config("NA encoder: weight_na missing".to_string()))?;
             self.encode_na_gemm(encoder, lhs_bf16, wna, out, m, n, k)
         } else {
+            #[cfg(test)]
+            ops::shadow::visit("gemm_f32");
             self.encode_dense_gemm(encoder, lhs_f32, proj.f32_weight()?, out, m, n, k)
         }
     }
@@ -864,6 +872,8 @@ impl MetalExecutor {
     ) -> Result<()> {
         if super::whisper_decode_bf16_qmv_enabled() {
             if let Some(weight_bf16) = proj.weight_bf16.as_ref() {
+                #[cfg(test)]
+                ops::shadow::visit("ffn_bf16");
                 return self.encode_dense_qmv_rhs_bf16(
                     encoder,
                     lhs,
@@ -875,6 +885,8 @@ impl MetalExecutor {
                 );
             }
         }
+        #[cfg(test)]
+        ops::shadow::visit("ffn_f32");
         self.encode_dense_qmv(encoder, lhs, proj.f32_weight()?, out, 0, 1, out_dim, in_dim)
     }
 
@@ -894,6 +906,8 @@ impl MetalExecutor {
     ) -> Result<()> {
         if super::whisper_decode_attn_bf16_enabled() {
             if let Some(weight_bf16) = proj.weight_bf16.as_ref() {
+                #[cfg(test)]
+                ops::shadow::visit("attn_bf16");
                 return self.encode_dense_qmv_rhs_bf16_at(
                     encoder,
                     lhs,
@@ -906,6 +920,8 @@ impl MetalExecutor {
                 );
             }
         }
+        #[cfg(test)]
+        ops::shadow::visit("attn_f32");
         self.encode_dense_qmv(
             encoder,
             lhs,
@@ -1059,6 +1075,8 @@ impl MetalExecutor {
                 head_dim,
                 kv.cross_len,
             )?;
+            #[cfg(test)]
+            ops::shadow::save(self, encoder, &[("cross_context", &ctx, dim)])?;
             self.encode_decode_attn_qmv(encoder, &ctx, &layer.cross_o, &proj, 0, dim, dim)?;
             self.encode_proj_bias(encoder, &proj, layer.cross_o.bias.as_ref(), 1, dim)?;
             // h += cross ; normed = final_ln(h).
