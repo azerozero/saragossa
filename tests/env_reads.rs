@@ -8,6 +8,10 @@
 
 use std::path::Path;
 
+// Exercise the private resolver even for switches compiled out of a CPU build.
+#[path = "../src/runtime_flags/ops.rs"]
+mod ops;
+
 /// Files allowed to read the environment directly: `runtime_flags`,
 /// the relay handshake (inherited fds) and the Hugging Face cache lookup
 /// (`HF_HOME` and friends, not engine settings). `golden/external.rs` is test
@@ -97,6 +101,12 @@ fn each_ops_switch_has_a_default_plan_and_fallback() {
                 matches!(cells.as_slice(), ["On" | "Off", plan, fallback]
                     if !plan.is_empty() && !fallback.is_empty()),
                 "missing default, plan or fallback for {key}"
+            );
+            let enabled = ops::enabled(key, |_| None);
+            assert_eq!(
+                cells[0],
+                if enabled { "On" } else { "Off" },
+                "wrong default for {key} in docs/perf/ops-layer.md"
             );
         }
     }
