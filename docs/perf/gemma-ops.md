@@ -12,7 +12,8 @@ and applies to that decoder's executor. Qwen's switches are independent.
 The window includes the current query. At a prefix length of 1024 a
 1024-key window is causal. At 1025 the last query starts at key 1, while
 the first query still needs key 0. Keep the whole valid prefix in the
-contiguous cache. The long causal and windowed fallback kernels are unchanged.
+contiguous cache. The switches use the same long causal and windowed
+fallback kernels as the control.
 
 Gemma 4 uses the loaded gain directly. The loader already adds the offset
 for Gemma 2/3. Global layers that share K and V copy raw K **before**
@@ -55,8 +56,9 @@ The ignored `decoder::gemma_ops::gemma_replay_real` test needs Metal,
 envelope. The same fixture supplies three forced tokens. Compare the
 last normalized hidden row, raw and capped logits, greedy choices,
 valid KV for every layer, router selections and the next token.
-At 4100 the resident path must issue five global d512 long dispatches.
-The per-op path must issue none.
+At 4100 the resident path must issue 25 long d256 sliding dispatches
+with a 1024-key window and five global d512 long dispatches. Per-op
+prefill computes attention on the CPU and issues neither long kernel.
 
 The resident limit remains 4100 by default. A positive
 `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS` overrides it.
@@ -74,5 +76,32 @@ quality result even when every bit matches the frozen engine.
 Keep the MLX f32 top-64 partition and remaining mass, the original
 128 forced positions and the length-specific bf16 noise. Mean KL and
 p99 probability error must each stay within 1.5 times that noise.
-The top-1 threshold is unchanged. The shorter references passed in
-the original campaign. New measurements are required for these opt-ins.
+The top-1 threshold is unchanged.
+
+## Step 8 GPU results before the rebase
+
+On Apple M5 Max, candidate `1ecea718` and frozen control `9cc150db`
+shared base `4aa9b781`. Preflight (5/5), synthetic (95/95) and identity
+(240/240) all passed. Both the default and exact profiles matched the
+control bit for bit with fast math off and on.
+
+Quality passed **12/16** checks. All four failures were the known
+4100-token top-1 gap on the q4a8-ls checkpoint. Within each path,
+`before` and `ops` reported identical metrics. Mean KL was about 0.30×
+the MLX bf16 baseline against the same MLX f32 reference.
+
+| 4100-token prefill | Top-1 matches | Required | Mean KL / MLX bf16 mean KL |
+| --- | ---: | ---: | ---: |
+| Resident | 126/128 | 127/128 | 0.311635 |
+| Per-op | 126/128 | 127/128 | 0.299575 |
+
+These measurements predate [the long fallback change in #608](gemma4-prefill.md#long-windowed-fallback).
+The synthetic 2049- and 4100-row cases exercise both changed kernels.
+For single-block Gemma 4 prefill at 2049–4100 tokens, only the sliding
+layers use a changed kernel. The global d512 kernel is unchanged.
+
+Freeze the control after replaying the witness commits on the same
+base as the candidate. Compare fresh `before` digests with `off` and
+`ops` from that candidate. The digests include dispatch traces and
+downstream values that can change with rounding. The MLX references
+and the projection selector table are independent of these kernel bits.
