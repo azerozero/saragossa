@@ -5,6 +5,7 @@
 //! variants), all verified byte for byte against the mlx-rs oracle.
 
 mod assets;
+pub(crate) mod audio_math;
 mod catalog;
 mod config;
 mod constants;

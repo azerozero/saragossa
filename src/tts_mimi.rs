@@ -1,5 +1,6 @@
 //! Mimi encoder of the Qwen3-TTS speech tokenizer.
 
+use crate::tts::audio_math::AudioMath;
 use crate::tts::{SafetensorPayload, TtsCodecConfig, TtsEncoderConfig};
 use crate::{InferError, Result, Tensor};
 use rayon::prelude::*;
@@ -234,7 +235,7 @@ impl TtsMimiEncoder {
             )?;
             let ff = self
                 .linear(&n2, &format!("{p}.mlp.fc1"))?
-                .map(gelu_erf_scalar);
+                .map(AudioMath::resolve("shared_mimi_gelu").gelu);
             let ff = self.linear(&ff, &format!("{p}.mlp.fc2"))?;
             let ff = self.mul_channel(&ff, &format!("{p}.mlp_layer_scale.scale"))?;
             h = residual.add(&ff)?;
@@ -265,6 +266,7 @@ impl TtsMimiEncoder {
         )?;
         let v = self.linear(x, &format!("{prefix}.v_proj"))?;
         let scale = (head_dim as f32).powf(-0.5);
+        let softmax_in_place = AudioMath::resolve("shared_mimi_softmax").softmax;
         let mut out = Nlc::zeros(x.time, n_heads * head_dim);
 
         for time in 0..x.time {
@@ -329,10 +331,11 @@ impl TtsMimiEncoder {
                 )));
             }
             let c2 = codebook_half_norms(emb, bins, dim);
+            let dot = AudioMath::resolve("shared_mimi_rvq").dot;
             let indices = residual
                 .data
                 .par_chunks(dim)
-                .map(|row| nearest_code(row, emb, bins, dim, &c2))
+                .map(|row| nearest_code(row, emb, bins, dim, &c2, dot))
                 .collect::<Vec<_>>();
             let mut next = residual.data.clone();
             for (time, idx) in indices.iter().copied().enumerate() {
@@ -424,6 +427,7 @@ impl TtsMimiEncoder {
     }
 
     fn linear(&self, x: &Nlc, prefix: &str) -> Result<Nlc> {
+        let dot = AudioMath::resolve("shared_mimi_dot").dot;
         let weight = self.weight(&format!("{prefix}.weight"))?;
         let (out_dim, in_dim) = matrix_shape(weight)?;
         if x.channels != in_dim {
@@ -451,6 +455,7 @@ impl TtsMimiEncoder {
     }
 
     fn conv1x1(&self, x: &Nlc, weight_key: &str) -> Result<Nlc> {
+        let dot = AudioMath::resolve("shared_mimi_dot").dot;
         let weight = self.weight(weight_key)?;
         match weight.shape() {
             [out_dim, in_dim, 1] if *in_dim == x.channels => {
@@ -691,7 +696,14 @@ fn codebook_half_norms(embed: &Tensor, bins: usize, dim: usize) -> Vec<f32> {
 /// equivalent to the argmin of the full Euclidean distance without recomputing it.
 /// On an exact distance tie, keeps the first bin encountered
 /// (lowest index), because the comparison is `<` and not `<=`.
-fn nearest_code(row: &[f32], embed: &Tensor, bins: usize, dim: usize, c2: &[f32]) -> usize {
+fn nearest_code(
+    row: &[f32],
+    embed: &Tensor,
+    bins: usize,
+    dim: usize,
+    c2: &[f32],
+    dot: crate::tts::audio_math::Dot,
+) -> usize {
     let mut best = 0_usize;
     let mut best_dist = f32::INFINITY;
     for (bin, c2_value) in c2.iter().copied().enumerate().take(bins) {
@@ -765,20 +777,6 @@ fn rope_heads(x: &Nlc, heads: usize, head_dim: usize, base: f32) -> Result<Nlc> 
     Ok(out)
 }
 
-fn softmax_in_place(values: &mut [f32]) {
-    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0_f32;
-    for value in values.iter_mut() {
-        *value = (*value - max).exp();
-        sum += *value;
-    }
-    if sum > 0.0 {
-        for value in values.iter_mut() {
-            *value /= sum;
-        }
-    }
-}
-
 fn product(values: &[i32]) -> i32 {
     values.iter().product()
 }
@@ -787,35 +785,12 @@ fn usize_from_i32(value: i32, what: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| InferError::Config(format!("{what} is negative: {value}")))
 }
 
-fn dot(left: &[f32], right: &[f32]) -> f32 {
-    left.iter()
-        .zip(right.iter())
-        .map(|(left, right)| left * right)
-        .sum()
-}
-
 fn elu_scalar(value: f32) -> f32 {
     if value >= 0.0 {
         value
     } else {
         value.exp() - 1.0
     }
-}
-
-fn gelu_erf_scalar(value: f32) -> f32 {
-    0.5 * value * (1.0 + erf_approx(value * std::f32::consts::FRAC_1_SQRT_2))
-}
-
-fn erf_approx(x: f32) -> f32 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let y = 1.0
-        - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_8) * t - 0.284_496_72) * t
-            + 0.254_829_6)
-            * t
-            * (-x * x).exp();
-    sign * y
 }
 
 #[cfg(test)]

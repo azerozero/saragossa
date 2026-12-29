@@ -1,5 +1,6 @@
 //! ECAPA-TDNN speaker encoder for the Qwen3-TTS Base clone.
 
+use crate::tts::audio_math::AudioMath;
 use crate::tts::{SafetensorPayload, TtsModelConfig, TtsSpeakerEncoderConfig};
 use crate::{InferError, Result, Tensor};
 use rayon::prelude::*;
@@ -470,7 +471,7 @@ impl Ncl {
         let mut out = self.clone();
         out.data
             .par_chunks_mut(self.time)
-            .for_each(softmax_in_place);
+            .for_each(AudioMath::resolve("shared_speaker_softmax").softmax);
         out
     }
 
@@ -540,20 +541,6 @@ fn channel_value(tensor: &Tensor, idx: usize) -> Result<f32> {
         shape => Err(InferError::Dimension(format!(
             "speaker parameter idx={idx} incompatible with shape={shape:?}"
         ))),
-    }
-}
-
-fn softmax_in_place(values: &mut [f32]) {
-    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0_f32;
-    for value in values.iter_mut() {
-        *value = (*value - max).exp();
-        sum += *value;
-    }
-    if sum > 0.0 {
-        for value in values.iter_mut() {
-            *value /= sum;
-        }
     }
 }
 

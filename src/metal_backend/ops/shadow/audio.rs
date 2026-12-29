@@ -34,6 +34,27 @@ pub(crate) fn replay(family: &str, run: impl Fn() -> Result<()>) -> Result<()> {
     let selected = AudioOps::resolve();
     let trace = observe(selected)?;
     let check = |trace: &Capture<()>, ops: AudioOps| {
+        let codec = [
+            "shared_codec_dot",
+            "shared_codec_softmax",
+            "shared_codec_gelu",
+        ];
+        if family == "clone" || trace.words.iter().any(|(name, _)| name == "stream_k") {
+            for op in codec {
+                assert_eq!(trace.visited.contains(op), ops.cpu, "{op}");
+            }
+        }
+        if family == "clone" {
+            for op in [
+                "shared_mimi_dot",
+                "shared_mimi_softmax",
+                "shared_mimi_gelu",
+                "shared_mimi_rvq",
+                "shared_speaker_softmax",
+            ] {
+                assert_eq!(trace.visited.contains(op), ops.cpu, "{op}");
+            }
+        }
         if family.starts_with("whisper") {
             assert_eq!(trace.visited.contains("shared_whisper"), ops.whisper);
         } else if family.starts_with("tts") {
@@ -67,6 +88,18 @@ pub(crate) fn replay(family: &str, run: impl Fn() -> Result<()>) -> Result<()> {
         };
         let other = observe(other_ops)?;
         check(&other, other_ops);
+        // The adapter may add visits, but never change the selected precision,
+        // bias stage, fallback or fused kernel.
+        for prefix in ["attn_", "ffn_", "gemm_", "bias_", "unbiased", "cp_"] {
+            let paths = |t: &Capture<()>| {
+                t.visited
+                    .iter()
+                    .copied()
+                    .filter(|s| s.starts_with(prefix))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(paths(&trace), paths(&other), "{prefix}");
+        }
         assert_eq!(trace.words.len(), other.words.len());
         for ((a, x), (b, y)) in trace.words.iter().zip(&other.words) {
             assert_eq!(a, b);

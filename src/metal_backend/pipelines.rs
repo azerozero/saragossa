@@ -1170,7 +1170,7 @@ impl MetalExecutor {
         Ok(Self {
             qwen_ops: Default::default(),
             gemma_ops: Default::default(),
-            #[cfg(feature="tts")]
+            #[cfg(feature = "tts")]
             tts_predictor_ops: false,
             kernel_profile,
             rope_frequencies: super::rope::RopeFrequencyCache::default(),
