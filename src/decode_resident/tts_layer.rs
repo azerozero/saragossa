@@ -19,6 +19,7 @@
 
 use super::utils::byte_offset_f32;
 use super::*;
+use crate::metal_backend::ops::linear::predictor::{self, PredictorLayer};
 
 /// Resolved weights of a code predictor layer for [`DecodeResidentState::encode_tts_cp_layer`].
 #[derive(Clone, Copy)]
@@ -64,33 +65,65 @@ impl DecodeResidentState {
         layer_out: &BufferRef,
     ) -> Result<bool> {
         let hidden = dims.hidden;
-        let q_dim = dims.q_heads * dims.head_dim;
-        let kv_dim = dims.kv_heads * dims.head_dim;
-        let qkv_dim = q_dim + 2 * kv_dim;
+        let overflow = || InferError::Dimension("TTS layer dimensions overflow".into());
+        let q_dim = dims
+            .q_heads
+            .checked_mul(dims.head_dim)
+            .ok_or_else(overflow)?;
+        let kv_dim = dims
+            .kv_heads
+            .checked_mul(dims.head_dim)
+            .ok_or_else(overflow)?;
+        let qkv_dim = q_dim
+            .checked_add(kv_dim)
+            .and_then(|v| v.checked_add(kv_dim))
+            .ok_or_else(overflow)?;
         let inter = executor.linear_weight_out_dim(weights.gate_proj);
         // The whole scope is checked before the first dispatch: a refusal
         // after the K/V append could no longer fall back to the general path.
-        let eligible = !dims.attn_output_gate
-            && !kv.has_sinks()
-            && kv.supports_fused_rope_append()
-            && weights.qkv_proj.iter().all(|w| {
+        if dims.attn_output_gate || kv.has_sinks() || !kv.supports_fused_rope_append() {
+            return Ok(false);
+        }
+        let plan = if executor.tts_predictor_ops {
+            let Some(plan) = PredictorLayer::plan(
+                executor,
+                weights.qkv_proj,
+                [hidden, q_dim, kv_dim],
+                [
+                    weights.o_proj,
+                    weights.gate_proj,
+                    weights.up_proj,
+                    weights.down_proj,
+                ],
+                crate::runtime_flags::tts_merged_dispatches_enabled(),
+            )?
+            else {
+                return Ok(false);
+            };
+            Some(plan)
+        } else {
+            let eligible = weights.qkv_proj.iter().all(|w| {
                 weights.qkv_proj.len() == 1 || MetalExecutor::is_aligned_u6_weight(w, hidden)
-            })
-            && weights
+            }) && weights
                 .qkv_proj
                 .iter()
                 .map(|w| executor.linear_weight_out_dim(w))
                 .sum::<usize>()
                 == qkv_dim
-            && MetalExecutor::is_aligned_u6_weight(weights.gate_proj, hidden)
-            && MetalExecutor::is_aligned_u6_weight(weights.up_proj, hidden)
-            && executor.linear_weight_out_dim(weights.up_proj) == inter
-            && MetalExecutor::is_aligned_u6_weight(weights.down_proj, inter)
-            && executor.linear_weight_out_dim(weights.down_proj) == hidden;
-        if !eligible {
-            return Ok(false);
-        }
-        let score_cells = dims.q_heads * kv.capacity();
+                && MetalExecutor::is_aligned_u6_weight(weights.gate_proj, hidden)
+                && MetalExecutor::is_aligned_u6_weight(weights.up_proj, hidden)
+                && executor.linear_weight_out_dim(weights.up_proj) == inter
+                && MetalExecutor::is_aligned_u6_weight(weights.down_proj, inter)
+                && executor.linear_weight_out_dim(weights.down_proj) == hidden;
+            if !eligible {
+                return Ok(false);
+            }
+            None
+        };
+        let score_cells = dims
+            .q_heads
+            .checked_mul(kv.capacity())
+            .ok_or_else(overflow)?;
 
         let normed = self.scratch().lease(hidden, GpuElement::F32)?;
         let qkv = self.scratch().lease(qkv_dim, GpuElement::F32)?;
@@ -111,47 +144,58 @@ impl DecodeResidentState {
             hidden,
             dims.eps,
         )?;
-        let projected = match weights.qkv_proj {
-            [qkv_proj] => executor.encode_matmul_weight_buffers(
+        let projected = if let Some(plan) = &plan {
+            plan.encode_qkv(
+                executor,
                 encoder,
                 normed.tensor().buffer(),
-                1,
-                hidden,
-                qkv_proj,
                 qkv.tensor().buffer(),
-                false,
-            )?,
-            [q, k, v] if crate::runtime_flags::tts_merged_dispatches_enabled() => executor
-                .encode_qkv3_u6_buffers(
+            )?
+        } else {
+            match weights.qkv_proj {
+                [qkv_proj] => executor.encode_matmul_weight_buffers(
                     encoder,
                     normed.tensor().buffer(),
-                    [q, k, v],
-                    qkv.tensor().buffer(),
+                    1,
                     hidden,
-                )?
-                .ok_or_else(|| {
-                    InferError::Config(
-                        "fused TTS layer: single-dispatch qkv rejected after the check".to_string(),
-                    )
-                })?,
-            parts => {
-                let mut rows = 0;
-                for part in parts {
-                    if !executor.encode_qmv_u6_at(
+                    qkv_proj,
+                    qkv.tensor().buffer(),
+                    false,
+                )?,
+                [q, k, v] if crate::runtime_flags::tts_merged_dispatches_enabled() => executor
+                    .encode_qkv3_u6_buffers(
                         encoder,
                         normed.tensor().buffer(),
-                        part,
+                        [q, k, v],
                         qkv.tensor().buffer(),
-                        byte_offset_f32(rows, "TTS layer qkv offset")?,
                         hidden,
-                    )? {
-                        return Err(InferError::Config(
-                            "fused TTS layer: separate qkv rejected after the check".to_string(),
-                        ));
+                    )?
+                    .ok_or_else(|| {
+                        InferError::Config(
+                            "fused TTS layer: single-dispatch qkv rejected after the check"
+                                .to_string(),
+                        )
+                    })?,
+                parts => {
+                    let mut rows = 0;
+                    for part in parts {
+                        if !executor.encode_qmv_u6_at(
+                            encoder,
+                            normed.tensor().buffer(),
+                            part,
+                            qkv.tensor().buffer(),
+                            byte_offset_f32(rows, "TTS layer qkv offset")?,
+                            hidden,
+                        )? {
+                            return Err(InferError::Config(
+                                "fused TTS layer: separate qkv rejected after the check"
+                                    .to_string(),
+                            ));
+                        }
+                        rows += executor.linear_weight_out_dim(part);
                     }
-                    rows += executor.linear_weight_out_dim(part);
+                    rows
                 }
-                rows
             }
         };
         if projected != qkv_dim {
@@ -190,15 +234,26 @@ impl DecodeResidentState {
             ctx.tensor().buffer(),
             dims.window_start,
         )?;
-        executor.encode_matmul_weight_buffers(
-            encoder,
-            ctx.tensor().buffer(),
-            1,
-            q_dim,
-            weights.o_proj,
-            o_out.tensor().buffer(),
-            false,
-        )?;
+        if plan.is_some() {
+            predictor::single(
+                executor,
+                encoder,
+                ctx.tensor().buffer(),
+                weights.o_proj,
+                o_out.tensor().buffer(),
+                q_dim,
+            )?;
+        } else {
+            executor.encode_matmul_weight_buffers(
+                encoder,
+                ctx.tensor().buffer(),
+                1,
+                q_dim,
+                weights.o_proj,
+                o_out.tensor().buffer(),
+                false,
+            )?;
+        }
         executor.encode_add_rms_norm_rows(
             encoder,
             layer_in,

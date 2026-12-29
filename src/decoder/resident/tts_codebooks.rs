@@ -345,49 +345,60 @@ impl CausalDecoder {
                 1 => first.tensor().buffer(),
                 _ => embed.tensor().buffer(),
             };
-            // `bias + qmv` of the residual qmv equals `qmv` bit-exactly, then `+= bias`.
-            let biased = match &weights.projection_bias {
-                Some(bias) if merged => metal.encode_qmv_u6_residual_buffers(
-                    encoder,
-                    input,
-                    &weights.projection,
-                    bias,
-                    arena.hidden_a.buffer(),
-                    weights.talker_hidden,
-                    hidden,
-                )?,
-                _ => false,
-            };
-            if !biased {
-                let projected = metal.encode_matmul_weight_buffers(
-                    encoder,
-                    input,
-                    1,
-                    weights.talker_hidden,
-                    &weights.projection,
-                    arena.hidden_a.buffer(),
-                    false,
-                )?;
-                if projected != hidden {
-                    return Err(InferError::Dimension(format!(
-                        "code predictor projection yields {projected}, expected {hidden}"
-                    )));
+            let _fused_bias = if metal.tts_predictor_ops {
+                crate::metal_backend::ops::linear::predictor::PredictorInput {
+                    weight: &weights.projection,
+                    bias: weights.projection_bias.as_deref(),
+                    dims: [weights.talker_hidden, hidden],
+                    merged,
                 }
-                if let Some(bias) = &weights.projection_bias {
-                    metal.encode_add_row_bias(
+                .encode(metal, encoder, input, arena.hidden_a.buffer())?
+            } else {
+                // `bias + qmv` of the residual qmv equals `qmv` bit-exactly, then `+= bias`.
+                let biased = match &weights.projection_bias {
+                    Some(bias) if merged => metal.encode_qmv_u6_residual_buffers(
                         encoder,
-                        arena.hidden_a.buffer(),
-                        0,
+                        input,
+                        &weights.projection,
                         bias,
-                        1,
+                        arena.hidden_a.buffer(),
+                        weights.talker_hidden,
                         hidden,
+                    )?,
+                    _ => false,
+                };
+                if !biased {
+                    let projected = metal.encode_matmul_weight_buffers(
+                        encoder,
+                        input,
+                        1,
+                        weights.talker_hidden,
+                        &weights.projection,
+                        arena.hidden_a.buffer(),
+                        false,
                     )?;
+                    if projected != hidden {
+                        return Err(InferError::Dimension(format!(
+                            "code predictor projection yields {projected}, expected {hidden}"
+                        )));
+                    }
+                    if let Some(bias) = &weights.projection_bias {
+                        metal.encode_add_row_bias(
+                            encoder,
+                            arena.hidden_a.buffer(),
+                            0,
+                            bias,
+                            1,
+                            hidden,
+                        )?;
+                    }
                 }
-            }
+                biased
+            };
             #[cfg(test)]
             {
                 use crate::metal_backend::ops::shadow;
-                shadow::visit(if biased {
+                shadow::visit(if _fused_bias {
                     "bias_fused"
                 } else if weights.projection_bias.is_some() {
                     "bias_separate"

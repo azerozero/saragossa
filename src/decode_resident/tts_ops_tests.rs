@@ -5,7 +5,8 @@ use crate::metal_backend::{ops::shadow::audio::floats, tests::audio_u6};
 #[ignore = "Metal GPU, synthetic u6 predictor and KV append"]
 fn tts_predictor_synthetic() -> Result<()> {
     shadow::audio::replay("tts-synthetic", || {
-        let ex = MetalExecutor::new()?;
+        let mut ex = MetalExecutor::new()?;
+        ex.tts_predictor_ops = crate::runtime_flags::AudioOps::resolve().predictor;
         let state = try_state()?.ok_or_else(|| InferError::Metal("missing device".into()))?;
         let norm = ex.cached_buffer_from_f32(&[1.; 512], "norm")?;
         let freq = create_rope_frequencies(state.device(), 10000., 128)?;

@@ -33,29 +33,51 @@ pub(crate) fn replay(family: &str, run: impl Fn() -> Result<()>) -> Result<()> {
     };
     let selected = AudioOps::resolve();
     let trace = observe(selected)?;
-    let synthetic = family == "whisper-synthetic" && flags::env_var_exact("OPS9_DRIVER").is_none();
-    if family.starts_with("whisper") {
-        assert_eq!(trace.visited.contains("shared_whisper"), selected.whisper);
-        if synthetic || flags::ops_shadow() {
-            // NOTE: A separate executor and fresh KV are essential. Never
-            // replay a second append on the live cache.
-            let other = observe(AudioOps {
-                whisper: !selected.whisper,
-                ..selected
-            })?;
-            assert_eq!(other.visited.contains("shared_whisper"), !selected.whisper);
-            assert_eq!(trace.words.len(), other.words.len());
-            for ((a, x), (b, y)) in trace.words.iter().zip(&other.words) {
-                assert_eq!(a, b);
-                assert_eq!(x.len(), y.len(), "{a}");
-                assert_eq!(
-                    x.iter().zip(y).position(|(u, v)| u != v),
-                    None,
-                    "first word in {a}"
-                );
+    let check = |trace: &Capture<()>, ops: AudioOps| {
+        if family.starts_with("whisper") {
+            assert_eq!(trace.visited.contains("shared_whisper"), ops.whisper);
+        } else if family.starts_with("tts") {
+            let qkv = ["shared_merged", "shared_separate", "shared_concat"];
+            let count = qkv
+                .iter()
+                .filter(|&&name| trace.visited.contains(name))
+                .count();
+            assert_eq!(
+                count,
+                usize::from(ops.predictor && !trace.visited.contains("cp_general"))
+            );
+            if family == "tts" {
+                assert_eq!(trace.visited.contains("shared_input"), ops.predictor);
             }
-            eprintln!("ops9-shadow {family} ok");
         }
+    };
+    check(&trace, selected);
+    let synthetic = family.ends_with("-synthetic") && flags::env_var_exact("OPS9_DRIVER").is_none();
+    if synthetic || flags::ops_shadow() {
+        // NOTE: Fresh executors and caches prevent a second append or draw
+        // on live state. CI exercises both paths without process settings.
+        let other_ops = if synthetic {
+            AudioOps {
+                whisper: !selected.whisper,
+                predictor: !selected.predictor,
+                ..selected
+            }
+        } else {
+            AudioOps::default()
+        };
+        let other = observe(other_ops)?;
+        check(&other, other_ops);
+        assert_eq!(trace.words.len(), other.words.len());
+        for ((a, x), (b, y)) in trace.words.iter().zip(&other.words) {
+            assert_eq!(a, b);
+            assert_eq!(x.len(), y.len(), "{a}");
+            assert_eq!(
+                x.iter().zip(y).position(|(u, v)| u != v),
+                None,
+                "first word in {a}"
+            );
+        }
+        eprintln!("ops9-shadow {family} ok");
     }
     assert!(!trace.words.is_empty());
     for (index, (name, words)) in trace.words.iter().enumerate() {

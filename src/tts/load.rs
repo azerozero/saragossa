@@ -343,7 +343,11 @@ impl TtsModel {
         let mut code_predictor = CausalDecoder::from_decoder_tensors(cp_tensors, cp_config)?;
         #[cfg(gpu_metal)]
         {
-            code_predictor = code_predictor.with_metal_runtime()?;
+            // NOTE: The talker also uses the fused layer. Only the predictor
+            // owns this switch, including when both decoders share a process.
+            let mut executor = crate::MetalExecutor::new()?;
+            executor.tts_predictor_ops = crate::runtime_flags::AudioOps::resolve().predictor;
+            code_predictor = code_predictor.with_metal_executor(executor)?;
             super::memory::checkpoint("code_predictor_gpu", &[]);
         }
 

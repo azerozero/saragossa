@@ -188,6 +188,7 @@ jobs:
           )
           tests_2=(
             decode_resident::tests::audio::tts_predictor_synthetic
+            metal_backend::ops::linear::predictor::tts_input_bias_synthetic
             metal_backend::prefill::tests::gemma_ops::gemma_dense_witness_synthetic
             decode_resident::tests::gemma_decode_tails_synthetic
             decoder::resident::qwen_ahead::qwen_ahead_wrap_stop_and_rejection_synthetic
