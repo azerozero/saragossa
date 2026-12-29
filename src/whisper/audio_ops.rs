@@ -8,6 +8,7 @@ use crate::metal_backend::{
 #[test]
 #[ignore = "inference: local Whisper checkpoint and Metal required"]
 fn whisper_audio_replay_real() -> Result<()> {
+    // Runner only. OPS9_SMALL=1 selects the small checkpoint instead of tiny.
     let key = if crate::runtime_flags::env_var_exact("OPS9_SMALL").as_deref() == Some("1") {
         "SARAGOSSA_WHISPER_SMALL_DIR"
     } else {

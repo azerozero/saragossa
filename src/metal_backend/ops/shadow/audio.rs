@@ -113,6 +113,8 @@ pub(crate) fn replay(family: &str, run: impl Fn() -> Result<()>) -> Result<()> {
         }
     };
     check(&trace, selected);
+    // Runner only. OPS9_DRIVER means the matrix launches each synthetic
+    // arm separately. Without it, CI compares both paths in this process.
     let synthetic = family.ends_with("-synthetic") && flags::env_var_exact("OPS9_DRIVER").is_none();
     if synthetic || flags::ops_shadow() {
         // NOTE: Fresh executors and caches prevent a second append or draw
