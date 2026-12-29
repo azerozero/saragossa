@@ -8,6 +8,10 @@
 
 use std::path::Path;
 
+// Exercise the private resolver even for switches compiled out of a CPU build.
+#[path = "../src/runtime_flags/ops.rs"]
+mod ops;
+
 /// Files allowed to read the environment directly: `runtime_flags`,
 /// the relay handshake (inherited fds) and the Hugging Face cache lookup
 /// (`HF_HOME` and friends, not engine settings). `golden/external.rs` is test
@@ -67,4 +71,44 @@ fn no_raw_env_var_reads_outside_runtime_flags() {
         "read env flags through saragossa::runtime_flags instead:\n{}",
         hits.join("\n")
     );
+}
+
+#[test]
+fn each_ops_switch_has_a_default_plan_and_fallback() {
+    use std::collections::BTreeSet;
+
+    let is_ops =
+        |key: &str| key.starts_with("SARAGOSSA_OPS_") || key.starts_with("SARAGOSSA_QWEN4_OPS_");
+    // Exclude the prefixes and format strings used to exercise families
+    // of switches in the runtime flag tests.
+    let switches: BTreeSet<_> = include_str!("../src/runtime_flags.rs")
+        .split('"')
+        .filter(|key| is_ops(key) && !key.ends_with('_') && !key.contains('{'))
+        .collect();
+    assert!(!switches.is_empty());
+    let mut documented = BTreeSet::new();
+    for row in include_str!("../docs/perf/ops-layer.md").lines() {
+        let Some(row) = row.strip_prefix("| `") else {
+            continue;
+        };
+        let Some((key, cells)) = row.split_once("` |") else {
+            continue;
+        };
+        if is_ops(key) {
+            assert!(documented.insert(key), "duplicate row for {key}");
+            let cells: Vec<_> = cells.split_terminator('|').map(str::trim).collect();
+            assert!(
+                matches!(cells.as_slice(), ["On" | "Off", plan, fallback]
+                    if !plan.is_empty() && !fallback.is_empty()),
+                "missing default, plan or fallback for {key}"
+            );
+            let enabled = ops::enabled(key, |_| None);
+            assert_eq!(
+                cells[0],
+                if enabled { "On" } else { "Off" },
+                "wrong default for {key} in docs/perf/ops-layer.md"
+            );
+        }
+    }
+    assert_eq!(documented, switches, "update docs/perf/ops-layer.md");
 }

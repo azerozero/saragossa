@@ -10,6 +10,8 @@ pub(crate) use kv::{kv_bf16_dense, kv_format_for, kv_quant_format, KvFormat};
 #[cfg(gpu_metal)]
 pub(crate) mod metal_flags;
 pub(crate) mod olala;
+#[cfg(any(gpu_metal, feature = "tts"))]
+mod ops;
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) mod pairwise;
 
@@ -1374,9 +1376,16 @@ pub fn env_present(name: &str) -> bool {
 }
 
 pub fn env_flag(name: &str, default: bool) -> bool {
-    env_var(name)
-        .and_then(|value| env_flag_value(&value))
-        .unwrap_or(default)
+    env_bool(name).unwrap_or(default)
+}
+
+fn env_bool(name: &str) -> Option<bool> {
+    env_var(name).and_then(|value| env_flag_value(&value))
+}
+
+#[cfg(any(gpu_metal, feature = "tts"))]
+fn ops_flag(name: &str) -> bool {
+    ops::enabled(name, env_bool)
 }
 
 /// Reads `canonical`, then each renamed `old` name with a one-time deprecation
@@ -3622,8 +3631,8 @@ pub(crate) fn qwen4_ops() -> Qwen4Ops {
     }
     static OPS: OnceLock<Qwen4Ops> = OnceLock::new();
     *OPS.get_or_init(|| Qwen4Ops {
-        linear: env_flag("SARAGOSSA_QWEN4_OPS_LINEAR", false),
-        scan: env_flag("SARAGOSSA_QWEN4_OPS_SCAN", false),
+        linear: ops_flag("SARAGOSSA_QWEN4_OPS_LINEAR"),
+        scan: ops_flag("SARAGOSSA_QWEN4_OPS_SCAN"),
     })
 }
 
@@ -3693,7 +3702,7 @@ pub(crate) fn arena_compile_enabled() -> bool {
         return ops.arena_compile;
     }
     static GROUPED: OnceLock<bool> = OnceLock::new();
-    *GROUPED.get_or_init(|| env_flag("SARAGOSSA_OPS_ARENA_COMPILE", false))
+    *GROUPED.get_or_init(|| ops_flag("SARAGOSSA_OPS_ARENA_COMPILE"))
 }
 
 /// Bound to the decoder's executor. Generic and Flash-Next executors keep
@@ -3711,7 +3720,7 @@ pub(crate) struct QwenOps {
 #[cfg(gpu_metal)]
 impl QwenOps {
     pub(crate) fn resolve() -> Self {
-        Self::read(|key| env_flag(key, false))
+        Self::read(ops_flag)
     }
 
     fn read(enabled: impl Fn(&str) -> bool) -> Self {
@@ -3753,7 +3762,7 @@ pub(crate) struct GemmaOps {
 #[cfg(gpu_metal)]
 impl GemmaOps {
     pub(crate) fn resolve() -> Self {
-        Self::read(|key| env_flag(key, false))
+        Self::read(ops_flag)
     }
 
     fn read(enabled: impl Fn(&str) -> bool) -> Self {
@@ -3815,7 +3824,7 @@ impl AudioOps {
             return ops;
         }
         static OPS: OnceLock<AudioOps> = OnceLock::new();
-        *OPS.get_or_init(|| Self::read(|key| env_flag(key, false)))
+        *OPS.get_or_init(|| Self::read(ops_flag))
     }
 }
 
@@ -3879,7 +3888,7 @@ pub(crate) fn with_shared_ops<R>(ops: SharedOps, run: impl FnOnce() -> R) -> R {
 /// a stateful layer or read back scratch in a serving process.
 #[cfg(all(test, gpu_metal))]
 pub(crate) fn ops_shadow() -> bool {
-    env_flag("SARAGOSSA_OPS_SHADOW", false)
+    ops_flag("SARAGOSSA_OPS_SHADOW")
 }
 
 #[cfg(gpu_metal)]
@@ -3896,7 +3905,7 @@ pub(crate) fn shared_ops() -> SharedOps {
 
 #[cfg(gpu_metal)]
 pub(crate) fn shared_ops_settings() -> SharedOps {
-    read_shared_ops(|name| env_flag(name, name != "SARAGOSSA_OPS_ARENA_COMPILE"))
+    read_shared_ops(ops_flag)
 }
 
 #[cfg(gpu_metal)]
