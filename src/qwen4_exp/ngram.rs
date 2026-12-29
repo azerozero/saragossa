@@ -132,6 +132,27 @@ pub(crate) fn ngram_ids(
     ids
 }
 
+/// Flatten a prefill chunk in token/head order. A short and a long row
+/// could pass the total size check together and shift token boundaries.
+#[cfg(any(gpu_metal, all(test, feature = "devtools")))]
+pub(crate) fn flat_chunk_ids(ids: &[Vec<u64>], heads: usize) -> crate::Result<Vec<u64>> {
+    let len = ids
+        .len()
+        .checked_mul(heads)
+        .ok_or_else(|| crate::InferError::Shape("PLE: head count overflow".into()))?;
+    let mut flat = Vec::with_capacity(len);
+    for row in ids {
+        if row.len() != heads {
+            return Err(crate::InferError::Shape(format!(
+                "PLE: {} n-gram heads, expected {heads}",
+                row.len()
+            )));
+        }
+        flat.extend_from_slice(row);
+    }
+    Ok(flat)
+}
+
 /// Incremental hash context: the previous `ngram_size − 1` tokens of the
 /// current segment, most recent first, EOS before the segment start.
 #[derive(Clone, Debug, PartialEq, Eq)]

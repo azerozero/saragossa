@@ -774,7 +774,12 @@ pub(crate) fn validate_mlx_headers(
 ) -> Result<()> {
     let config = Qwen4ExpConfig::from_json(json)?;
     let layout = AffineLayout::parse(json, true)?;
-    let table = AffineNgrams::table(&config, json.get("text_config").unwrap_or(json), index)?;
+    let table = AffineNgrams::table(
+        &config,
+        json.get("text_config").unwrap_or(json),
+        index,
+        &layout,
+    )?;
     layout.validate_inventory(&config, &table, index)?;
     if let NgramStorage::Affine(parts) = &table.storage {
         let sizes = head_vocab_sizes(config.ngram_vocab_base, config.ngram_heads());
@@ -853,7 +858,7 @@ impl Qwen4ExpCheckpoint {
             // their own weights in these same files.
             entries.retain(|name, _| !name.starts_with("vision_tower."));
             let text = config_json.get("text_config").unwrap_or(&config_json);
-            AffineNgrams::table(&config, text, &entries)?
+            AffineNgrams::table(&config, text, &entries, &layout)?
         } else {
             Self::open_ngram(dir, &config)?
         };
@@ -1300,11 +1305,16 @@ impl Qwen4ExpCheckpoint {
     /// Returns an error if an id is outside the table, on a truncated read or
     /// a NaN byte.
     pub fn ngram_rows(&self, ids: &[u64]) -> Result<Vec<f32>> {
-        let NgramStorage::E4m3 { file, path } = &self.ngram.storage else {
-            return self.affine_ngram_rows(ids);
-        };
         let width = self.ngram.width;
-        let mut out = vec![0.0_f32; ids.len() * width];
+        let len = ids
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| cfg_err("n-gram row count too large"))?;
+        let mut out = vec![0.0; len];
+        let NgramStorage::E4m3 { file, path } = &self.ngram.storage else {
+            self.affine_ngram_rows_into(ids, &mut out)?;
+            return Ok(out);
+        };
         let mut row = vec![0_u8; width];
         for (slot, &id) in out.chunks_exact_mut(width).zip(ids) {
             if id >= self.ngram.rows {
@@ -1492,16 +1502,16 @@ impl Qwen4ExpCheckpoint {
             }
             NgramStorage::Affine(table) => {
                 let mut ranges = Vec::new();
-                for base in table.bases() {
-                    for suffix in ["weight", "scales", "biases"] {
-                        let (shard, entry) = self.entry(&format!("{base}.{suffix}"))?;
-                        let start = self.shards[shard].data_start + entry.data_offsets[0] as u64;
-                        let end = self.shards[shard].data_start + entry.data_offsets[1] as u64;
-                        let file = self.files[shard]
-                            .try_clone()
-                            .map_err(|e| io(&self.shards[shard].path, e))?;
-                        ranges.push((file, start, end));
-                    }
+                for (shard, range) in table.ranges() {
+                    let header = &self.shards[shard];
+                    let file = self.files[shard]
+                        .try_clone()
+                        .map_err(|e| io(&header.path, e))?;
+                    ranges.push((
+                        file,
+                        header.data_start + range.start as u64,
+                        header.data_start + range.end as u64,
+                    ));
                 }
                 Ok(ranges)
             }

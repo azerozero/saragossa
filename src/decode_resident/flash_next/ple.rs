@@ -16,9 +16,9 @@ use super::kernels::FlashNextKernels;
 use super::{dispatch_1d, dispatch_groups, set_value};
 use crate::metal_backend::ops::linear::ProjectionRows;
 use crate::metal_backend::{
-    post_dispatch_barrier, write_step_buffer, MetalExecutor, MetalLinearWeightBuffers,
+    post_dispatch_barrier, write_step_buffer, MetalExecutor, MetalLinearWeightBuffers, SharedRows,
 };
-use crate::qwen4_exp::ngram::NgramContext;
+use crate::qwen4_exp::ngram::{flat_chunk_ids, NgramContext};
 use crate::{InferError, Result};
 
 /// GPU weights of the PLE.
@@ -156,12 +156,36 @@ pub(crate) fn stage_rows<O: Observer>(
     buffer: &BufferRef,
 ) -> Result<()> {
     if ckpt.has_affine_ngrams() {
-        write_step_buffer::<O, _>(buffer, &ckpt.ngram_rows(ids)?)
+        stage_affine::<O>(ckpt, ids, buffer)
     } else {
         let mut bytes = vec![0; ckpt.config.ple_dim];
         ckpt.ngram_rows_raw(ids, &mut bytes)?;
         write_step_buffer::<O, _>(buffer, &bytes)
     }
+}
+
+/// Write into the caller's slot directly, without a second expanded chunk.
+#[expect(unsafe_code, reason = "exclusive shared PLE input until commit")]
+fn stage_affine<O: Observer>(
+    ckpt: &crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint,
+    ids: &[u64],
+    buffer: &BufferRef,
+) -> Result<()> {
+    let len = ids
+        .len()
+        .checked_mul(ckpt.ngram_width())
+        .ok_or_else(|| InferError::Shape("PLE: affine input size overflow".into()))?;
+    // SAFETY: SharedRows checks bounds and f32 alignment. The initialized
+    // step or ping-pong slot is exclusively ours until commit. All Rayon
+    // writes to disjoint slices finish before the callback returns.
+    unsafe {
+        SharedRows::<f32>::with_mut_slice(buffer, 0, len, |out| {
+            ckpt.affine_ngram_rows_into(ids, out)
+        })??;
+    }
+    #[cfg(feature = "devtools")]
+    O::observe(|| crate::runtime_flags::pairwise::record_io(true, len * size_of::<f32>()));
+    Ok(())
 }
 
 /// Stages a whole chunk without per-row GPU copies. The caller owns this
@@ -171,19 +195,13 @@ pub(crate) fn stage_rows_batch<O: Observer>(
     ids: &[Vec<u64>],
     buffer: &BufferRef,
 ) -> Result<()> {
+    let heads = ckpt.config.ngram_heads();
     if ckpt.has_affine_ngrams() {
-        crate::metal_backend::write_f32_rows::<O>(
-            buffer,
-            ids.iter().map(|row| ckpt.ngram_rows(row)),
-            1,
-        )
+        stage_affine::<O>(ckpt, &flat_chunk_ids(ids, heads)?, buffer)
     } else {
-        let bytes = raw_chunk_bytes(
-            ids,
-            ckpt.config.ngram_heads(),
-            ckpt.config.ple_dim,
-            |flat, out| ckpt.ngram_rows_raw(flat, out),
-        )?;
+        let bytes = raw_chunk_bytes(ids, heads, ckpt.config.ple_dim, |flat, out| {
+            ckpt.ngram_rows_raw(flat, out)
+        })?;
         write_step_buffer::<O, _>(buffer, &bytes)
     }
 }
@@ -194,18 +212,7 @@ fn raw_chunk_bytes(
     ple_dim: usize,
     read: impl FnOnce(&[u64], &mut [u8]) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    // NOTE: A short row and a long row could pass the loader's total size
-    // check together and shift the boundary between two tokens.
-    let mut flat = Vec::with_capacity(ids.len() * heads);
-    for row in ids {
-        if row.len() != heads {
-            return Err(InferError::Shape(format!(
-                "PLE: {} n-gram heads, expected {heads}",
-                row.len()
-            )));
-        }
-        flat.extend_from_slice(row);
-    }
+    let flat = flat_chunk_ids(ids, heads)?;
     // The loader assigns each ID its own byte range before Rayon schedules
     // the reads, preserving token order and then head order within each token.
     let mut bytes = vec![0; ids.len() * ple_dim];

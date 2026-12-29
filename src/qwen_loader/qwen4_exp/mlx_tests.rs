@@ -38,7 +38,7 @@ fn code(row: usize, col: usize) -> usize {
     (row + col + col / 8) % 4
 }
 
-fn fixture() -> TestResult<(TempDir, TempDir)> {
+pub(super) fn fixture() -> TestResult<(TempDir, TempDir)> {
     let old = converted_fixture();
     let dir = old.path();
     let mlx = tempfile::tempdir()?;

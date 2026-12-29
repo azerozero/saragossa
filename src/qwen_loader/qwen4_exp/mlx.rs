@@ -2,18 +2,33 @@
 //! the shards, ordered by numeric index. Only the packed words, scales and
 //! biases of the requested rows leave the file.
 
+mod staging;
+#[cfg(all(test, feature = "devtools"))]
+mod staging_tests;
+
 use super::{
-    affine, cfg_err, usize_of, Expect, NgramStorage, NgramTable, Qwen4ExpCheckpoint,
+    affine, cfg_err, usize_of, AffineLayout, Expect, NgramStorage, NgramTable, Qwen4ExpCheckpoint,
     Qwen4ExpConfig, ShardTensorEntry, MAX_DIM, TRUNK,
 };
-use crate::Result;
+use crate::{InferError, Result};
 use safetensors::Dtype;
 use std::collections::HashMap;
+use std::ops::Range;
+
+/// Relative to the shard's data section. A triplet can span multiple files.
+struct RowSource {
+    shard: usize,
+    bytes: Range<usize>,
+    stride: usize,
+}
 
 struct Fragment {
     base: String,
     start: u64,
     end: u64,
+    bits: usize,
+    group_size: usize,
+    sources: [RowSource; 3],
 }
 
 pub(super) struct AffineNgrams {
@@ -26,6 +41,7 @@ impl AffineNgrams {
         config: &Qwen4ExpConfig,
         text: &serde_json::Value,
         index: &HashMap<String, (usize, ShardTensorEntry)>,
+        layout: &AffineLayout,
     ) -> Result<NgramTable> {
         let count = usize_of(text, "split_ngram_parts")?;
         let padding = usize_of(text, "make_ngram_vocab_size_divisible_by")? as u64;
@@ -51,10 +67,36 @@ impl AffineNgrams {
                 .checked_add(*rows as u64)
                 .filter(|end| *end > total)
                 .ok_or_else(|| cfg_err(format!("{base}: invalid row count")))?;
+            // The inventory checks these strides against each tensor's shape
+            // and dtype before the checkpoint can serve reads.
+            let (bits, group_size) = layout.quantization_of(&base);
+            let source = |(shard, tensor): &(usize, ShardTensorEntry), stride| {
+                let [start, end] = tensor.data_offsets;
+                RowSource {
+                    shard: *shard,
+                    bytes: start..end,
+                    stride,
+                }
+            };
+            let params = |suffix: &str| {
+                let name = format!("{base}.{suffix}");
+                index
+                    .get(&name)
+                    .map(|entry| source(entry, width / group_size * 2))
+                    .ok_or(InferError::MissingWeight(name))
+            };
+            let sources = [
+                source(entry, width * bits / 8),
+                params("scales")?,
+                params("biases")?,
+            ];
             parts.push(Fragment {
                 base,
                 start: total,
                 end,
+                bits,
+                group_size,
+                sources,
             });
             total = end;
         }
@@ -93,16 +135,22 @@ impl AffineNgrams {
     }
 
     /// Base names of the fragments, in table order.
+    #[cfg(test)]
     pub(super) fn bases(&self) -> impl Iterator<Item = &str> {
         self.parts.iter().map(|p| p.base.as_str())
     }
 
-    fn locate(&self, id: u64) -> Result<(&str, usize)> {
-        let part = self
-            .parts
+    pub(super) fn ranges(&self) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        self.parts
+            .iter()
+            .flat_map(|part| part.sources.iter())
+            .map(|source| (source.shard, source.bytes.clone()))
+    }
+
+    fn locate(&self, id: u64) -> Result<&Fragment> {
+        self.parts
             .get(self.parts.partition_point(|p| p.end <= id))
-            .ok_or_else(|| cfg_err(format!("n-gram row {id} outside the table")))?;
-        Ok((&part.base, (id - part.start) as usize))
+            .ok_or_else(|| InferError::Shape(format!("n-gram row {id} outside the table")))
     }
 }
 
@@ -173,29 +221,6 @@ impl Qwen4ExpCheckpoint {
     #[cfg(gpu_metal)]
     pub(crate) fn is_affine(&self, base: &str) -> Result<bool> {
         Ok(self.entry(&format!("{base}.weight"))?.1.dtype == Dtype::U32)
-    }
-
-    pub(crate) fn affine_ngram_rows(&self, ids: &[u64]) -> Result<Vec<f32>> {
-        let NgramStorage::Affine(table) = &self.ngram.storage else {
-            return Err(cfg_err("affine n-gram table expected"));
-        };
-        let mut out = Vec::with_capacity(
-            ids.len()
-                .checked_mul(self.ngram.width)
-                .ok_or_else(|| cfg_err("n-gram row count too large"))?,
-        );
-        for &id in ids {
-            let (base, row) = table.locate(id)?;
-            let decoded = self.affine_rows(base, None, row..row + 1)?;
-            // MLX dequantizes in the scales dtype (BF16), then multiplies
-            // by weight_scale in that same dtype.
-            out.extend(decoded.data().iter().map(|&x| {
-                crate::quantization::bf16_round(
-                    crate::quantization::bf16_round(x) * self.ngram.scale,
-                )
-            }));
-        }
-        Ok(out)
     }
 
     pub(crate) fn has_affine_ngrams(&self) -> bool {
