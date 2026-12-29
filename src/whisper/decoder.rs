@@ -29,6 +29,9 @@ const NO_SPEECH_TOKENS: [&str; 2] = ["<|nospeech|>", "<|nocaptions|>"];
 /// Receives each decoded piece of text.
 type DeltaSink<'a> = dyn FnMut(&str) -> Result<()> + 'a;
 
+#[cfg(all(test, gpu_metal))]
+#[path = "audio_ops.rs"]
+mod audio_ops;
 #[cfg(test)]
 #[path = "reference_goldens.rs"]
 mod reference_goldens;

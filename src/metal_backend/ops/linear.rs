@@ -1,6 +1,10 @@
 //! Row projections with an explicit f32 reduction order and decode-order bf16.
 
 use crate::metal_backend::observer::DispatchEncoder;
+#[cfg(any(feature = "stt", feature = "diar"))]
+pub(in crate::metal_backend) mod dense;
+#[cfg(feature = "tts")]
+pub(crate) mod predictor;
 mod prefill;
 pub(in crate::metal_backend) mod projection;
 

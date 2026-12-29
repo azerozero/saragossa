@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 mod assets;
+#[cfg(gpu_metal)]
+mod audio_ops;
 mod codec;
 #[cfg(gpu_metal)]
 mod fused;
@@ -116,7 +118,7 @@ fn clone_icl_rust_ids(rust: &TtsModel, text: &str) -> Result<Vec<i32>> {
 }
 
 fn local_tts_snapshot(env_var: &str, cache_name: &str) -> Option<PathBuf> {
-    if let Ok(path) = std::env::var(env_var) {
+    if let Some(path) = crate::runtime_flags::env_var_exact(env_var) {
         let path = PathBuf::from(path);
         if path.join("config.json").is_file()
             && path.join("speech_tokenizer/model.safetensors").is_file()

@@ -15,7 +15,7 @@ pub fn silu(x: &Tensor) -> Tensor {
     x.map(|v| v / (1.0 + (-v).exp()))
 }
 
-fn gelu_scalar(x: f32) -> f32 {
+pub(crate) fn gelu_scalar(x: f32) -> f32 {
     0.5 * x * (1.0 + erf_approx(x * std::f32::consts::FRAC_1_SQRT_2))
 }
 

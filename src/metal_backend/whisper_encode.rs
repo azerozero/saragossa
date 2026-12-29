@@ -6,8 +6,26 @@
 //! (in a SHARED command buffer, zero readback, for the resident path) and
 //! a standalone wrapper (commit+wait+readback, for the `==CPU` tests).
 
+use super::ops::linear::dense::DenseKernel;
 use super::*;
+use crate::runtime_flags::AudioOps;
 use std::ffi::c_void;
+
+#[cfg(all(test, feature = "stt"))]
+#[path = "whisper_ops_tests.rs"]
+mod tests;
+
+#[derive(Clone, Copy)]
+struct WhisperGemm {
+    na: bool,
+    shared: bool,
+}
+
+#[derive(Clone, Copy)]
+enum WhisperQmv {
+    Attention(u64),
+    Ffn,
+}
 
 impl MetalExecutor {
     /// True if the resident Whisper encoder routes its projections through the bf16
@@ -559,6 +577,11 @@ impl MetalExecutor {
                     && l.fc1.weight_na.is_some()
                     && l.fc2.weight_na.is_some()
             });
+        let shared = AudioOps::resolve().whisper;
+        // NOTE: Diarization borrows the encoder with its own rotary and QKV policy.
+        #[cfg(feature = "diar")]
+        let shared = shared && enc.rope_theta.is_none();
+        let gemm = WhisperGemm { na, shared };
         let normed_bf16 = self.new_bf16_buffer(nd, "we_normed_bf16")?;
         let ctx_bf16 = self.new_bf16_buffer(nd, "we_ctx_bf16")?;
         let g_bf16 = self.new_bf16_buffer(nf, "we_g_bf16")?;
@@ -634,7 +657,7 @@ impl MetalExecutor {
                     for (proj, out) in [(&layer.q, &q), (&layer.k, &k), (&layer.v, &v)] {
                         self.encode_proj_gemm(
                             encoder,
-                            na,
+                            gemm,
                             &normed,
                             &normed_bf16,
                             proj,
@@ -658,7 +681,9 @@ impl MetalExecutor {
             if na {
                 self.encode_f32_to_bf16(encoder, &ctx, &ctx_bf16, nd)?;
             }
-            self.encode_proj_gemm(encoder, na, &ctx, &ctx_bf16, &layer.o, &proj, seq, dim, dim)?;
+            self.encode_proj_gemm(
+                encoder, gemm, &ctx, &ctx_bf16, &layer.o, &proj, seq, dim, dim,
+            )?;
             self.encode_proj_bias(encoder, &proj, layer.o.bias.as_ref(), seq, dim)?;
             // h += attn ; normed = final_ln(h).
             if na {
@@ -692,7 +717,7 @@ impl MetalExecutor {
             // FFN : fc1 → gelu → fc2.
             self.encode_proj_gemm(
                 encoder,
-                na,
+                gemm,
                 &normed,
                 &normed_bf16,
                 &layer.fc1,
@@ -707,7 +732,7 @@ impl MetalExecutor {
             } else {
                 self.encode_gelu(encoder, &f1, &g, nf)?;
             }
-            self.encode_proj_gemm(encoder, na, &g, &g_bf16, &layer.fc2, &proj, seq, dim, ffn)?;
+            self.encode_proj_gemm(encoder, gemm, &g, &g_bf16, &layer.fc2, &proj, seq, dim, ffn)?;
             self.encode_proj_bias(encoder, &proj, layer.fc2.bias.as_ref(), seq, dim)?;
             // h += ff; normed = norm of the next layer (or the final encoder LayerNorm).
             let next = if i + 1 < enc.layers.len() {
@@ -833,7 +858,7 @@ impl MetalExecutor {
     fn encode_proj_gemm(
         &self,
         encoder: &ComputeCommandEncoderRef,
-        na: bool,
+        gemm: WhisperGemm,
         lhs_f32: &BufferRef,
         lhs_bf16: &BufferRef,
         proj: &WhisperResidentProj,
@@ -842,15 +867,74 @@ impl MetalExecutor {
         n: usize,
         k: usize,
     ) -> Result<()> {
-        if na {
+        if gemm.shared {
+            let kernel = DenseKernel::gemm(gemm.na);
+            let (lhs, rhs) = if kernel == DenseKernel::GemmNa {
+                (
+                    lhs_bf16,
+                    proj.weight_na.as_ref().ok_or_else(|| {
+                        InferError::Config("NA encoder: weight_na missing".into())
+                    })?,
+                )
+            } else {
+                (lhs_f32, proj.f32_weight()?)
+            };
+            #[cfg(test)]
+            ops::shadow::visit(if gemm.na { "gemm_na" } else { "gemm_f32" });
+            return kernel.encode(
+                self,
+                encoder,
+                LinearLayout::rhs_t(m, k, n),
+                lhs,
+                rhs,
+                out,
+                0,
+            );
+        }
+        if gemm.na {
+            #[cfg(test)]
+            ops::shadow::visit("gemm_na");
             let wna = proj
                 .weight_na
                 .as_ref()
                 .ok_or_else(|| InferError::Config("NA encoder: weight_na missing".to_string()))?;
             self.encode_na_gemm(encoder, lhs_bf16, wna, out, m, n, k)
         } else {
+            #[cfg(test)]
+            ops::shadow::visit("gemm_f32");
             self.encode_dense_gemm(encoder, lhs_f32, proj.f32_weight()?, out, m, n, k)
         }
+    }
+
+    fn encode_whisper_qmv(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        lhs: &BufferRef,
+        proj: &WhisperResidentProj,
+        out: &BufferRef,
+        layout: LinearLayout,
+        site: WhisperQmv,
+    ) -> Result<()> {
+        let (bf16, offset) = match site {
+            WhisperQmv::Attention(offset) => (super::whisper_decode_attn_bf16_enabled(), offset),
+            WhisperQmv::Ffn => (super::whisper_decode_bf16_qmv_enabled(), 0),
+        };
+        let kernel = DenseKernel::qmv(bf16, proj.weight_bf16.is_some());
+        let rhs = if kernel == DenseKernel::QmvBf16 {
+            proj.weight_bf16
+                .as_ref()
+                .ok_or_else(|| InferError::Config("missing bf16 row weight".into()))?
+        } else {
+            proj.f32_weight()?
+        };
+        #[cfg(test)]
+        ops::shadow::visit(match (site, kernel) {
+            (WhisperQmv::Ffn, DenseKernel::QmvBf16) => "ffn_bf16",
+            (WhisperQmv::Ffn, _) => "ffn_f32",
+            (_, DenseKernel::QmvBf16) => "attn_bf16",
+            _ => "attn_f32",
+        });
+        kernel.encode(self, encoder, layout, lhs, rhs, out, offset)
     }
 
     fn encode_decode_ffn_qmv(
@@ -862,8 +946,20 @@ impl MetalExecutor {
         out_dim: usize,
         in_dim: usize,
     ) -> Result<()> {
+        if AudioOps::resolve().whisper {
+            return self.encode_whisper_qmv(
+                encoder,
+                lhs,
+                proj,
+                out,
+                LinearLayout::rhs_t(1, in_dim, out_dim),
+                WhisperQmv::Ffn,
+            );
+        }
         if super::whisper_decode_bf16_qmv_enabled() {
             if let Some(weight_bf16) = proj.weight_bf16.as_ref() {
+                #[cfg(test)]
+                ops::shadow::visit("ffn_bf16");
                 return self.encode_dense_qmv_rhs_bf16(
                     encoder,
                     lhs,
@@ -875,6 +971,8 @@ impl MetalExecutor {
                 );
             }
         }
+        #[cfg(test)]
+        ops::shadow::visit("ffn_f32");
         self.encode_dense_qmv(encoder, lhs, proj.f32_weight()?, out, 0, 1, out_dim, in_dim)
     }
 
@@ -892,8 +990,20 @@ impl MetalExecutor {
         out_dim: usize,
         in_dim: usize,
     ) -> Result<()> {
+        if AudioOps::resolve().whisper {
+            return self.encode_whisper_qmv(
+                encoder,
+                lhs,
+                proj,
+                out,
+                LinearLayout::rhs_t(1, in_dim, out_dim),
+                WhisperQmv::Attention(out_offset),
+            );
+        }
         if super::whisper_decode_attn_bf16_enabled() {
             if let Some(weight_bf16) = proj.weight_bf16.as_ref() {
+                #[cfg(test)]
+                ops::shadow::visit("attn_bf16");
                 return self.encode_dense_qmv_rhs_bf16_at(
                     encoder,
                     lhs,
@@ -906,6 +1016,8 @@ impl MetalExecutor {
                 );
             }
         }
+        #[cfg(test)]
+        ops::shadow::visit("attn_f32");
         self.encode_dense_qmv(
             encoder,
             lhs,
@@ -1059,6 +1171,8 @@ impl MetalExecutor {
                 head_dim,
                 kv.cross_len,
             )?;
+            #[cfg(test)]
+            ops::shadow::save(self, encoder, &[("cross_context", &ctx, dim)])?;
             self.encode_decode_attn_qmv(encoder, &ctx, &layer.cross_o, &proj, 0, dim, dim)?;
             self.encode_proj_bias(encoder, &proj, layer.cross_o.bias.as_ref(), 1, dim)?;
             // h += cross ; normed = final_ln(h).
@@ -1192,6 +1306,10 @@ impl MetalExecutor {
             && dec.layers.iter().all(|layer| {
                 layer.cross_k.weight_na.is_some() && layer.cross_v.weight_na.is_some()
             });
+        let gemm = WhisperGemm {
+            na,
+            shared: AudioOps::resolve().whisper,
+        };
         let audio_bf16 = self.new_bf16_buffer(kv_len, "wd_audio_bf16")?;
 
         let command_buffer = self.queue.new_command_buffer();
@@ -1203,7 +1321,7 @@ impl MetalExecutor {
         for (index, layer) in dec.layers.iter().enumerate() {
             self.encode_proj_gemm(
                 encoder,
-                na,
+                gemm,
                 audio,
                 &audio_bf16,
                 &layer.cross_k,
@@ -1221,7 +1339,7 @@ impl MetalExecutor {
             )?;
             self.encode_proj_gemm(
                 encoder,
-                na,
+                gemm,
                 audio,
                 &audio_bf16,
                 &layer.cross_v,

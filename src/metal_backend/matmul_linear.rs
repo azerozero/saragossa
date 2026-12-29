@@ -333,7 +333,7 @@ impl MetalExecutor {
         })
     }
 
-    fn linear_weight_span_fits(&self, weight: &MetalLinearWeightBuffers) -> bool {
+    pub(super) fn linear_weight_span_fits(&self, weight: &MetalLinearWeightBuffers) -> bool {
         let input = self.linear_weight_in_dim(weight);
         let output = self.linear_weight_out_dim(weight);
         let fits = |buffer: &BufferRef, offset: u64, elements: usize, bytes: usize| {

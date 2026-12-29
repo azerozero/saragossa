@@ -1,5 +1,6 @@
 //! Qwen3-TTS f32 codec decoder for the saragossa TTS pipeline.
 
+use crate::tts::audio_math::AudioMath;
 use crate::tts::{SafetensorPayload, TtsCodecConfig, TtsDecoderConfig};
 use crate::{rms_norm, InferError, Result, Tensor};
 use rayon::prelude::*;
@@ -38,6 +39,37 @@ pub(crate) struct TtsCodecStreamState {
 }
 
 impl TtsCodecStreamState {
+    #[cfg(all(test, gpu_metal))]
+    pub(crate) fn capture_audio_state(&self) -> Result<()> {
+        use crate::metal_backend::ops::shadow::{self, audio};
+        shadow::terminal(
+            "stream_state",
+            vec![
+                self.generated_frames as u32,
+                self.hidden_time as u32,
+                self.emitted_samples as u32,
+            ],
+        );
+        let save = |name, data: &Option<Nlc>| {
+            if let Some(x) = data {
+                audio::floats(name, &x.data);
+            }
+        };
+        save("pre_conv", &self.prefix.pre_conv.context);
+        for layer in &self.prefix.transformer.layers {
+            save("stream_k", &layer.k);
+            save("stream_v", &layer.v);
+        }
+        for layer in &self.prefix.upsample {
+            save("transpose", &layer.transpose.context);
+            save("convnext", &layer.convnext.context);
+        }
+        self.gpu
+            .as_ref()
+            .ok_or_else(|| InferError::Metal("missing stream".into()))?
+            .capture_audio_state()
+    }
+
     /// The CPU fallback re-decodes the whole prefix despite the name of this state.
     pub(crate) fn is_incremental(&self) -> bool {
         #[cfg(gpu_metal)]
@@ -713,6 +745,7 @@ impl TtsCodec {
         let q = rope_heads(&q, n_heads, head_dim, self.cfg.rope_theta)?;
         let k = rope_heads(&k, n_kv, head_dim, self.cfg.rope_theta)?;
         let scale = (head_dim as f32).powf(-0.5);
+        let math = AudioMath::resolve("shared_codec_softmax");
         let mut out = Nlc::zeros(x.time, n_heads * head_dim);
         let kv_repeat = n_heads / n_kv;
 
@@ -728,7 +761,7 @@ impl TtsCodec {
                     }
                     *score = dot * scale;
                 }
-                softmax_in_place(&mut scores);
+                math.softmax(&mut scores);
                 for dim in 0..head_dim {
                     let mut acc = 0.0_f32;
                     for (key_time, score) in scores.iter().copied().enumerate() {
@@ -772,6 +805,7 @@ impl TtsCodec {
             .as_ref()
             .ok_or_else(|| InferError::Dimension("codec V cache empty".to_string()))?;
         let scale = (head_dim as f32).powf(-0.5);
+        let math = AudioMath::resolve("shared_codec_softmax");
         let mut out = Nlc::zeros(x.time, n_heads * head_dim);
         let kv_repeat = n_heads / n_kv;
 
@@ -788,7 +822,7 @@ impl TtsCodec {
                     }
                     *score = dot * scale;
                 }
-                softmax_in_place(&mut scores);
+                math.softmax(&mut scores);
                 for dim in 0..head_dim {
                     let mut acc = 0.0_f32;
                     for (key_time, score) in scores.iter().copied().enumerate() {
@@ -816,9 +850,10 @@ impl TtsCodec {
             &format!("{prefix}.norm.bias"),
             1.0e-6,
         )?;
+        let math = AudioMath::resolve("shared_codec_gelu");
         let h = self
             .linear(&h, &format!("{prefix}.pwconv1"))?
-            .map(gelu_scalar);
+            .map(|x| math.gelu(x));
         let h = self.linear(&h, &format!("{prefix}.pwconv2"))?;
         let h = self.mul_channel(&h, &format!("{prefix}.gamma"))?;
         residual.add(&h)
@@ -846,9 +881,10 @@ impl TtsCodec {
             &format!("{prefix}.norm.bias"),
             1.0e-6,
         )?;
+        let math = AudioMath::resolve("shared_codec_gelu");
         let h = self
             .linear(&h, &format!("{prefix}.pwconv1"))?
-            .map(gelu_scalar);
+            .map(|x| math.gelu(x));
         let h = self.linear(&h, &format!("{prefix}.pwconv2"))?;
         let h = self.mul_channel(&h, &format!("{prefix}.gamma"))?;
         residual.add(&h)
@@ -883,6 +919,7 @@ impl TtsCodec {
     }
 
     fn linear(&self, x: &Nlc, prefix: &str) -> Result<Nlc> {
+        let math = AudioMath::resolve("shared_codec_dot");
         let weight = self.weight(&format!("{prefix}.weight"))?;
         let (out_dim, in_dim) = matrix_shape(weight)?;
         if x.channels != in_dim {
@@ -904,7 +941,7 @@ impl TtsCodec {
                 let row = &xdata[time * in_dim..time * in_dim + in_dim];
                 for out_ch in 0..out_dim {
                     let w = &wdata[out_ch * in_dim..out_ch * in_dim + in_dim];
-                    let mut acc = dot(row, w);
+                    let mut acc = math.dot(row, w);
                     if let Some(b) = bias {
                         acc += b[out_ch];
                     }
@@ -915,6 +952,7 @@ impl TtsCodec {
     }
 
     fn conv1x1(&self, x: &Nlc, weight_key: &str) -> Result<Nlc> {
+        let math = AudioMath::resolve("shared_codec_dot");
         let weight = self.weight(weight_key)?;
         match weight.shape() {
             [out_dim, in_dim, 1] => {
@@ -935,7 +973,7 @@ impl TtsCodec {
                         let row = &xdata[time * in_dim..time * in_dim + in_dim];
                         for (out_ch, slot) in out_row.iter_mut().enumerate() {
                             let start = out_ch * in_dim;
-                            *slot = dot(row, &wdata[start..start + in_dim]);
+                            *slot = math.dot(row, &wdata[start..start + in_dim]);
                         }
                     });
                 Nlc::new(x.time, out_dim, out)
@@ -1715,49 +1753,12 @@ fn rope_heads_at(
     Ok(out)
 }
 
-fn softmax_in_place(values: &mut [f32]) {
-    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0_f32;
-    for value in values.iter_mut() {
-        *value = (*value - max).exp();
-        sum += *value;
-    }
-    if sum > 0.0 {
-        for value in values.iter_mut() {
-            *value /= sum;
-        }
-    }
-}
-
-fn dot(left: &[f32], right: &[f32]) -> f32 {
-    left.iter()
-        .zip(right.iter())
-        .map(|(left, right)| left * right)
-        .sum()
-}
-
 fn usize_from_i32(value: i32, what: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| InferError::Config(format!("{what} is negative: {value}")))
 }
 
 fn silu_scalar(value: f32) -> f32 {
     value / (1.0 + (-value).exp())
-}
-
-fn gelu_scalar(value: f32) -> f32 {
-    0.5 * value * (1.0 + erf_approx(value * std::f32::consts::FRAC_1_SQRT_2))
-}
-
-fn erf_approx(x: f32) -> f32 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let y = 1.0
-        - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_8) * t - 0.284_496_72) * t
-            + 0.254_829_6)
-            * t
-            * (-x * x).exp();
-    sign * y
 }
 
 #[cfg(test)]

@@ -17,6 +17,18 @@ mod micro;
 mod moe_decode_fast;
 mod moe_segments;
 mod qwen_ops;
+
+#[cfg(feature = "tts")]
+pub(crate) fn audio_u6(
+    ex: &MetalExecutor,
+    rows: usize,
+    offset: usize,
+) -> Result<MetalLinearWeightBuffers> {
+    let source = test_affine_varied_u6(rows, 512)?;
+    let view = offset_weight(ex, &source, [offset, offset * 2, offset * 3], 0x7fff)?;
+    ex.resolve_linear_weight_buffers(&LinearWeight::AffineQuantized(view), "audio_u6")
+}
+
 mod sibling_arithmetic;
 
 pub(crate) fn folded_weights(ex: &MetalExecutor) -> Result<MetalMoeSharedWeights> {

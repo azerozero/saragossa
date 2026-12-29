@@ -1,6 +1,8 @@
 //! Test-only ordered snapshots. Scratch is overwritten within a single
 //! submission, so retain raw copies until the caller has waited for it.
 
+#[cfg(any(feature = "stt", feature = "tts"))]
+pub(crate) mod audio;
 pub(crate) mod gemma;
 
 use crate::metal_backend::{post_dispatch_barrier, read_u32_buffer, MetalExecutor};

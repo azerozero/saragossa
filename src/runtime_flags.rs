@@ -3784,6 +3784,71 @@ fn gemma_ops_are_independent_and_off_by_default() {
     );
 }
 
+/// Independent migration switches for the three audio consumers.
+#[cfg(any(
+    feature = "tts",
+    all(gpu_metal, any(feature = "stt", feature = "diar"))
+))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AudioOps {
+    pub(crate) whisper: bool,
+    pub(crate) predictor: bool,
+    pub(crate) cpu: bool,
+}
+
+#[cfg(any(
+    feature = "tts",
+    all(gpu_metal, any(feature = "stt", feature = "diar"))
+))]
+impl AudioOps {
+    fn read(enabled: impl Fn(&str) -> bool) -> Self {
+        Self {
+            whisper: enabled("SARAGOSSA_OPS_WHISPER_LINEAR"),
+            predictor: enabled("SARAGOSSA_OPS_TTS_PREDICTOR"),
+            cpu: enabled("SARAGOSSA_OPS_AUDIO_CPU"),
+        }
+    }
+
+    pub(crate) fn resolve() -> Self {
+        #[cfg(all(test, gpu_metal, any(feature = "stt", feature = "tts")))]
+        if let Some(ops) = AUDIO_OVERRIDE.with(Cell::get) {
+            return ops;
+        }
+        static OPS: OnceLock<AudioOps> = OnceLock::new();
+        *OPS.get_or_init(|| Self::read(|key| env_flag(key, false)))
+    }
+}
+
+#[cfg(all(test, gpu_metal, any(feature = "stt", feature = "tts")))]
+thread_local! {
+    static AUDIO_OVERRIDE: Cell<Option<AudioOps>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, gpu_metal, any(feature = "stt", feature = "tts")))]
+pub(crate) fn with_audio_ops<T>(ops: AudioOps, run: impl FnOnce() -> T) -> T {
+    with_test_override(&AUDIO_OVERRIDE, ops, run)
+}
+
+#[cfg(any(feature = "tts", all(gpu_metal, feature = "stt")))]
+#[test]
+fn audio_ops_are_independent_and_off_by_default() {
+    assert_eq!(AudioOps::read(|_| false), AudioOps::default());
+    for (i, key) in ["WHISPER_LINEAR", "TTS_PREDICTOR", "AUDIO_CPU"]
+        .iter()
+        .enumerate()
+    {
+        let ops = AudioOps::read(|k| k == format!("SARAGOSSA_OPS_{key}"));
+        assert_eq!(
+            [ops.whisper, ops.predictor, ops.cpu],
+            [i == 0, i == 1, i == 2]
+        );
+    }
+    assert_eq!(
+        AudioOps::read(|k| k.contains("GEMMA") || k.contains("QWEN")),
+        AudioOps::default()
+    );
+}
+
 /// Olala migration switches. Resolve once per process, with isolated
 /// thread-local overrides for comparisons of two sessions in the same test.
 #[cfg(gpu_metal)]

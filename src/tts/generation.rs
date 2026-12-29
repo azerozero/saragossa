@@ -192,6 +192,17 @@ impl TtsModel {
                 &mut profile,
             )?;
 
+            #[cfg(all(test, gpu_metal))]
+            if crate::metal_backend::ops::shadow::active() {
+                use crate::metal_backend::ops::shadow::{self, audio};
+                audio::floats("talker_logits", logits.as_row()?);
+                let state = sampler.state();
+                shadow::terminal("rng_after", vec![state as u32, (state >> 32) as u32]);
+                assert_eq!(
+                    state,
+                    crate::sampling::rng_state_for_draw(params.seed, (step + 1) * n_groups)
+                );
+            }
             let next_input = profile.time(Phase::InputEmbed, || {
                 self.next_talker_input(&prepared, &mut trailing_idx, &codes_frame)
             })?;

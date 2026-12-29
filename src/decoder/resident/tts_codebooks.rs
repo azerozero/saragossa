@@ -345,44 +345,71 @@ impl CausalDecoder {
                 1 => first.tensor().buffer(),
                 _ => embed.tensor().buffer(),
             };
-            // `bias + qmv` of the residual qmv equals `qmv` bit-exactly, then `+= bias`.
-            let biased = match &weights.projection_bias {
-                Some(bias) if merged => metal.encode_qmv_u6_residual_buffers(
-                    encoder,
-                    input,
-                    &weights.projection,
-                    bias,
-                    arena.hidden_a.buffer(),
-                    weights.talker_hidden,
-                    hidden,
-                )?,
-                _ => false,
-            };
-            if !biased {
-                let projected = metal.encode_matmul_weight_buffers(
-                    encoder,
-                    input,
-                    1,
-                    weights.talker_hidden,
-                    &weights.projection,
-                    arena.hidden_a.buffer(),
-                    false,
-                )?;
-                if projected != hidden {
-                    return Err(InferError::Dimension(format!(
-                        "code predictor projection yields {projected}, expected {hidden}"
-                    )));
+            let _fused_bias = if metal.tts_predictor_ops {
+                crate::metal_backend::ops::linear::predictor::PredictorInput {
+                    weight: &weights.projection,
+                    bias: weights.projection_bias.as_deref(),
+                    dims: [weights.talker_hidden, hidden],
+                    merged,
                 }
-                if let Some(bias) = &weights.projection_bias {
-                    metal.encode_add_row_bias(
+                .encode(metal, encoder, input, arena.hidden_a.buffer())?
+            } else {
+                // `bias + qmv` of the residual qmv equals `qmv` bit-exactly, then `+= bias`.
+                let biased = match &weights.projection_bias {
+                    Some(bias) if merged => metal.encode_qmv_u6_residual_buffers(
                         encoder,
-                        arena.hidden_a.buffer(),
-                        0,
+                        input,
+                        &weights.projection,
                         bias,
-                        1,
+                        arena.hidden_a.buffer(),
+                        weights.talker_hidden,
                         hidden,
+                    )?,
+                    _ => false,
+                };
+                if !biased {
+                    let projected = metal.encode_matmul_weight_buffers(
+                        encoder,
+                        input,
+                        1,
+                        weights.talker_hidden,
+                        &weights.projection,
+                        arena.hidden_a.buffer(),
+                        false,
                     )?;
+                    if projected != hidden {
+                        return Err(InferError::Dimension(format!(
+                            "code predictor projection yields {projected}, expected {hidden}"
+                        )));
+                    }
+                    if let Some(bias) = &weights.projection_bias {
+                        metal.encode_add_row_bias(
+                            encoder,
+                            arena.hidden_a.buffer(),
+                            0,
+                            bias,
+                            1,
+                            hidden,
+                        )?;
+                    }
                 }
+                biased
+            };
+            #[cfg(test)]
+            {
+                use crate::metal_backend::ops::shadow;
+                shadow::visit(if _fused_bias {
+                    "bias_fused"
+                } else if weights.projection_bias.is_some() {
+                    "bias_separate"
+                } else {
+                    "unbiased"
+                });
+                shadow::save(
+                    metal,
+                    encoder,
+                    &[("projected", arena.hidden_a.buffer(), hidden)],
+                )?;
             }
             let position = *cache_position;
             let mut current = &arena.hidden_a;
@@ -406,6 +433,12 @@ impl CausalDecoder {
                     )?,
                     None => false,
                 };
+                #[cfg(test)]
+                crate::metal_backend::ops::shadow::visit(if fused {
+                    "cp_fused"
+                } else {
+                    "cp_general"
+                });
                 if !fused {
                     self.encode_resident_full_layer(
                         metal,
@@ -437,13 +470,29 @@ impl CausalDecoder {
                 hidden,
                 eps,
             )?;
-            metal.encode_lm_head_logits_readback_buffers(
-                encoder,
-                final_normed.tensor().buffer(),
-                &weights.heads[head],
-                hidden,
-                logits[head].tensor().buffer(),
-            )?;
+            if metal.tts_predictor_ops {
+                // NOTE: Resolution checked each biasless head against the same
+                // vocabulary. Keep the resident selector and the original
+                // readback lease, immediately before this head's single draw.
+                crate::metal_backend::ops::linear::predictor::single(
+                    metal,
+                    encoder,
+                    final_normed.tensor().buffer(),
+                    &weights.heads[head],
+                    logits[head].tensor().buffer(),
+                    hidden,
+                )?;
+                #[cfg(test)]
+                crate::metal_backend::ops::shadow::visit_rows("shared_head", 1);
+            } else {
+                metal.encode_lm_head_logits_readback_buffers(
+                    encoder,
+                    final_normed.tensor().buffer(),
+                    &weights.heads[head],
+                    hidden,
+                    logits[head].tensor().buffer(),
+                )?;
+            }
             arena.state.encode_tts_codebook_sample(
                 encoder,
                 logits[head].tensor().buffer(),
@@ -502,6 +551,21 @@ impl CausalDecoder {
                 })
             }
         };
+        #[cfg(test)]
+        if crate::metal_backend::ops::shadow::active() {
+            use crate::metal_backend::ops::shadow::{self, audio};
+            shadow::terminal("rng", vec![rng_state as u32, (rng_state >> 32) as u32]);
+            for (index, layer) in layers.iter().enumerate() {
+                let kv = layer
+                    .full
+                    .as_ref()
+                    .ok_or_else(|| InferError::Metal("missing predictor KV".into()))?;
+                assert_eq!(kv.len(), heads + 1);
+                let (k, v) = kv.read_rows(0, heads + 1)?;
+                audio::floats(&format!("cp_k {index}"), &k);
+                audio::floats(&format!("cp_v {index}"), &v);
+            }
+        }
         Ok(Some((codes, trace)))
     }
     /// Layer `index` through [`DecodeResidentState::encode_tts_cp_layer`] with the

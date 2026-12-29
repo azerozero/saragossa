@@ -1,3 +1,6 @@
+#[cfg(feature = "tts")]
+#[path = "tts_ops_tests.rs"]
+mod audio;
 use super::utils::write_f32_at;
 use super::*;
 use crate::metal_backend::ops::shadow::{self, gemma};

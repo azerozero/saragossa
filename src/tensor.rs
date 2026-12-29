@@ -328,7 +328,7 @@ fn should_parallelize_matmul(outputs: usize, inner: usize) -> bool {
     outputs >= PARALLEL_MATMUL_OUTPUT_THRESHOLD && inner >= PARALLEL_MATMUL_INNER_THRESHOLD
 }
 
-fn dot(left: &[f32], right: &[f32]) -> f32 {
+pub(crate) fn dot(left: &[f32], right: &[f32]) -> f32 {
     left.iter()
         .zip(right.iter())
         .map(|(left, right)| left * right)

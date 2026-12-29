@@ -80,6 +80,8 @@ const SITES: &[(&str, &[&str])] = &[
         "src/metal_backend/tests/sibling_arithmetic.rs",
         &[GLOBAL; 2],
     ),
+    // NOTE: the probe only proves metal_tensor is absent; the fallback GEMM is exact.
+    ("src/metal_backend/whisper_ops_tests.rs", &[GLOBAL, PRECISE]),
     ("src/tts_codec_gpu.rs", &[GLOBAL]),
     ("src/tts_codec_gpu/prefix.rs", &[PRECISE]),
 ];
