@@ -27,13 +27,18 @@ pub(crate) fn rms_norm_row(xs: &[f32], out: &mut [f32], weight: &[f32], eps: f32
     }
 }
 
-/// The caller checks the head layout. One gain vector broadcasts to all heads.
+/// One gain vector broadcasts to all heads. The caller checks the head count.
 pub(crate) fn rms_norm_heads(
     x: &Tensor,
     head_dim: usize,
     weight: Option<&Tensor>,
     eps: f32,
 ) -> Result<Tensor> {
+    if head_dim == 0 {
+        return Err(InferError::Dimension(
+            "RMSNorm head_dim must be positive".into(),
+        ));
+    }
     let gain = weight
         .map(|w| norm_vector(w, head_dim, "RMSNorm head weight"))
         .transpose()?;
@@ -77,6 +82,16 @@ pub(crate) fn rms_norm_1p(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rms_norm_heads_rejects_zero_head_dim() -> Result<()> {
+        let x = Tensor::from_vec([1, 2], vec![1., 2.])?;
+        assert!(matches!(
+            rms_norm_heads(&x, 0, None, 1e-5),
+            Err(InferError::Dimension(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn odd_heads_keep_unit_direct_and_offset_gains_distinct() -> Result<()> {
