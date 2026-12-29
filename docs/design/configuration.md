@@ -306,6 +306,13 @@ measured a median TTFT speedup over grouped MoE of 1.0586× at 4k and
 preserved the bits of the earlier two-pass BM32 implementation, which
 measured 1.043× and 1.042× in separate runs.
 
+`SARAGOSSA_QWEN4_HC_UP_MIX=1` fuses the hyper-connection up projection
+and stream mix during eligible FAST prefill. It is off by default. The
+result is bit-identical to the separate operations. On Qwen4 35B, the
+permuted weights add about 170 MiB of resident memory when all sites
+qualify. Unsupported sites and chunks shorter than 32 rows keep the
+separate operations.
+
 ### Flash-Next decode scheduling
 
 The `exact` preset disables both encode-ahead and three-dispatch MoE decode.
