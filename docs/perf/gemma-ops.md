@@ -96,6 +96,13 @@ the MLX bf16 baseline against the same MLX f32 reference.
 | Per-op | 126/128 | 127/128 | 0.299575 |
 
 These measurements predate [the long fallback change in #608](gemma4-prefill.md#long-windowed-fallback).
+
+After rebasing onto #608, the targeted `long` rerun (HEAD `196585d8`)
+passed 87/87, including resident 4100-token quality for `before` and
+`ops`: **127/128 top-1** (same as MLX bf16), mean KL 0.000848 (0.280211×
+the MLX bf16 baseline, previously 0.311635×). The #608 long fallback
+closes the 4100-token top-1 gap on the resident path. The per-op 4100
+path was not re-measured.
 The synthetic 2049- and 4100-row cases exercise both changed kernels.
 For single-block Gemma 4 prefill at 2049–4100 tokens, only the sliding
 layers use a changed kernel. The global d512 kernel is unchanged.
