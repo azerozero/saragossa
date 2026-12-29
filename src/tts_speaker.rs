@@ -469,9 +469,10 @@ impl Ncl {
 
     fn softmax_time(&self) -> Self {
         let mut out = self.clone();
+        let math = AudioMath::resolve("shared_speaker_softmax");
         out.data
             .par_chunks_mut(self.time)
-            .for_each(AudioMath::resolve("shared_speaker_softmax").softmax);
+            .for_each(|row| math.softmax(row));
         out
     }
 

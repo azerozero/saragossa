@@ -46,7 +46,7 @@ fn naive_nearest_by_squared_distance(
 
 /// Check both arithmetic paths against the same distance and tie oracles.
 fn nearest_code_both(row: &[f32], embed: &Tensor, bins: usize, dim: usize, c2: &[f32]) -> usize {
-    let pick = |shared| nearest_code(row, embed, bins, dim, c2, AudioMath::select(shared).dot);
+    let pick = |shared| nearest_code(row, embed, bins, dim, c2, AudioMath::select(shared));
     let original = pick(false);
     assert_eq!(pick(true), original);
     original

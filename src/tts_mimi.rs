@@ -233,9 +233,10 @@ impl TtsMimiEncoder {
                 &format!("{p}.post_attention_layernorm.bias"),
                 1.0e-5,
             )?;
+            let math = AudioMath::resolve("shared_mimi_gelu");
             let ff = self
                 .linear(&n2, &format!("{p}.mlp.fc1"))?
-                .map(AudioMath::resolve("shared_mimi_gelu").gelu);
+                .map(|x| math.gelu(x));
             let ff = self.linear(&ff, &format!("{p}.mlp.fc2"))?;
             let ff = self.mul_channel(&ff, &format!("{p}.mlp_layer_scale.scale"))?;
             h = residual.add(&ff)?;
@@ -266,7 +267,7 @@ impl TtsMimiEncoder {
         )?;
         let v = self.linear(x, &format!("{prefix}.v_proj"))?;
         let scale = (head_dim as f32).powf(-0.5);
-        let softmax_in_place = AudioMath::resolve("shared_mimi_softmax").softmax;
+        let math = AudioMath::resolve("shared_mimi_softmax");
         let mut out = Nlc::zeros(x.time, n_heads * head_dim);
 
         for time in 0..x.time {
@@ -280,7 +281,7 @@ impl TtsMimiEncoder {
                     }
                     *score = acc * scale;
                 }
-                softmax_in_place(&mut scores);
+                math.softmax(&mut scores);
                 for dim in 0..head_dim {
                     let mut acc = 0.0_f32;
                     for (key_time, score) in scores.iter().copied().enumerate() {
@@ -331,11 +332,11 @@ impl TtsMimiEncoder {
                 )));
             }
             let c2 = codebook_half_norms(emb, bins, dim);
-            let dot = AudioMath::resolve("shared_mimi_rvq").dot;
+            let math = AudioMath::resolve("shared_mimi_rvq");
             let indices = residual
                 .data
                 .par_chunks(dim)
-                .map(|row| nearest_code(row, emb, bins, dim, &c2, dot))
+                .map(|row| nearest_code(row, emb, bins, dim, &c2, math))
                 .collect::<Vec<_>>();
             let mut next = residual.data.clone();
             for (time, idx) in indices.iter().copied().enumerate() {
@@ -427,7 +428,7 @@ impl TtsMimiEncoder {
     }
 
     fn linear(&self, x: &Nlc, prefix: &str) -> Result<Nlc> {
-        let dot = AudioMath::resolve("shared_mimi_dot").dot;
+        let math = AudioMath::resolve("shared_mimi_dot");
         let weight = self.weight(&format!("{prefix}.weight"))?;
         let (out_dim, in_dim) = matrix_shape(weight)?;
         if x.channels != in_dim {
@@ -443,7 +444,7 @@ impl TtsMimiEncoder {
             .try_for_each(|(time, out_row)| -> Result<()> {
                 let row = x.row(time);
                 for (out_ch, output) in out_row.iter_mut().enumerate().take(out_dim) {
-                    let mut acc = dot(row, weight.row_slice(out_ch)?);
+                    let mut acc = math.dot(row, weight.row_slice(out_ch)?);
                     if let Some(bias) = bias {
                         acc += channel_value(bias, out_ch)?;
                     }
@@ -455,7 +456,7 @@ impl TtsMimiEncoder {
     }
 
     fn conv1x1(&self, x: &Nlc, weight_key: &str) -> Result<Nlc> {
-        let dot = AudioMath::resolve("shared_mimi_dot").dot;
+        let math = AudioMath::resolve("shared_mimi_dot");
         let weight = self.weight(weight_key)?;
         match weight.shape() {
             [out_dim, in_dim, 1] if *in_dim == x.channels => {
@@ -466,7 +467,7 @@ impl TtsMimiEncoder {
                         let row = x.row(time);
                         for (out_ch, value) in out_row.iter_mut().enumerate() {
                             let start = out_ch * in_dim;
-                            *value = dot(row, &weight.data()[start..start + in_dim]);
+                            *value = math.dot(row, &weight.data()[start..start + in_dim]);
                         }
                     });
                 Nlc::new(x.time, *out_dim, out)
@@ -702,13 +703,13 @@ fn nearest_code(
     bins: usize,
     dim: usize,
     c2: &[f32],
-    dot: crate::tts::audio_math::Dot,
+    math: AudioMath,
 ) -> usize {
     let mut best = 0_usize;
     let mut best_dist = f32::INFINITY;
     for (bin, c2_value) in c2.iter().copied().enumerate().take(bins) {
         let emb = &embed.data()[bin * dim..(bin + 1) * dim];
-        let dist = c2_value - dot(row, emb);
+        let dist = c2_value - math.dot(row, emb);
         if dist < best_dist {
             best = bin;
             best_dist = dist;

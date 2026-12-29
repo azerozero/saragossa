@@ -745,7 +745,7 @@ impl TtsCodec {
         let q = rope_heads(&q, n_heads, head_dim, self.cfg.rope_theta)?;
         let k = rope_heads(&k, n_kv, head_dim, self.cfg.rope_theta)?;
         let scale = (head_dim as f32).powf(-0.5);
-        let softmax_in_place = AudioMath::resolve("shared_codec_softmax").softmax;
+        let math = AudioMath::resolve("shared_codec_softmax");
         let mut out = Nlc::zeros(x.time, n_heads * head_dim);
         let kv_repeat = n_heads / n_kv;
 
@@ -761,7 +761,7 @@ impl TtsCodec {
                     }
                     *score = dot * scale;
                 }
-                softmax_in_place(&mut scores);
+                math.softmax(&mut scores);
                 for dim in 0..head_dim {
                     let mut acc = 0.0_f32;
                     for (key_time, score) in scores.iter().copied().enumerate() {
@@ -805,7 +805,7 @@ impl TtsCodec {
             .as_ref()
             .ok_or_else(|| InferError::Dimension("codec V cache empty".to_string()))?;
         let scale = (head_dim as f32).powf(-0.5);
-        let softmax_in_place = AudioMath::resolve("shared_codec_softmax").softmax;
+        let math = AudioMath::resolve("shared_codec_softmax");
         let mut out = Nlc::zeros(x.time, n_heads * head_dim);
         let kv_repeat = n_heads / n_kv;
 
@@ -822,7 +822,7 @@ impl TtsCodec {
                     }
                     *score = dot * scale;
                 }
-                softmax_in_place(&mut scores);
+                math.softmax(&mut scores);
                 for dim in 0..head_dim {
                     let mut acc = 0.0_f32;
                     for (key_time, score) in scores.iter().copied().enumerate() {
@@ -850,9 +850,10 @@ impl TtsCodec {
             &format!("{prefix}.norm.bias"),
             1.0e-6,
         )?;
+        let math = AudioMath::resolve("shared_codec_gelu");
         let h = self
             .linear(&h, &format!("{prefix}.pwconv1"))?
-            .map(AudioMath::resolve("shared_codec_gelu").gelu);
+            .map(|x| math.gelu(x));
         let h = self.linear(&h, &format!("{prefix}.pwconv2"))?;
         let h = self.mul_channel(&h, &format!("{prefix}.gamma"))?;
         residual.add(&h)
@@ -880,9 +881,10 @@ impl TtsCodec {
             &format!("{prefix}.norm.bias"),
             1.0e-6,
         )?;
+        let math = AudioMath::resolve("shared_codec_gelu");
         let h = self
             .linear(&h, &format!("{prefix}.pwconv1"))?
-            .map(AudioMath::resolve("shared_codec_gelu").gelu);
+            .map(|x| math.gelu(x));
         let h = self.linear(&h, &format!("{prefix}.pwconv2"))?;
         let h = self.mul_channel(&h, &format!("{prefix}.gamma"))?;
         residual.add(&h)
@@ -917,7 +919,7 @@ impl TtsCodec {
     }
 
     fn linear(&self, x: &Nlc, prefix: &str) -> Result<Nlc> {
-        let dot = AudioMath::resolve("shared_codec_dot").dot;
+        let math = AudioMath::resolve("shared_codec_dot");
         let weight = self.weight(&format!("{prefix}.weight"))?;
         let (out_dim, in_dim) = matrix_shape(weight)?;
         if x.channels != in_dim {
@@ -939,7 +941,7 @@ impl TtsCodec {
                 let row = &xdata[time * in_dim..time * in_dim + in_dim];
                 for out_ch in 0..out_dim {
                     let w = &wdata[out_ch * in_dim..out_ch * in_dim + in_dim];
-                    let mut acc = dot(row, w);
+                    let mut acc = math.dot(row, w);
                     if let Some(b) = bias {
                         acc += b[out_ch];
                     }
@@ -950,7 +952,7 @@ impl TtsCodec {
     }
 
     fn conv1x1(&self, x: &Nlc, weight_key: &str) -> Result<Nlc> {
-        let dot = AudioMath::resolve("shared_codec_dot").dot;
+        let math = AudioMath::resolve("shared_codec_dot");
         let weight = self.weight(weight_key)?;
         match weight.shape() {
             [out_dim, in_dim, 1] => {
@@ -971,7 +973,7 @@ impl TtsCodec {
                         let row = &xdata[time * in_dim..time * in_dim + in_dim];
                         for (out_ch, slot) in out_row.iter_mut().enumerate() {
                             let start = out_ch * in_dim;
-                            *slot = dot(row, &wdata[start..start + in_dim]);
+                            *slot = math.dot(row, &wdata[start..start + in_dim]);
                         }
                     });
                 Nlc::new(x.time, out_dim, out)

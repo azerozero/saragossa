@@ -1,13 +1,9 @@
 //! Select before entering Rayon. A worker need not inherit test overrides.
 use crate::ops::cpu;
 
-pub(crate) type Dot = fn(&[f32], &[f32]) -> f32;
-
 #[derive(Clone, Copy)]
 pub(crate) struct AudioMath {
-    pub(crate) dot: Dot,
-    pub(crate) gelu: fn(f32) -> f32,
-    pub(crate) softmax: fn(&mut [f32]),
+    shared: bool,
 }
 
 impl AudioMath {
@@ -17,23 +13,40 @@ impl AudioMath {
         if shared {
             crate::metal_backend::ops::shadow::visit(_site);
         }
-        Self::select(shared)
+        Self { shared }
     }
 
-    pub(crate) fn select(shared: bool) -> Self {
-        if shared {
-            Self {
-                dot: cpu::dot,
-                gelu: cpu::gelu_scalar,
-                softmax: cpu::softmax_in_place,
-            }
+    // Keep both callees visible to the optimizer, including inside Rayon.
+    #[inline]
+    pub(crate) fn dot(self, left: &[f32], right: &[f32]) -> f32 {
+        if self.shared {
+            cpu::dot(left, right)
         } else {
-            Self {
-                dot,
-                gelu: gelu_scalar,
-                softmax: softmax_in_place,
-            }
+            dot(left, right)
         }
+    }
+
+    #[inline]
+    pub(crate) fn gelu(self, value: f32) -> f32 {
+        if self.shared {
+            cpu::gelu_scalar(value)
+        } else {
+            gelu_scalar(value)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn softmax(self, values: &mut [f32]) {
+        if self.shared {
+            cpu::softmax_in_place(values);
+        } else {
+            softmax_in_place(values);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select(shared: bool) -> Self {
+        Self { shared }
     }
 }
 
@@ -100,20 +113,20 @@ fn shared_audio_math_matches_frozen_bits() {
         let rhs = row.iter().rev().copied().collect::<Vec<_>>();
         let mut a = row.clone();
         let mut b = row.clone();
-        (before.softmax)(&mut a);
-        (after.softmax)(&mut b);
+        before.softmax(&mut a);
+        after.softmax(&mut b);
         assert_eq!(bits(&a), bits(&b));
         assert_eq!(
-            (before.dot)(&row, &rhs).to_bits(),
-            (after.dot)(&row, &rhs).to_bits()
+            before.dot(&row, &rhs).to_bits(),
+            after.dot(&row, &rhs).to_bits()
         );
         for v in row {
-            assert_eq!((before.gelu)(v).to_bits(), (after.gelu)(v).to_bits());
+            assert_eq!(before.gelu(v).to_bits(), after.gelu(v).to_bits());
         }
     }
     let mut uniform = [-1.; 3];
-    (after.softmax)(&mut uniform);
+    after.softmax(&mut uniform);
     assert_eq!(uniform, [1.0 / 3.; 3]);
-    assert_eq!((after.dot)(&[1e20, 1., -1e20, 3., 0.25], &[1.; 5]), 3.25);
-    assert_eq!((after.gelu)(-0.0).to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(after.dot(&[1e20, 1., -1e20, 3., 0.25], &[1.; 5]), 3.25);
+    assert_eq!(after.gelu(-0.0).to_bits(), (-0.0_f32).to_bits());
 }
