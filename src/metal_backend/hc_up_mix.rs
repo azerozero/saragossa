@@ -3,6 +3,7 @@
 use super::matmul_u8::{U8_MIN_ROWS, U8_UNROLL_BASE};
 use super::observer::DispatchEncoder;
 use super::*;
+use crate::MemoryGuard;
 
 const HIDDEN: usize = 2048;
 const STREAMS: usize = 4;
@@ -42,9 +43,9 @@ fn interleave<T: Copy>(source: &[T], stride: usize) -> Result<Vec<T>> {
 
 impl HcUpMix {
     pub(crate) const MIN_ROWS: usize = U8_MIN_ROWS;
-    pub(crate) const RESIDENT_BYTES: u64 = (WIDTH * (RANK + 4 * (RANK / 64))) as u64;
+    const RESIDENT_BYTES: u64 = (WIDTH * (RANK + 4 * (RANK / 64))) as u64;
     // Both smaller metadata uploads finish before the packed permutation.
-    pub(crate) const TRANSIENT_BYTES: u64 = (WIDTH * RANK) as u64;
+    const TRANSIENT_BYTES: u64 = (WIDTH * RANK) as u64;
 
     pub(crate) fn enabled() -> bool {
         crate::runtime_flags::qwen4_hc_up_mix()
@@ -56,12 +57,39 @@ impl HcUpMix {
         (streams, hidden, rank) == (STREAMS, HIDDEN, RANK) && Self::enabled()
     }
 
+    fn admit_permutation(
+        scales: &[f32],
+        biases: &[f32],
+        guard: Option<&MemoryGuard>,
+    ) -> Result<bool> {
+        // The precise loader may contract q * scale + bias. An 8-bit code
+        // times a normal bf16 scale is exact in f32 (at most 16 bits).
+        // Leave headroom for bf16 rounding and a factor of 255. Keep the
+        // original path for exceptional metadata outside that proof.
+        if scales
+            .iter()
+            .chain(biases)
+            .any(|&v| v != 0.0 && !(f32::MIN_POSITIVE..=f32::MAX / 512.0).contains(&v.abs()))
+        {
+            return Ok(false);
+        }
+        // All decline checks have passed. Only this site's permutation and
+        // upload scratch are additional to the current process footprint.
+        if let Some(guard) = guard {
+            guard
+                .check_allocation(Self::RESIDENT_BYTES + Self::TRANSIENT_BYTES)
+                .map_err(InferError::MemoryGuard)?;
+        }
+        Ok(true)
+    }
+
     /// Check the original FAST selector before allocating a second copy.
     /// For N=8192 the plan is independent of M above the small-row cutoff.
     pub(crate) fn prepare(
         executor: &MetalExecutor,
         source: &LinearWeight,
         original: &MetalLinearWeightBuffers,
+        guard: Option<&MemoryGuard>,
     ) -> Result<Option<Self>> {
         let LinearWeight::AffineQuantized(source) = source else {
             return Ok(None);
@@ -95,26 +123,16 @@ impl HcUpMix {
         ) {
             return Ok(None);
         }
-        // The precise loader may contract q * scale + bias. An 8-bit code
-        // times a normal bf16 scale is exact in f32 (at most 16 bits).
-        // Leave headroom for bf16 rounding and a factor of 255. Keep the
-        // original path for exceptional metadata outside that proof.
-        let meta = |values: &[f32]| -> Result<Option<Buffer>> {
-            if values
-                .iter()
-                .any(|&v| v != 0.0 && !(f32::MIN_POSITIVE..=f32::MAX / 512.0).contains(&v.abs()))
-            {
+        let (scales, biases) = {
+            let scales = source.scales_f32();
+            let biases = source.biases_f32();
+            if !Self::admit_permutation(&scales, &biases, guard)? {
                 return Ok(None);
             }
-            executor
-                .weight_buffer_from_f32_as_bf16(&interleave(values, RANK / 64)?)
-                .map(Some)
-        };
-        let Some(scales) = meta(&source.scales_f32())? else {
-            return Ok(None);
-        };
-        let Some(biases) = meta(&source.biases_f32())? else {
-            return Ok(None);
+            let meta = |values: &[f32]| {
+                executor.weight_buffer_from_f32_as_bf16(&interleave(values, RANK / 64)?)
+            };
+            (meta(&scales)?, meta(&biases)?)
         };
         let packed =
             executor.weight_buffer_from_u32(&interleave(source.packed_data(), RANK / 4)?)?;
@@ -168,6 +186,34 @@ impl HcUpMix {
         post_dispatch_barrier(&encoder);
         Ok(())
     }
+}
+
+#[test]
+fn hc_up_mix_budget_cpu() -> Result<()> {
+    let guard = |cap| {
+        MemoryGuard::from_limits(
+            true,
+            crate::MemoryLimits {
+                static_cap: Some(cap),
+                host_memory: None,
+                headroom_bytes: 0,
+                metal_cap: None,
+            },
+            std::sync::Arc::new(|| Some(0)),
+        )
+    };
+    // One 2 MiB packed plane, 128 KiB of bf16 metadata and 2 MiB of scratch.
+    let peak = (4096 + 128) * 1024;
+    let admit = |scale, bias, cap| HcUpMix::admit_permutation(&[scale], &[bias], Some(&guard(cap)));
+    for (scale, bias) in [(f32::NAN, 0.0), (1.0, f32::INFINITY)] {
+        assert!(!admit(scale, bias, peak - 1)?);
+    }
+    assert!(matches!(
+        admit(1.0, 0.0, peak - 1),
+        Err(InferError::MemoryGuard(_))
+    ));
+    assert!(admit(1.0, 0.0, peak)?);
+    Ok(())
 }
 
 #[test]

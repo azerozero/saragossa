@@ -143,7 +143,8 @@ impl LoadStage {
 
 /// Loading steps, in the order of [`FlashNextWeights::load`]: final mixer,
 /// lm_head, PLE, one step per layer, then the MTP head (`mtp.`) if the
-/// checkpoint declares one, then the optional target embedding.
+/// checkpoint declares one, then the optional target embedding. HC up/mix
+/// copies are checked separately at upload, once each site qualifies.
 pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
     let c = &ckpt.config;
     let mut stages = vec![
@@ -155,14 +156,10 @@ pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
         ),
     ];
     for index in 0..c.layer_kinds.len() {
-        let mut stage = LoadStage::from_checkpoint(ckpt, &Qwen4ExpCheckpoint::layer_prefix(index))
-            .with_hc_injections(ckpt);
-        if HcUpMix::requested(c.hc_count, c.hidden, c.hc_lowrank) {
-            // Both sites stay resident. Permute one plane at a time.
-            stage.resident += 2 * HcUpMix::RESIDENT_BYTES;
-            stage.transient += HcUpMix::TRANSIENT_BYTES;
-        }
-        stages.push(stage);
+        stages.push(
+            LoadStage::from_checkpoint(ckpt, &Qwen4ExpCheckpoint::layer_prefix(index))
+                .with_hc_injections(ckpt),
+        );
     }
     if c.mtp_layers == 1 {
         stages.push(LoadStage::from_checkpoint(ckpt, "mtp.").with_hc_injections(ckpt));
@@ -223,7 +220,7 @@ impl FlashNextWeights {
                 .check(guard)
         };
         next(&mut stages)?;
-        let mixer = Self::hc(
+        let (mixer, _) = Self::hc(
             executor,
             ckpt,
             &Qwen4ExpCheckpoint::trunk("hyper_connection_mixer."),
@@ -254,6 +251,7 @@ impl FlashNextWeights {
                 ckpt,
                 &Qwen4ExpCheckpoint::layer_prefix(index),
                 *kind,
+                guard,
             )?;
             weights.layers.push(layer);
         }
@@ -265,7 +263,13 @@ impl FlashNextWeights {
                     "flash_next_mtp",
                 )
             };
-            let layer = weights.layer(executor, ckpt, "mtp.layers.0.", Qwen4ExpLayerKind::Full)?;
+            let layer = weights.layer(
+                executor,
+                ckpt,
+                "mtp.layers.0.",
+                Qwen4ExpLayerKind::Full,
+                guard,
+            )?;
             weights.mtp = Some(MtpWeights {
                 fc_embedding: resolve("mtp.fc_embedding")?,
                 fc_hidden: resolve("mtp.fc_hidden")?,
@@ -275,7 +279,7 @@ impl FlashNextWeights {
                 ),
                 norm_hidden: f32_buffer(executor, &ckpt.floats("mtp.pre_fc_norm_hidden.weight")?),
                 layer,
-                mixer: Self::hc(executor, ckpt, "mtp.hyper_connection_mixer.", false)?,
+                mixer: Self::hc(executor, ckpt, "mtp.hyper_connection_mixer.", false)?.0,
             });
         }
         if load_seed_embedding(ckpt) {
@@ -288,12 +292,13 @@ impl FlashNextWeights {
         Ok(weights)
     }
 
+    /// Return the original up weight for optional repacking without a second read.
     fn hc(
         executor: &MetalExecutor,
         ckpt: &Qwen4ExpCheckpoint,
         prefix: &str,
         inject: bool,
-    ) -> Result<HcWeights> {
+    ) -> Result<(HcWeights, LinearWeight)> {
         let c = &ckpt.config;
         let resolve =
             |weight: &LinearWeight| executor.resolve_linear_weight_buffers(weight, "flash_next_hc");
@@ -321,22 +326,17 @@ impl FlashNextWeights {
             ckpt.quantized(&format!("{prefix}input_mix_weight_up"), None)?,
         );
         let up = resolve(&source)?;
-        let up_mix = if inject.is_some()
-            && !prefix.starts_with("mtp.")
-            && HcUpMix::requested(c.hc_count, c.hidden, c.hc_lowrank)
-        {
-            HcUpMix::prepare(executor, &source, &up)?
-        } else {
-            None
-        };
-        Ok(HcWeights {
-            norm,
-            down,
-            up,
-            up_mix,
-            inject,
-            inject_bf16,
-        })
+        Ok((
+            HcWeights {
+                norm,
+                down,
+                up,
+                up_mix: None,
+                inject,
+                inject_bf16,
+            },
+            source,
+        ))
     }
 
     fn ple(executor: &MetalExecutor, ckpt: &Qwen4ExpCheckpoint) -> Result<PleWeights> {
@@ -371,20 +371,24 @@ impl FlashNextWeights {
         ckpt: &Qwen4ExpCheckpoint,
         prefix: &str,
         kind: Qwen4ExpLayerKind,
+        guard: Option<&MemoryGuard>,
     ) -> Result<LayerWeights> {
         let c = &ckpt.config;
-        let attn_hc = Self::hc(
+        let (mut attn_hc, attn_up) = Self::hc(
             executor,
             ckpt,
             &format!("{prefix}attn_hyper_connection."),
             true,
         )?;
-        let mlp_hc = Self::hc(
+        let (mut mlp_hc, mlp_up) = Self::hc(
             executor,
             ckpt,
             &format!("{prefix}mlp_hyper_connection."),
             true,
         )?;
+        let up_sources = (!prefix.starts_with("mtp.")
+            && HcUpMix::requested(c.hc_count, c.hidden, c.hc_lowrank))
+        .then_some((attn_up, mlp_up));
         let mixer = match kind {
             Qwen4ExpLayerKind::Linear => {
                 MixerWeights::Linear(Box::new(self.deltanet(executor, ckpt, prefix)?))
@@ -461,6 +465,15 @@ impl FlashNextWeights {
         let shared_gate = dense(ckpt, &format!("{m}shared_expert_gate.weight"), 1, c.hidden)?;
         let moe = executor.resolve_moe_shared_weights(&router, &experts, &shared, &shared_gate)?;
         self.keepalive.extend([router, shared_gate]);
+        if let Some((attn_up, mlp_up)) = up_sources {
+            // Finish the base layer before checking each optional upload.
+            // The live footprint includes any copies already prepared.
+            drop(experts);
+            drop(shared);
+            for (hc, source) in [(&mut attn_hc, attn_up), (&mut mlp_hc, mlp_up)] {
+                hc.up_mix = HcUpMix::prepare(executor, &source, &hc.up, guard)?;
+            }
+        }
         Ok(LayerWeights {
             attn_hc,
             mlp_hc,

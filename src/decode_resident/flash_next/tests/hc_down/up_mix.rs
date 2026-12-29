@@ -3,6 +3,39 @@ use super::*;
 use crate::metal_backend::{capture_dispatch_paths, HcUpMix};
 use crate::runtime_flags::{with_qwen4_hc_up_mix, with_qwen4_ops, with_qwen4_u8_flags};
 
+#[cfg(feature = "devtools")]
+#[test]
+fn hc_up_mix_load_plan_cpu() -> DiagResult {
+    use crate::decode_resident::flash_next::weights::load_plan;
+    use crate::qwen_loader::qwen4_exp::{fixture::resident_fixture, Qwen4ExpCheckpoint};
+
+    let dir = tempfile::tempdir()?;
+    resident_fixture(dir.path(), false, 3)?;
+    let mut ckpt = Qwen4ExpCheckpoint::open_full(dir.path())?;
+    // Advertise the eligible dimensions without building any permuted weights.
+    ckpt.config.hc_count = DIMS.hc;
+    ckpt.config.hidden = DIMS.hidden;
+    ckpt.config.hc_lowrank = DIMS.lowrank;
+    with_qwen4_prefill_fast(true, || {
+        with_qwen4_ops(Default::default(), || {
+            let plan = |enabled| {
+                with_qwen4_hc_up_mix(enabled, || {
+                    assert_eq!(
+                        HcUpMix::requested(DIMS.hc, DIMS.hidden, DIMS.lowrank),
+                        enabled
+                    );
+                    load_plan(&ckpt)
+                        .into_iter()
+                        .map(|s| (s.resident, s.transient))
+                        .collect::<Vec<_>>()
+                })
+            };
+            assert_eq!(plan(true), plan(false));
+        })
+    });
+    Ok(())
+}
+
 fn fixture(
     run: impl FnOnce(&MetalExecutor, &FlashNextKernels, &HcWeights) -> Result<()>,
 ) -> Result<()> {
@@ -21,7 +54,7 @@ fn fixture(
                     8,
                 )?);
                 let up = executor.resolve_linear_weight_buffers(&source, "hc_up_test")?;
-                let up_mix = HcUpMix::prepare(&executor, &source, &up)?;
+                let up_mix = HcUpMix::prepare(&executor, &source, &up, None)?;
                 assert_eq!(
                     up_mix.is_some(),
                     executor.linear_nax_test_pipelines_available()

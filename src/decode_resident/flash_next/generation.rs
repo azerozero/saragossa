@@ -23,6 +23,8 @@ pub struct FlashNextGenerator {
 
 impl FlashNextGenerator {
     /// Estimated resident weight bytes, excluding disk-only n-gram tables.
+    /// Optional HC up/mix copies are checked per site during upload, once
+    /// the executor has validated the pipeline and the source weights.
     #[must_use]
     pub fn resident_weight_bytes(checkpoint: &Qwen4ExpCheckpoint) -> u64 {
         let weights: u64 = super::weights::load_plan(checkpoint)
