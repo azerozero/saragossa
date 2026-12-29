@@ -749,37 +749,14 @@ pub(super) fn rms_norm_heads(
     weight: &Tensor,
     eps: f32,
 ) -> Result<Tensor> {
-    let (seq, dim) = x.as_matrix()?;
+    let (_, dim) = x.as_matrix()?;
     if heads == 0 || head_dim == 0 || dim != heads * head_dim {
         return Err(InferError::Dimension(format!(
             "invalid RMSNorm heads: x={:?}, heads={heads}, head_dim={head_dim}",
             x.shape()
         )));
     }
-    let weight_data = match weight.shape() {
-        [n] if *n == head_dim => weight.data(),
-        [1, n] if *n == head_dim => weight.data(),
-        _ => {
-            return Err(InferError::Dimension(format!(
-                "RMSNorm head weight expected [{head_dim}] or [1,{head_dim}], got {:?}",
-                weight.shape()
-            )))
-        }
-    };
-    let mut out = x.data().to_vec();
-    for pos in 0..seq {
-        let row_start = pos * dim;
-        for head in 0..heads {
-            let head_start = row_start + head * head_dim;
-            let xs = &x.data()[head_start..head_start + head_dim];
-            let mean_square = xs.iter().map(|value| value * value).sum::<f32>() / head_dim as f32;
-            let inv_rms = 1.0 / (mean_square + eps).sqrt();
-            for col in 0..head_dim {
-                out[head_start + col] = xs[col] * inv_rms * weight_data[col];
-            }
-        }
-    }
-    Tensor::from_vec(vec![seq, dim], out)
+    crate::ops::cpu::rms_norm_heads(x, head_dim, Some(weight), eps)
 }
 
 pub(super) fn rms_norm_heads_no_scale(
@@ -788,27 +765,14 @@ pub(super) fn rms_norm_heads_no_scale(
     head_dim: usize,
     eps: f32,
 ) -> Result<Tensor> {
-    let (seq, dim) = x.as_matrix()?;
+    let (_, dim) = x.as_matrix()?;
     if heads == 0 || head_dim == 0 || dim != heads * head_dim {
         return Err(InferError::Dimension(format!(
             "RMSNorm heads without weight invalid: x={:?}, heads={heads}, head_dim={head_dim}",
             x.shape()
         )));
     }
-    let mut out = x.data().to_vec();
-    for pos in 0..seq {
-        let row_start = pos * dim;
-        for head in 0..heads {
-            let head_start = row_start + head * head_dim;
-            let xs = &x.data()[head_start..head_start + head_dim];
-            let mean_square = xs.iter().map(|value| value * value).sum::<f32>() / head_dim as f32;
-            let inv_rms = 1.0 / (mean_square + eps).sqrt();
-            for col in 0..head_dim {
-                out[head_start + col] = xs[col] * inv_rms;
-            }
-        }
-    }
-    Tensor::from_vec(vec![seq, dim], out)
+    crate::ops::cpu::rms_norm_heads(x, head_dim, None, eps)
 }
 
 struct RmsHeadSpec<'a> {
@@ -890,12 +854,8 @@ fn rms_norm_rope_heads_with(x: &Tensor, spec: RmsHeadSpec<'_>) -> Result<Tensor>
         for head in 0..spec.heads {
             let head_start = row_start + head * spec.head_dim;
             let xs = &x.data()[head_start..head_start + spec.head_dim];
-            let mean_square =
-                xs.iter().map(|value| value * value).sum::<f32>() / spec.head_dim as f32;
-            let inv_rms = 1.0 / (mean_square + spec.eps).sqrt();
-            for col in 0..spec.head_dim {
-                out[head_start + col] = xs[col] * inv_rms * weight_data[col];
-            }
+            let dst = &mut out[head_start..head_start + spec.head_dim];
+            crate::ops::cpu::rms_norm_row(xs, dst, weight_data, spec.eps);
             match spec.style {
                 RopeStyle::Interleaved => {
                     for pair in 0..pairs {

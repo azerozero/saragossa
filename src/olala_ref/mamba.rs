@@ -16,7 +16,7 @@
 use rayon::prelude::*;
 
 use super::attention::bf16_round;
-use crate::qwen4_exp::math::{linear, rms_norm_1p, sigmoid, silu};
+use crate::ops::cpu::{linear, rms_norm_1p, sigmoid, silu};
 use crate::qwen_loader::olala::OlalaConfig;
 use crate::{Result, Tensor};
 

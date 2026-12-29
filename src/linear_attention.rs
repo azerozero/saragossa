@@ -57,6 +57,7 @@
 //! The CPU GQA oracles, at the 16-token boundaries and beyond 256 tokens,
 //! stay applied to the sequential scan with their tolerances unchanged.
 
+use crate::ops::cpu::sigmoid;
 #[cfg(gpu_metal)]
 use crate::runtime_flags::{env_flag, trace_linear_attn_enabled};
 use crate::{silu, ForwardRuntime, InferError, Linear, Result, Tensor};
@@ -1159,27 +1160,14 @@ fn l2_norm_heads(x: &Tensor, heads: usize, head_dim: usize, eps: f32) -> Result<
 /// Equation term: `RMSNormUnit_head` applied to q̃ and k̃ (fixed ε 1e-6, modeled
 /// on the upstream reference, independent of the output `rms_eps`).
 fn rms_norm_heads_unit(x: &Tensor, heads: usize, head_dim: usize, eps: f32) -> Result<Tensor> {
-    let (seq, dim) = x.as_matrix()?;
+    let (_, dim) = x.as_matrix()?;
     if heads == 0 || head_dim == 0 || dim != heads * head_dim {
         return Err(InferError::Dimension(format!(
             "RMSNorm unit heads invalide: x={:?}, heads={heads}, head_dim={head_dim}",
             x.shape()
         )));
     }
-    let mut out = x.data().to_vec();
-    for pos in 0..seq {
-        let row_start = pos * dim;
-        for head in 0..heads {
-            let head_start = row_start + head * head_dim;
-            let xs = &x.data()[head_start..head_start + head_dim];
-            let mean_square = xs.iter().map(|value| value * value).sum::<f32>() / head_dim as f32;
-            let inv_rms = 1.0 / (mean_square + eps).sqrt();
-            for col in 0..head_dim {
-                out[head_start + col] = xs[col] * inv_rms;
-            }
-        }
-    }
-    Tensor::from_vec(vec![seq, dim], out)
+    crate::ops::cpu::rms_norm_heads(x, head_dim, None, eps)
 }
 
 /// Normalizes each head by RMS then applies the learned per-column weight.
@@ -1193,37 +1181,14 @@ fn rms_norm_heads(
     weight: &Tensor,
     eps: f32,
 ) -> Result<Tensor> {
-    let (seq, dim) = x.as_matrix()?;
+    let (_, dim) = x.as_matrix()?;
     if heads == 0 || head_dim == 0 || dim != heads * head_dim {
         return Err(InferError::Dimension(format!(
             "RMSNorm heads invalide: x={:?}, heads={heads}, head_dim={head_dim}",
             x.shape()
         )));
     }
-    let weight_data = match weight.shape() {
-        [n] if *n == head_dim => weight.data(),
-        [1, n] if *n == head_dim => weight.data(),
-        _ => {
-            return Err(InferError::Dimension(format!(
-                "RMSNorm head weight expected [{head_dim}] or [1,{head_dim}], got {:?}",
-                weight.shape()
-            )));
-        }
-    };
-    let mut out = x.data().to_vec();
-    for pos in 0..seq {
-        let row_start = pos * dim;
-        for head in 0..heads {
-            let head_start = row_start + head * head_dim;
-            let xs = &x.data()[head_start..head_start + head_dim];
-            let mean_square = xs.iter().map(|value| value * value).sum::<f32>() / head_dim as f32;
-            let inv_rms = 1.0 / (mean_square + eps).sqrt();
-            for col in 0..head_dim {
-                out[head_start + col] = xs[col] * inv_rms * weight_data[col];
-            }
-        }
-    }
-    Tensor::from_vec(vec![seq, dim], out)
+    crate::ops::cpu::rms_norm_heads(x, head_dim, Some(weight), eps)
 }
 
 /// Extracts `len` contiguous columns from `start` (q̃‖k̃‖ṽ split).
@@ -1338,11 +1303,6 @@ fn key_scale(head_dim: usize, squared: bool) -> f32 {
     } else {
         inv
     }
-}
-
-/// Computes `σ(x) = 1/(1+e⁻ˣ)` (write gate β).
-fn sigmoid(value: f32) -> f32 {
-    1.0 / (1.0 + (-value).exp())
 }
 
 /// Computes `softplus(x) = ln(1+eˣ)`, linearized beyond 20 (avoids overflow).

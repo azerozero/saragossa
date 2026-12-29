@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::qwen4_exp::math::{linear, sigmoid};
+use crate::ops::cpu::{linear, sigmoid};
 use crate::{Result, Tensor};
 
 /// MoE weights excluding the routed experts.
