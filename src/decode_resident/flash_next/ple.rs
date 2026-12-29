@@ -175,6 +175,8 @@ fn stage_affine<O: Observer>(
         .len()
         .checked_mul(ckpt.ngram_width())
         .ok_or_else(|| InferError::Shape("PLE: affine input size overflow".into()))?;
+    // NOTE: A mid-batch I/O error can leave the slot partly written. The
+    // error propagates before commit, and the next stage rewrites the slot.
     // SAFETY: SharedRows checks bounds and f32 alignment. The initialized
     // step or ping-pong slot is exclusively ours until commit. All Rayon
     // writes to disjoint slices finish before the callback returns.

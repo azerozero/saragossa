@@ -1,6 +1,6 @@
 //! CPU oracle and timing for the affine PLE upload, without a Metal device.
 
-use super::super::mlx_tests::fixture;
+use super::super::mlx_tests::{fixture, fixture_with_shards};
 use super::{cfg_err, NgramStorage, Qwen4ExpCheckpoint};
 use crate::quantization::bf16_round;
 use crate::qwen4_exp::ngram::{flat_chunk_ids, NgramContext};
@@ -66,6 +66,25 @@ fn affine_staging_matches_serial_at_fragment_boundaries() -> TestResult<()> {
     ));
     std::fs::File::create(mlx.path().join("model.safetensors"))?;
     assert!(matches!(ckpt.ngram_rows(&[0]), Err(InferError::Io { .. })));
+    Ok(())
+}
+
+#[test]
+fn affine_staging_matches_serial_across_interleaved_shards() -> TestResult<()> {
+    let files = ["a.safetensors", "b.safetensors", "c.safetensors"];
+    let (_old, mlx) = fixture_with_shards(&files)?;
+    let ckpt = Qwen4ExpCheckpoint::open(mlx.path())?;
+    let NgramStorage::Affine(table) = &ckpt.ngram.storage else {
+        return Err("expected affine fixture".into());
+    };
+    // Visit fragments backwards. Sorting by row still leaves the files interleaved.
+    let mut ids = Vec::new();
+    for (i, part) in table.parts.iter().enumerate().rev() {
+        assert_eq!(part.sources[0].shard, i % files.len());
+        ids.push(if i % 2 == 0 { part.start } else { part.end - 1 });
+    }
+    assert!(ids.len() > ckpt.config.ngram_heads());
+    assert_bits(&serial(&ckpt, &ids)?, &ckpt.ngram_rows(&ids)?);
     Ok(())
 }
 

@@ -50,6 +50,8 @@ impl Qwen4ExpCheckpoint {
             .try_for_each(|shard| self.gather_shard(shard))
     }
 
+    /// Parallel batches use one task per packed-weight file. Each task
+    /// decodes its shard serially, reusing scratch across fragments.
     fn gather_shard(&self, fragments: &mut [FragmentBatch<'_, '_>]) -> Result<()> {
         let mut scratch = Default::default();
         for (part, batch) in fragments {

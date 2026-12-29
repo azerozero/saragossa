@@ -39,6 +39,10 @@ fn code(row: usize, col: usize) -> usize {
 }
 
 pub(super) fn fixture() -> TestResult<(TempDir, TempDir)> {
+    fixture_with_shards(&["model.safetensors"])
+}
+
+pub(super) fn fixture_with_shards(shard_names: &[&str]) -> TestResult<(TempDir, TempDir)> {
     let old = converted_fixture();
     let dir = old.path();
     let mlx = tempfile::tempdir()?;
@@ -52,9 +56,10 @@ pub(super) fn fixture() -> TestResult<(TempDir, TempDir)> {
     let width = meta["shape"][1].as_u64().ok_or("width")? as usize;
     assert_eq!(width, 16);
     let mut raw = Vec::new();
-    let mut tensors = Tensors::new();
+    let mut shards = vec![Tensors::new(); shard_names.len()];
     let mut start = 0;
     for part in 0..PARTS {
+        let tensors = &mut shards[part % shard_names.len()];
         let n = rows / PARTS + usize::from(part < rows % PARTS);
         let mut packed = Vec::new();
         for row in start..start + n {
@@ -107,18 +112,17 @@ pub(super) fn fixture() -> TestResult<(TempDir, TempDir)> {
             if name.ends_with("conv1d.weight") {
                 shape.swap(1, 2);
             }
-            tensors.insert(
+            shards[0].insert(
                 name.to_string(),
                 (tensor.dtype(), shape, tensor.data().to_vec()),
             );
         }
     }
-    let file = "model.safetensors";
-    let index = tensors
-        .keys()
-        .map(|n| (n.clone(), json!(file)))
-        .collect::<serde_json::Map<_, _>>();
-    save(&dst.join(file), &tensors)?;
+    let mut index = serde_json::Map::new();
+    for (file, tensors) in shard_names.iter().zip(shards) {
+        save(&dst.join(file), &tensors)?;
+        index.extend(tensors.into_keys().map(|name| (name, json!(file))));
+    }
     write_json(
         &dst.join("model.safetensors.index.json"),
         &json!({"weight_map":index}),
