@@ -186,12 +186,17 @@ fn gemma_replay_real() -> TestResult {
             }
         })
     })?;
+    let long_resident = resident && length > 2048;
     let long = crate::MetalExecutor::take_long_d512_dispatches_for_test();
-    assert_eq!(
-        long,
-        vec![(length, 512); if resident && length > 2048 { 5 } else { 0 }]
-    );
+    assert_eq!(long, vec![(length, 512); if long_resident { 5 } else { 0 }]);
     let ((mut cache, hidden), paths) = prefill.output;
+    // The global d512 count alone cannot show which sliding kernel ran.
+    let sliding: Vec<_> = paths
+        .iter()
+        .filter(|path| path.starts_with("windowed_attention_prefill_long_f32 "))
+        .collect();
+    let expected = format!("windowed_attention_prefill_long_f32 M={length} N=256 K=1024");
+    assert_eq!(sliding, vec![&expected; if long_resident { 25 } else { 0 }]);
     assert_eq!(cache.position, length);
     let ops = flags::GemmaOps::resolve();
     if resident {
