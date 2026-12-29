@@ -470,13 +470,29 @@ impl CausalDecoder {
                 hidden,
                 eps,
             )?;
-            metal.encode_lm_head_logits_readback_buffers(
-                encoder,
-                final_normed.tensor().buffer(),
-                &weights.heads[head],
-                hidden,
-                logits[head].tensor().buffer(),
-            )?;
+            if metal.tts_predictor_ops {
+                // NOTE: Resolution checked each biasless head against the same
+                // vocabulary. Keep the resident selector and the original
+                // readback lease, immediately before this head's single draw.
+                crate::metal_backend::ops::linear::predictor::single(
+                    metal,
+                    encoder,
+                    final_normed.tensor().buffer(),
+                    &weights.heads[head],
+                    logits[head].tensor().buffer(),
+                    hidden,
+                )?;
+                #[cfg(test)]
+                crate::metal_backend::ops::shadow::visit_rows("shared_head", 1);
+            } else {
+                metal.encode_lm_head_logits_readback_buffers(
+                    encoder,
+                    final_normed.tensor().buffer(),
+                    &weights.heads[head],
+                    hidden,
+                    logits[head].tensor().buffer(),
+                )?;
+            }
             arena.state.encode_tts_codebook_sample(
                 encoder,
                 logits[head].tensor().buffer(),

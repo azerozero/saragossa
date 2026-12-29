@@ -259,7 +259,7 @@ fn golden_mimi_ref_codes_matches_fixture() -> Result<()> {
 }
 
 fn local_tts_snapshot(env_var: &str, cache_name: &str) -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var(env_var) {
+    if let Some(dir) = crate::runtime_flags::env_var_exact(env_var) {
         let path = PathBuf::from(dir);
         if path.is_dir() {
             return Some(path);

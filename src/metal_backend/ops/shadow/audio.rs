@@ -55,8 +55,38 @@ pub(crate) fn replay(family: &str, run: impl Fn() -> Result<()>) -> Result<()> {
                 assert_eq!(trace.visited.contains(op), ops.cpu, "{op}");
             }
         }
+        let visits = |name| trace.rows.iter().filter(|(op, _, _)| *op == name).count();
         if family.starts_with("whisper") {
             assert_eq!(trace.visited.contains("shared_whisper"), ops.whisper);
+            if ops.whisper {
+                let rows = trace
+                    .rows
+                    .iter()
+                    .filter(|(op, _, _)| *op == "shared_whisper");
+                if family == "whisper-synthetic" {
+                    let actual: Vec<_> = rows.map(|&(_, _, m)| m).collect();
+                    let expected: Vec<_> = [1, 2, 8, 31, 32, 33]
+                        .into_iter()
+                        .flat_map(|m| [m, 1, 1])
+                        .collect();
+                    assert_eq!(actual, expected);
+                } else {
+                    // Six encoder projections and two cross-KV matrices per layer.
+                    // Each decoder context needs Q/K/V/O, cross Q/O and two FFN rows.
+                    let layers = trace
+                        .words
+                        .iter()
+                        .filter(|(n, _)| n.starts_with("cross_k "))
+                        .count();
+                    let contexts = trace
+                        .words
+                        .iter()
+                        .filter(|(n, _)| n.ends_with(" cross_context"))
+                        .count();
+                    assert!(rows.clone().filter(|(_, _, m)| *m > 1).count() >= 8 * layers);
+                    assert_eq!(rows.filter(|(_, _, m)| *m == 1).count(), 8 * contexts);
+                }
+            }
         } else if family.starts_with("tts") {
             let qkv = ["shared_merged", "shared_separate", "shared_concat"];
             let count = qkv
@@ -67,8 +97,16 @@ pub(crate) fn replay(family: &str, run: impl Fn() -> Result<()>) -> Result<()> {
                 count,
                 usize::from(ops.predictor && !trace.visited.contains("cp_general"))
             );
+            let fused_rows = qkv.into_iter().map(visits).sum::<usize>();
             if family == "tts" {
-                assert_eq!(trace.visited.contains("shared_input"), ops.predictor);
+                // Three forced frames and five sampled frames. Each starts
+                // with a seed row, then consumes fifteen independent heads.
+                let frames = if ops.predictor { 8 } else { 0 };
+                assert_eq!(visits("shared_input"), frames * 16);
+                assert_eq!(visits("shared_head"), frames * 15);
+                assert_eq!(fused_rows, count * frames * 16 * 5);
+            } else {
+                assert_eq!(fused_rows, count * 3);
             }
         }
     };

@@ -116,11 +116,14 @@ impl<'a> PredictorLayer<'a> {
             _ => return Err(rejected()),
         };
         #[cfg(test)]
-        crate::metal_backend::ops::shadow::visit(match self.route {
-            Qkv::Concatenated => "shared_concat",
-            Qkv::Merged => "shared_merged",
-            Qkv::Separate => "shared_separate",
-        });
+        crate::metal_backend::ops::shadow::visit_rows(
+            match self.route {
+                Qkv::Concatenated => "shared_concat",
+                Qkv::Merged => "shared_merged",
+                Qkv::Separate => "shared_separate",
+            },
+            1,
+        );
         Ok(rows)
     }
 }
@@ -163,7 +166,7 @@ impl PredictorInput<'_> {
         }
         ex.validate_linear_fallback_buffers(input, 1, k, self.weight, out)?;
         #[cfg(test)]
-        crate::metal_backend::ops::shadow::visit("shared_input");
+        crate::metal_backend::ops::shadow::visit_rows("shared_input", 1);
         if let Some(bias) = self.bias.filter(|_| self.merged) {
             if ex.encode_qmv_u6_residual_buffers(enc, input, self.weight, bias, out, k, n)? {
                 return Ok(true);
