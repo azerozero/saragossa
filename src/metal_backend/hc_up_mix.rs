@@ -9,13 +9,19 @@ const STREAMS: usize = 4;
 const WIDTH: usize = STREAMS * HIDDEN;
 const RANK: usize = 256;
 const SLICE: usize = 16;
+const THREADS: u64 = 128;
 const KERNEL: &str = "flash_next_hc_up_mix";
 
 /// The three planes have the same output permutation and unchanged K order.
 pub(crate) struct HcUpMix {
+    pso: ComputePipelineState,
     packed: Buffer,
     scales: Buffer,
     biases: Buffer,
+}
+
+fn supports_threadgroup(simd_width: u64, max_threads: u64) -> bool {
+    simd_width == 32 && max_threads >= THREADS
 }
 
 /// `[stream, tile, column, K] -> [tile, stream, column, K]`. Copy whole
@@ -69,6 +75,26 @@ impl HcUpMix {
         {
             return Ok(None);
         }
+        // A prepared site lets prefill shrink the up scratch. Resolve the
+        // pipeline now, while the unfused path is still available.
+        let Ok(pso) = cached_pipeline(&executor.hc_up_mix, || {
+            let source = format!(
+                "{}{}\n{}",
+                flags::nax_source_prelude(),
+                executor.na_source,
+                include_str!("hc_up_mix.metal")
+            );
+            let library = compile_library(&executor.device, &source, false, KERNEL)?;
+            pipeline(&library, &executor.device, KERNEL)
+        }) else {
+            return Ok(None);
+        };
+        if !supports_threadgroup(
+            pso.thread_execution_width(),
+            pso.max_total_threads_per_threadgroup(),
+        ) {
+            return Ok(None);
+        }
         // The precise loader may contract q * scale + bias. An 8-bit code
         // times a normal bf16 scale is exact in f32 (at most 16 bits).
         // Leave headroom for bf16 rounding and a factor of 255. Keep the
@@ -93,6 +119,7 @@ impl HcUpMix {
         let packed =
             executor.weight_buffer_from_u32(&interleave(source.packed_data(), RANK / 4)?)?;
         Ok(Some(Self {
+            pso: pso.clone(),
             packed,
             scales,
             biases,
@@ -116,25 +143,9 @@ impl HcUpMix {
         {
             return Err(InferError::Dimension("HC up/mix row span".into()));
         }
-        let pso = cached_pipeline(&executor.hc_up_mix, || {
-            let source = format!(
-                "{}{}\n{}",
-                flags::nax_source_prelude(),
-                executor.na_source,
-                include_str!("hc_up_mix.metal")
-            );
-            let library = compile_library(&executor.device, &source, false, KERNEL)?;
-            let pso = pipeline(&library, &executor.device, KERNEL)?;
-            if pso.thread_execution_width() != 32 || pso.max_total_threads_per_threadgroup() < 128 {
-                return Err(InferError::Metal(
-                    "HC up/mix requires four SIMD groups of 32".into(),
-                ));
-            }
-            Ok(pso)
-        })?;
         let mut input = LinearNaxInput::new(low, rows, RANK);
         let lhs = input.bf16_input(executor, encoder)?;
-        encoder.bind_pipeline(pso)?;
+        encoder.bind_pipeline(&self.pso)?;
         for (index, buffer) in [&**lhs, &self.packed, &self.scales, &self.biases, normed, x]
             .into_iter()
             .enumerate()
@@ -152,11 +163,20 @@ impl HcUpMix {
         encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new((HIDDEN / SLICE) as u64, rows.div_ceil(64) as u64, 1),
-            MTLSize::new(128, 1, 1),
+            MTLSize::new(THREADS, 1, 1),
         );
         post_dispatch_barrier(&encoder);
         Ok(())
     }
+}
+
+#[test]
+fn hc_up_mix_threadgroup_cpu() {
+    assert!(supports_threadgroup(32, 128));
+    assert!(supports_threadgroup(32, 256));
+    assert!(!supports_threadgroup(32, 127));
+    assert!(!supports_threadgroup(16, 128));
+    assert!(!supports_threadgroup(64, 128));
 }
 
 #[test]

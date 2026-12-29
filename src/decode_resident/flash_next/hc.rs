@@ -994,6 +994,9 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     }) {
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "up/mix")?;
+        // NOTE: Fusion writes only f32 x. Any future consumer of mix side
+        // outputs (such as a bf16 copy of x) must disable fusion here or
+        // have the fused kernel emit those outputs too.
         return up_mix.encode(executor, encoder, &scratch.low, &scratch.normed, x, rows);
     }
     #[cfg(feature = "devtools")]
