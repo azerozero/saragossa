@@ -29,7 +29,20 @@ fn whisper_projection_synthetic() -> Result<()> {
             let cb = ex.queue.new_command_buffer();
             let enc = cb.new_compute_command_encoder();
             let guard = EncoderEndGuard::new(enc);
-            ex.encode_proj_gemm(enc, false, &lhs, &lhs, &proj, &out, rows, d, d)?;
+            ex.encode_proj_gemm(
+                enc,
+                WhisperGemm {
+                    na: false,
+                    shared: AudioOps::resolve().whisper,
+                },
+                &lhs,
+                &lhs,
+                &proj,
+                &out,
+                rows,
+                d,
+                d,
+            )?;
             ex.encode_proj_bias(enc, &out, proj.bias.as_ref(), rows, d)?;
             let offset = byte_len::<f32>(d)?;
             ex.encode_decode_attn_qmv(enc, &lhs, &proj, &kv, offset, d, d)?;

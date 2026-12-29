@@ -1,5 +1,6 @@
 //! Audio witnesses keep only valid rows and preserve call boundaries.
 use super::*;
+use crate::runtime_flags::{self as flags, with_audio_ops, AudioOps};
 use sha2::{Digest, Sha256};
 
 pub(crate) fn floats(name: &str, data: &[f32]) {
@@ -13,19 +14,49 @@ pub(crate) fn floats(name: &str, data: &[f32]) {
 pub(crate) fn replay(family: &str, run: impl Fn() -> Result<()>) -> Result<()> {
     let math = crate::runtime_flags::metal_flags::metal_fast_math_enabled();
     eprintln!("ops9-policy {family} math={}", u8::from(math));
-    let trace = capture(|| {
-        let paths = crate::metal_backend::capture_dispatch_paths(&run)?;
-        if !paths.is_empty() {
-            let hash = Sha256::digest(paths.join("\n").as_bytes());
-            terminal(
-                "dispatches",
-                hash.chunks_exact(4)
-                    .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-                    .collect(),
-            );
+    let observe = |ops| {
+        with_audio_ops(ops, || {
+            capture(|| {
+                let paths = crate::metal_backend::capture_dispatch_paths(&run)?;
+                if !paths.is_empty() {
+                    let hash = Sha256::digest(paths.join("\n").as_bytes());
+                    terminal(
+                        "dispatches",
+                        hash.chunks_exact(4)
+                            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                            .collect(),
+                    );
+                }
+                Ok(())
+            })
+        })
+    };
+    let selected = AudioOps::resolve();
+    let trace = observe(selected)?;
+    let synthetic = family == "whisper-synthetic" && flags::env_var_exact("OPS9_DRIVER").is_none();
+    if family.starts_with("whisper") {
+        assert_eq!(trace.visited.contains("shared_whisper"), selected.whisper);
+        if synthetic || flags::ops_shadow() {
+            // NOTE: A separate executor and fresh KV are essential. Never
+            // replay a second append on the live cache.
+            let other = observe(AudioOps {
+                whisper: !selected.whisper,
+                ..selected
+            })?;
+            assert_eq!(other.visited.contains("shared_whisper"), !selected.whisper);
+            assert_eq!(trace.words.len(), other.words.len());
+            for ((a, x), (b, y)) in trace.words.iter().zip(&other.words) {
+                assert_eq!(a, b);
+                assert_eq!(x.len(), y.len(), "{a}");
+                assert_eq!(
+                    x.iter().zip(y).position(|(u, v)| u != v),
+                    None,
+                    "first word in {a}"
+                );
+            }
+            eprintln!("ops9-shadow {family} ok");
         }
-        Ok(())
-    })?;
+    }
     assert!(!trace.words.is_empty());
     for (index, (name, words)) in trace.words.iter().enumerate() {
         assert!(!words.is_empty(), "{name}");
