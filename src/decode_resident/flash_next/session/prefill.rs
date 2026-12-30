@@ -1023,7 +1023,9 @@ impl FlashNextSession {
         }
         encoders.end();
         #[cfg(feature = "devtools")]
-        self.resolve_profile(profiler, command_buffer);
+        {
+            self.profiler = profiler;
+        }
         trace.finish("encode", encoding);
         let mut staged = Ok(());
         let committed = {
@@ -1039,7 +1041,11 @@ impl FlashNextSession {
             };
             profile.submit(trace, command_buffer, Some(&mut stage_next))
         };
-        self.finish_submission::<crate::metal_backend::observer::Active>(committed, base.0 + rows)?;
+        self.finish_submission::<crate::metal_backend::observer::Active>(
+            command_buffer,
+            committed,
+            base.0 + rows,
+        )?;
         self.ple_state.context = after_chunk;
         staged?;
         encoded
