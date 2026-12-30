@@ -1,5 +1,9 @@
 //! Test-only timing for the measured warm AR request. Keep the writer and
 //! JSON work outside TTFT. The discarded pass and other threads stay quiet.
+//!
+//! An active trace sink switches submissions to the measured path, routes
+//! reset blits through it and adds per-phase clock reads. Traces are for
+//! attribution only. Never compare traced TTFT with untraced TTFT.
 
 use super::{flash, Duration, Instant, RefCell};
 

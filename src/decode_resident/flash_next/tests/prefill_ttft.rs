@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 /// One observation per process. Warm the actual prompt and session, then
 /// time through the first token without allocating oracle readback buffers.
+///
+/// With tracing enabled, use TTFT for attribution only. Never compare
+/// traced TTFT with untraced TTFT.
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DIAG_IDS"]
 fn qwen4_warm_prefill_ttft() -> DiagResult {
@@ -89,6 +92,9 @@ fn warm_prefill(oracle: bool, mtp: bool) -> DiagResult {
                     let (ttft, first) = mtp_first(&mut session, &ids)?;
                     return Ok((ttft, None, first));
                 }
+                // An active sink selects measured submits, reroutes reset blits
+                // and adds per-phase clock reads inside TTFT. This trace is for
+                // attribution only and cannot be compared with untraced TTFT.
                 let capture = (!slot.warm)
                     .then(|| crate::chrome_trace::warm::Request::start(session.trace))
                     .flatten();
