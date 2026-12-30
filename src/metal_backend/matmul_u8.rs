@@ -4,7 +4,8 @@ use super::*;
 use crate::runtime_flags::DnU8Gemm;
 
 pub(super) const U8_PARTIALS: &str = "qwen4_u8_split_partials";
-const U8_UNROLL_BASE: usize = 12;
+pub(super) const U8_UNROLL_BASE: usize = 12;
+pub(super) const U8_MIN_ROWS: usize = 32;
 pub(super) const U8_PIPELINES: [&str; 14] = [
     "gemm_nax_u8_gs64_m32n32",
     "gemm_nax_u8_gs64_m32n32_vec",
@@ -189,7 +190,7 @@ impl MetalExecutor {
         let view = U8TiledWeight::from_weight(weight)?;
         // Keep small-row production fallbacks; the G0 harness calls the family
         // directly at M=1/31 to exercise masked fragments.
-        if rows < 32 || !qmm_na_fused_tiled_enabled() {
+        if rows < U8_MIN_ROWS || !qmm_na_fused_tiled_enabled() {
             return None;
         }
         let shared = view.gs == 128 && qwen4_shared_tiled();

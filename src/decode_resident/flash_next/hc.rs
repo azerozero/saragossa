@@ -16,7 +16,7 @@ use super::kernels::{FlashNextKernels, HcDecodeKernels};
 use super::ple::encode_rms_norm_1p;
 use super::{dispatch_1d, set_value};
 use crate::metal_backend::{
-    post_dispatch_barrier, LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers,
+    post_dispatch_barrier, HcUpMix, LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers,
 };
 use crate::runtime_flags::TiledPrecision;
 use crate::Result;
@@ -27,6 +27,8 @@ pub(crate) struct HcWeights {
     pub(crate) norm: Buffer,
     pub(crate) down: MetalLinearWeightBuffers,
     pub(crate) up: MetalLinearWeightBuffers,
+    /// Stream-aligned copy for FAST trunk prefill only.
+    pub(super) up_mix: Option<HcUpMix>,
     /// `[hc, hc·hidden]` in f32; `None` for the final mixer.
     pub(crate) inject: Option<Buffer>,
     /// Load-time bf16 copy for FAST prefill, retained with the session weights.
@@ -549,7 +551,7 @@ pub(crate) struct HcRowsScratch {
     pub(crate) normed_bf16: Option<Buffer>,
     /// `[rows, lowrank]` (SiLU output, input of the up projection).
     pub(crate) low: Buffer,
-    /// `[rows, width]`.
+    /// `[rows, width]`, or just the small fallback tails for fused AR prefill.
     pub(crate) up: Buffer,
     /// `[rows, hc·INJECT_CHUNKS]`.
     pub(crate) inject: Buffer,
@@ -982,6 +984,21 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
         MTLSize::new(256, 1, 1),
     );
     post_dispatch_barrier(&encoder);
+    // Only the ordinary FAST row site may bypass the canonical up buffer.
+    // Seed, strict verification and the shared projection oracle retain it.
+    if let Some(up_mix) = weights.up_mix.as_ref().filter(|_| {
+        fast_norm_ready.is_some()
+            && projection.is_none()
+            && rows >= HcUpMix::MIN_ROWS
+            && HcUpMix::requested(dims.hc, dims.hidden, dims.lowrank)
+    }) {
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "up/mix")?;
+        // NOTE: Fusion writes only f32 x. Any future consumer of mix side
+        // outputs (such as a bf16 copy of x) must disable fusion here or
+        // have the fused kernel emit those outputs too.
+        return up_mix.encode(executor, encoder, &scratch.low, &scratch.normed, x, rows);
+    }
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "up")?;
     if seed {

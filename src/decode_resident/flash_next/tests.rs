@@ -217,6 +217,7 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
             },
             up: up_gpu.clone(),
             inject: with_inject.then(|| inject_gpu.clone()),
+            up_mix: None,
             inject_bf16: None,
         };
         let h_buf = buffer(&executor, &h_data);
@@ -2600,6 +2601,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
         down: down.clone(),
         up: up.clone(),
         inject: Some(inject.clone()),
+        up_mix: None,
         inject_bf16: None,
     };
     let no_inject = HcWeights {
@@ -2607,6 +2609,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
         down: down.clone(),
         up: up.clone(),
         inject: None,
+        up_mix: None,
         inject_bf16: None,
     };
     time("mix without injection", &|e| {

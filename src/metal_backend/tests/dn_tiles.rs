@@ -21,7 +21,7 @@ pub(crate) fn profile(
     let source = format!(
         "{}#define DN_TILE_PROBE\n{}",
         flags::nax_source_prelude(),
-        ex.dn_na_source
+        ex.na_source
     );
     let lib = compile_library(&ex.device, &source, true, "DeltaNet tile probe")?;
     let large = pipeline(&lib, &ex.device, "dn_m128n64")?;

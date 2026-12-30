@@ -1,5 +1,7 @@
 //! Card 38 G0 oracles. The orchestrator runs these ignored tests under gpulock.
 
+mod up_mix;
+
 use super::*;
 use crate::decode_resident::flash_next::hc::{
     encode_hc_combine_norm_rows, encode_hc_mix_rows_contig_fast, encode_hc_norm_rows,
@@ -173,6 +175,7 @@ fn hc_down_flags_g0() -> Result<()> {
         down: u8_weight(&executor, &mut rng, DIMS.lowrank, DIMS.width(), 0.02)?.0,
         up: u8_weight(&executor, &mut rng, DIMS.width(), DIMS.lowrank, 0.02)?.0,
         inject: Some(buffer(&executor, &inject)),
+        up_mix: None,
         inject_bf16: Some(executor.weight_buffer_from_f32_as_bf16(&inject)?),
     };
     with_qwen4_prefill_fast(false, || {

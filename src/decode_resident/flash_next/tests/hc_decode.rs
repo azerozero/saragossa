@@ -96,6 +96,7 @@ fn check_verify_rows() -> Result<()> {
             down: u8_weight(&executor, &mut rng, lowrank + 1, width, 0.02)?.0,
             up: u8_weight(&executor, &mut rng, width + 1, lowrank, 0.05)?.0,
             inject: None,
+            up_mix: None,
             inject_bf16: None,
         };
         skip_first_row(&mut weights.down);
@@ -254,6 +255,7 @@ fn check_intermediates(mode: Mode) -> Result<()> {
             },
             inject: (case != Case::FinalMixer)
                 .then(|| buffer(&executor, &rng.fill(dims.hc * width, -0.02, 0.02))),
+            up_mix: None,
             inject_bf16: None,
         };
         let h = buffer(&executor, &rng.fill(width, -2.0, 2.0));

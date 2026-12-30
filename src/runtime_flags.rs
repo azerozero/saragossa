@@ -1057,6 +1057,22 @@ fn qwen4_hc_flag(index: usize, name: &str, cached: &'static OnceLock<bool>) -> b
     qwen4_prefill_fast() && *cached.get_or_init(|| env_flag(name, true))
 }
 
+/// Opt in to the four-stream HC up epilogue only for FAST row prefill.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_up_mix() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_HC_UP_MIX_TEST_OVERRIDE.get() {
+        return qwen4_prefill_fast() && enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_prefill_fast() && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_HC_UP_MIX", false))
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_hc_up_mix<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_HC_UP_MIX_TEST_OVERRIDE, enabled, run)
+}
+
 /// Emit the shared bf16 input in the HC normalization epilogue.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_bf16_mirror() -> bool {
@@ -1066,6 +1082,7 @@ pub(crate) fn qwen4_hc_bf16_mirror() -> bool {
 
 #[cfg(all(test, gpu_metal))]
 thread_local! {
+    static QWEN4_HC_UP_MIX_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_TEST_OVERRIDE: Cell<Option<[bool; 1]>> = const { Cell::new(None) };
 }
 

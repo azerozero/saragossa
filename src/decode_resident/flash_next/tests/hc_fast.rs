@@ -119,6 +119,7 @@ fn hc_fast_down_up_and_inject_match_exact_synthetic() -> Result<()> {
             down,
             up,
             inject: Some(buffer(&executor, &inject_u8)),
+            up_mix: None,
             inject_bf16: Some(executor.weight_buffer_from_f32_as_bf16(&inject_u8)?),
         },
         HcWeights {
@@ -126,6 +127,7 @@ fn hc_fast_down_up_and_inject_match_exact_synthetic() -> Result<()> {
             down: bf16(&down_dense, dims.lowrank, width)?,
             up: bf16(&up_dense, width, dims.lowrank)?,
             inject: Some(buffer(&executor, &inject_bf16)),
+            up_mix: None,
             inject_bf16: Some(executor.weight_buffer_from_f32_as_bf16(&inject_bf16)?),
         },
     ];
