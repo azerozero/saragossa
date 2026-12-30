@@ -653,6 +653,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn last_hc_combine_waits_for_completion_across_counter_buffers() -> Result<()> {
+        use MTLCommandBufferStatus::{Completed, Scheduled};
+
+        // Brick and stage counts from a 2048-row chunk, then a full buffer,
+        // the first pair in the next buffer and the full stage pool.
+        for pairs in [163, 844, 924, 2048, 2049, STAGE_SAMPLES / 2] {
+            let next = pairs * 2;
+            let hc = SamplePair {
+                brick: Brick::Hc,
+                stage: "combine",
+                start: next - 2,
+                dispatches: 1,
+            };
+            let premature = |_, _| unreachable!("read counters before the last pair closed");
+            assert!(step_timestamps(Scheduled, next, pairs, premature).is_err());
+            assert!(step_timestamps(Completed, next, pairs - 1, premature).is_err());
+
+            let timestamps = step_timestamps(Completed, next, pairs, |i, range| {
+                assert_eq!(range.location, 0);
+                let base = (i * COUNTER_BUFFER_SAMPLES) as u64;
+                Ok((1..=range.length).map(|t| base + t).collect())
+            })?;
+            assert_eq!(timestamps.len(), next);
+            let (begin, end) = hc.window(&timestamps);
+            assert_eq!((begin, end), (next as u64 - 1, next as u64));
+            let mut totals = ProfileTotals::default();
+            totals.accumulate(&hc, begin, end, true);
+            assert_eq!(totals.invalid_pairs, 0);
+            assert_eq!(totals.stages[0].ns, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn moe_seg_cpu_overlapping_encoder_windows() {
         let mut m = MoeWindows::default();
         m.record((10, 50), (40, 70), (30, 80));
