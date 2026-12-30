@@ -126,7 +126,11 @@ fn reserve(next: &mut usize, capacity: usize) -> Option<(usize, usize)> {
 
 // A blit in the sampled command can overlap the last compute pass. Resolve
 // the shared samples on the CPU only once every encoder has finished.
-fn resolve_range(status: MTLCommandBufferStatus, next: usize, closed: usize) -> Result<NSRange> {
+pub(crate) fn resolve_range(
+    status: MTLCommandBufferStatus,
+    next: usize,
+    closed: usize,
+) -> Result<NSRange> {
     ensure_completed(status)?;
     if closed.checked_mul(2) != Some(next) {
         return Err(InferError::Metal(format!(
@@ -139,7 +143,10 @@ fn resolve_range(status: MTLCommandBufferStatus, next: usize, closed: usize) -> 
 // metal-rs 0.33 calculates the copy size from the length of an empty Vec
 // in resolve_counter_range. Check the NSData length and copy it directly.
 #[expect(unsafe_code, reason = "checked Metal timestamp readback from NSData")]
-fn resolve_timestamps(buffer: &metal::CounterSampleBufferRef, range: NSRange) -> Result<Vec<u64>> {
+pub(crate) fn resolve_timestamps(
+    buffer: &metal::CounterSampleBufferRef,
+    range: NSRange,
+) -> Result<Vec<u64>> {
     use objc::runtime::{Object, Sel};
     use objc::Message;
 

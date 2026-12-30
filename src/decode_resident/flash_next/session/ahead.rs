@@ -102,7 +102,7 @@ impl ArSteps<'_> {
                 }
                 self.next = done.next;
             });
-            s.finish_submission::<O>(result, end)?;
+            s.publish_position(result, end)?;
             #[cfg(all(test, feature = "devtools"))]
             if prepared {
                 s.prepared_steps[0] += 1;
@@ -344,7 +344,7 @@ impl VerifyAhead {
         let result =
             command.submit_with::<O>(|command| profile.submit::<O>("verify", command, stage));
         profile.span("counter_readback", |_| {
-            s.finish_submission::<O>(result, self.position + 2)
+            s.publish_position(result, self.position + 2)
         })?;
         #[cfg(all(test, feature = "devtools"))]
         {

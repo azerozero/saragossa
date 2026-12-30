@@ -1043,32 +1043,29 @@ impl FlashNextSession {
         Ok(())
     }
 
-    #[cfg(feature = "devtools")]
-    fn resolve_profile(
-        &mut self,
-        profiler: Option<super::profile::StepProfiler>,
-        command: &metal::CommandBufferRef,
-    ) {
-        self.profiler = profiler;
-        if let Some(profiler) = &self.profiler {
-            profiler.encode_resolve(command);
-        }
-    }
-
     // Once submitted, a failed wait or counter read cannot roll back the GPU.
     // Discard only the incomplete samples and refuse reuse before a reset.
-    fn finish_submission<O: Observer>(&mut self, result: Result<()>, end: usize) -> Result<()> {
+    fn finish_submission<O: Observer>(
+        &mut self,
+        _command: &metal::CommandBufferRef,
+        result: Result<()>,
+        end: usize,
+    ) -> Result<()> {
         #[cfg(feature = "devtools")]
         let result = if O::ENABLED {
             match &mut self.profiler {
                 Some(p) => result
-                    .and_then(|()| p.end_step())
+                    .and_then(|()| p.end_step(_command))
                     .inspect_err(|_| p.abort_step()),
                 None => result,
             }
         } else {
             result
         };
+        self.publish_position(result, end)
+    }
+
+    fn publish_position(&mut self, result: Result<()>, end: usize) -> Result<()> {
         crate::qwen4_generation::publish_position(
             result,
             &mut self.poisoned,
@@ -1405,12 +1402,12 @@ impl FlashNextSession {
         }
         #[cfg(feature = "devtools")]
         if O::ENABLED {
-            self.resolve_profile(profiler, command_buffer);
+            self.profiler = profiler;
         }
         O::observe(|| trace.finish("encode", encoding));
         let submitted = profile.submit::<O>("verify", command_buffer, trace);
         profile.span("counter_readback", |_| {
-            self.finish_submission::<O>(submitted, base.0 + rows)
+            self.finish_submission::<O>(command_buffer, submitted, base.0 + rows)
         })?;
         O::observe(|| trace.emit_sections(command_buffer, self.sections.as_deref()));
         Ok(pending)
@@ -2681,13 +2678,14 @@ impl FlashNextSession {
         let encode = encode_started.elapsed();
         #[cfg(feature = "devtools")]
         if O::ENABLED {
-            self.resolve_profile(profiler, command_buffer);
+            self.profiler = profiler;
         }
         O::observe(|| {
             trace.host("staging", host_started, host);
             trace.host("encode", encode_started, encode);
         });
         self.finish_submission::<O>(
+            command_buffer,
             if !O::ENABLED && head {
                 O::submit(command_buffer, trace)
             } else {
@@ -3063,9 +3061,6 @@ impl FlashNextSession {
         #[cfg(all(test, feature = "devtools"))]
         {
             self.draft_profile = profile;
-            if let Some(p) = &self.draft_profile {
-                p.encode_resolve(command_buffer);
-            }
         }
         O::observe(|| trace.finish("encode", encoding));
         let submitted = if matches!(
@@ -3103,7 +3098,7 @@ impl FlashNextSession {
         };
         #[cfg(all(test, feature = "devtools"))]
         if let Some(p) = &mut self.draft_profile {
-            p.end_step()
+            p.end_step(command_buffer)
                 .inspect_err(|_| p.abort_step())
                 .map_err(engaged)?;
         }

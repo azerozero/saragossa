@@ -9,12 +9,12 @@
 //! One verification call counts as one step, regardless of its row count.
 
 use metal::{
-    Buffer, CommandBufferRef, ComputePassDescriptor, CounterSampleBuffer,
-    CounterSampleBufferDescriptor, Device, MTLResourceOptions, MTLStorageMode, NSRange,
+    CommandBufferRef, ComputePassDescriptor, CounterSampleBuffer, CounterSampleBufferDescriptor,
+    Device, MTLCommandBufferStatus, MTLStorageMode, NSRange,
 };
 
 use super::encoders::Brick;
-use crate::metal_backend::read_u32_buffer;
+use crate::metal_backend::{resolve_timestamp_range, resolve_timestamps};
 use crate::{InferError, Result};
 
 mod intervals;
@@ -32,6 +32,27 @@ const STAGE_SAMPLES: usize = 32768;
 /// Pool these buffers so stage profiling keeps its per-chunk capacity.
 const COUNTER_BUFFER_SAMPLES: usize = 4096;
 
+// A resolve blit can overlap the last compute encoder (HC combine in row
+// prefill). Read shared counters only after completion, preserving global
+// pair indices across the zero-based ranges of the individual buffers.
+fn step_timestamps(
+    status: MTLCommandBufferStatus,
+    next: usize,
+    pairs: usize,
+    mut read: impl FnMut(usize, NSRange) -> Result<Vec<u64>>,
+) -> Result<Vec<u64>> {
+    let range = resolve_timestamp_range(status, next, pairs)?;
+    if next <= COUNTER_BUFFER_SAMPLES {
+        return read(0, range);
+    }
+    let mut timestamps = Vec::with_capacity(next);
+    for (index, start) in (0..next).step_by(COUNTER_BUFFER_SAMPLES).enumerate() {
+        let count = (next - start).min(COUNTER_BUFFER_SAMPLES);
+        timestamps.extend(read(index, NSRange::new(0, count as u64))?);
+    }
+    Ok(timestamps)
+}
+
 /// True if brick or sub-step profiling is requested.
 pub(crate) fn profile_requested() -> bool {
     matches!(
@@ -43,7 +64,6 @@ pub(crate) fn profile_requested() -> bool {
 /// Accumulated GPU time per brick.
 pub(crate) struct StepProfiler {
     samples: Vec<CounterSampleBuffer>,
-    resolved: Buffer,
     capacity: usize,
     stages: bool,
     next: usize,
@@ -62,6 +82,12 @@ struct SamplePair {
     stage: &'static str,
     start: usize,
     dispatches: u64,
+}
+
+impl SamplePair {
+    fn window(&self, timestamps: &[u64]) -> (u64, u64) {
+        (timestamps[self.start], timestamps[self.start + 1])
+    }
 }
 
 /// CPU-only accumulation shared by the GPU readback and the report test.
@@ -439,13 +465,8 @@ impl StepProfiler {
                     .map_err(|e| InferError::Metal(format!("MTLCounterSampleBuffer : {e}")))?,
             );
         }
-        let resolved = device.new_buffer(
-            (capacity * std::mem::size_of::<u64>()) as u64,
-            MTLResourceOptions::StorageModeShared,
-        );
         Ok(Self {
             samples,
-            resolved,
             capacity,
             stages,
             next: 0,
@@ -546,34 +567,12 @@ impl StepProfiler {
         self.next = 0;
     }
 
-    /// Encodes the counter resolution after the compute encoders.
-    pub(crate) fn encode_resolve(&self, command_buffer: &CommandBufferRef) {
-        let blit = command_buffer.new_blit_command_encoder();
-        // NOTE: Resolve into contiguous global sample slots so readback and
-        // timestamp pairs retain their order across counter buffer boundaries.
-        let mut start = 0;
-        for samples in &self.samples {
-            let count = (self.next - start).min(COUNTER_BUFFER_SAMPLES);
-            blit.resolve_counters(
-                samples,
-                NSRange::new(0, count as u64),
-                &self.resolved,
-                (start * std::mem::size_of::<u64>()) as u64,
-            );
-            start += count;
-            if start == self.next {
-                break;
-            }
-        }
-        blit.end_encoding();
-    }
-
     /// Accumulates the finished step (after waiting for the command buffer).
     ///
     /// # Errors
     ///
-    /// Returns an error if reading back the resolved buffer fails.
-    pub(crate) fn end_step(&mut self) -> Result<()> {
+    /// Returns an error if the command is incomplete or counter resolution fails.
+    pub(crate) fn end_step(&mut self, command: &CommandBufferRef) -> Result<()> {
         self.close_pair();
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_readback) {
@@ -581,28 +580,31 @@ impl StepProfiler {
                 "injected counter readback failure".into(),
             ));
         }
-        let words = read_u32_buffer(&self.resolved, 2 * self.next)?;
-        let at = |i: usize| u64::from(words[2 * i]) | (u64::from(words[2 * i + 1]) << 32);
+        let timestamps =
+            step_timestamps(command.status(), self.next, self.pairs.len(), |i, range| {
+                resolve_timestamps(&self.samples[i], range)
+            })?;
         #[cfg(test)]
         if self.stages {
             // Only match adjacent stages in this chunk and layer. Keep the
             // original additive report and all encoder boundaries intact.
-            let window = |p: &SamplePair| (at(p.start), at(p.start + 1));
             for group in self.pairs.windows(3) {
                 if group.iter().all(|p| p.brick == Brick::Moe)
                     && group[0].stage == "gate/up"
                     && group[1].stage == "down"
                     && group[2].stage == "shared expert"
                 {
-                    self.totals
-                        .moe
-                        .record(window(&group[0]), window(&group[1]), window(&group[2]));
+                    self.totals.moe.record(
+                        group[0].window(&timestamps),
+                        group[1].window(&timestamps),
+                        group[2].window(&timestamps),
+                    );
                 }
             }
         }
         for pair in &self.pairs {
-            self.totals
-                .accumulate(pair, at(pair.start), at(pair.start + 1), self.stages);
+            let (begin, end) = pair.window(&timestamps);
+            self.totals.accumulate(pair, begin, end, self.stages);
         }
         self.totals.finish_step(
             crate::metal_backend::decode_profile_thread_dispatches()
@@ -649,6 +651,40 @@ impl StepProfiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_hc_combine_waits_for_completion_across_counter_buffers() -> Result<()> {
+        use MTLCommandBufferStatus::{Completed, Scheduled};
+
+        // Brick and stage counts from a 2048-row chunk, then a full buffer,
+        // the first pair in the next buffer and the full stage pool.
+        for pairs in [163, 844, 924, 2048, 2049, STAGE_SAMPLES / 2] {
+            let next = pairs * 2;
+            let hc = SamplePair {
+                brick: Brick::Hc,
+                stage: "combine",
+                start: next - 2,
+                dispatches: 1,
+            };
+            let premature = |_, _| unreachable!("read counters before the last pair closed");
+            assert!(step_timestamps(Scheduled, next, pairs, premature).is_err());
+            assert!(step_timestamps(Completed, next, pairs - 1, premature).is_err());
+
+            let timestamps = step_timestamps(Completed, next, pairs, |i, range| {
+                assert_eq!(range.location, 0);
+                let base = (i * COUNTER_BUFFER_SAMPLES) as u64;
+                Ok((1..=range.length).map(|t| base + t).collect())
+            })?;
+            assert_eq!(timestamps.len(), next);
+            let (begin, end) = hc.window(&timestamps);
+            assert_eq!((begin, end), (next as u64 - 1, next as u64));
+            let mut totals = ProfileTotals::default();
+            totals.accumulate(&hc, begin, end, true);
+            assert_eq!(totals.invalid_pairs, 0);
+            assert_eq!(totals.stages[0].ns, 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn moe_seg_cpu_overlapping_encoder_windows() {

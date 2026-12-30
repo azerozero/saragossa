@@ -74,6 +74,8 @@ pub(crate) use hc_up_mix::HcUpMix;
 mod kernel_timing;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use kernel_timing::device_counter_sets;
+#[cfg(feature = "devtools")]
+pub(crate) use kernel_timing::{resolve_range as resolve_timestamp_range, resolve_timestamps};
 pub(crate) use kernel_timing::{DispatchSlot, KernelTiming, Passes};
 mod lightbatch_duo;
 mod lightbatch_multi;
