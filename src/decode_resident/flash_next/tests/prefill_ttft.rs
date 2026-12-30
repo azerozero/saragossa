@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 /// One observation per process. Warm the actual prompt and session, then
 /// time through the first token without allocating oracle readback buffers.
+///
+/// With tracing enabled, use TTFT for attribution only. Never compare
+/// traced TTFT with untraced TTFT.
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DIAG_IDS"]
 fn qwen4_warm_prefill_ttft() -> DiagResult {
@@ -89,14 +92,34 @@ fn warm_prefill(oracle: bool, mtp: bool) -> DiagResult {
                     let (ttft, first) = mtp_first(&mut session, &ids)?;
                     return Ok((ttft, None, first));
                 }
+                // An active sink selects measured submits, reroutes reset blits
+                // and adds per-phase clock reads inside TTFT. This trace is for
+                // attribution only and cannot be compared with untraced TTFT.
+                let capture = if slot.warm {
+                    None
+                } else {
+                    crate::chrome_trace::warm::Request::start(
+                        session.trace,
+                        prefix.len().div_ceil(expected),
+                        session.draft_target().config.layer_kinds.len(),
+                    )
+                };
                 let started = Instant::now();
+                let mut phase = crate::chrome_trace::warm::Phase::new("probe", "begin prompt");
                 session.begin_prompt(false)?;
+                phase.next("prefill");
                 session.prefill(prefix)?;
                 let prefill = started.elapsed();
+                phase.next("step");
                 let step = session.step(last, false, false)?;
-                Ok((started.elapsed(), Some(prefill), step.argmax))
+                let ttft = started.elapsed();
+                drop(phase);
+                if let Some(capture) = capture {
+                    capture.finish(started, prefill, ttft);
+                }
+                Ok((ttft, Some(prefill), step.argmax))
             };
-            // Trace only the discarded request. Counters below are outside the clock.
+            // Capture dispatch paths only on the discarded request.
             let mut dn = [0; 2];
             let mut ba_nax = None;
             let (ttft, prefill, first) = if slot.warm && (campaign || !mtp) {

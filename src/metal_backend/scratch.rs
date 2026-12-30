@@ -119,6 +119,8 @@ impl ScratchPool {
         storage: MTLResourceOptions,
         shape: [usize; 2],
     ) -> Result<ScratchLease> {
+        #[cfg(test)]
+        let _scratch = crate::chrome_trace::warm::Phase::new("scratch", "session lease");
         self.lease_with::<E>(label, storage, shape, |bytes| {
             let buffer = checked_buffer(device, bytes, storage)?;
             // These allocations bypass the executor's cache counters.

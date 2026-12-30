@@ -337,6 +337,8 @@ pub(crate) fn checked_buffer(
     bytes: u64,
     options: MTLResourceOptions,
 ) -> Result<Buffer> {
+    #[cfg(test)]
+    let _allocation = crate::chrome_trace::warm::Phase::new("allocation", "new Metal buffer");
     // SAFETY: live device; `(NSUInteger, MTLResourceOptions)`, +1 return
     // or nil, checked before taking ownership.
     let raw = unsafe {

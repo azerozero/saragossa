@@ -23,6 +23,8 @@ use super::ple::{encode_ple, encode_rms_norm_1p, stage_rows, PleScratch, PleStat
 use super::prefill_profile::PrefillProfile;
 use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::chrome_trace::flash::{Stage, Tracing};
+#[cfg(test)]
+use crate::chrome_trace::warm::Phase as HostPhase;
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::observer::{Active, DispatchEncoder, Observer};
 use crate::metal_backend::{
@@ -2095,11 +2097,15 @@ impl FlashNextSession {
     ///
     /// Returns a Metal copy or KV truncation error.
     pub(crate) fn reset(&mut self) -> Result<()> {
+        #[cfg(test)]
+        let mut host = HostPhase::new("prompt", "clear prefix state");
         self.clear_prefixes();
         // Invalidated during the restore: a partial failure leaves mixed states,
         // which only a complete `reset` rehabilitates.
         self.poisoned = true;
         self.pending = None;
+        #[cfg(test)]
+        host.next("restore DeltaNet and truncate KV");
         for (index, (state, initial)) in
             self.states.iter_mut().zip(&self.initial_linear).enumerate()
         {
@@ -2127,6 +2133,8 @@ impl FlashNextSession {
                 }
             }
         }
+        #[cfg(test)]
+        host.next("reset PLE and position");
         let c = &self.ckpt.config;
         self.ple_state.reset(c.ngram_size, c.eos);
         self.position = 0;
@@ -2586,6 +2594,8 @@ impl FlashNextSession {
         qwen4_resident_decode: bool,
         profile: &mut impl PrefillProfile,
     ) -> Result<StepOutput> {
+        #[cfg(test)]
+        let mut decode = HostPhase::new("decode host", "last embedding");
         self.check_step()?;
         let host_started = std::time::Instant::now();
         // The capture scratch is not read until after the input gather, so it
@@ -2599,11 +2609,15 @@ impl FlashNextSession {
                 &self.h[0]
             },
         )?;
+        #[cfg(test)]
+        decode.next("last n-gram and PLE");
         let context = self.stage_token_ple::<O>(token)?;
         let host = host_started.elapsed();
 
         // Metadata advanced during encoding, restored if it fails:
         // nothing is submitted, so the GPU has modified nothing.
+        #[cfg(test)]
+        decode.next("step rollback metadata");
         let kv_lens: Vec<Option<usize>> = self
             .states
             .iter()
@@ -2621,6 +2635,8 @@ impl FlashNextSession {
                 self.trace.prefill("prefill replay")
             }
         });
+        #[cfg(test)]
+        decode.next("step command and encoder");
         let encode_started = std::time::Instant::now();
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
@@ -2643,6 +2659,8 @@ impl FlashNextSession {
             index: self.index.clone(),
             residual: None,
         };
+        #[cfg(test)]
+        decode.next("encode last token");
         let encoded = (|| {
             if gpu_embedding {
                 self.encode_embeddings(encoders.at(Brick::Hc)?, &self.capture, &self.h[0], 1)?;
@@ -2656,6 +2674,8 @@ impl FlashNextSession {
                 qwen4_resident_decode,
             )
         })();
+        #[cfg(test)]
+        decode.next("end step encoding");
         let encoded = encoded.and(encoders.end_step(&mut self.sections));
         if let Err(error) = encoded {
             #[cfg(feature = "devtools")]
@@ -2684,6 +2704,8 @@ impl FlashNextSession {
             trace.host("staging", host_started, host);
             trace.host("encode", encode_started, encode);
         });
+        #[cfg(test)]
+        decode.next("step submit through completion");
         self.finish_submission::<O>(
             command_buffer,
             if !O::ENABLED && head {
@@ -2694,6 +2716,8 @@ impl FlashNextSession {
             self.position + 1,
         )?;
         O::observe(|| trace.emit_sections(command_buffer, self.sections.as_deref()));
+        #[cfg(test)]
+        decode.next("publish and read argmax");
         self.ple_state.context = context;
         self.read_step::<O>(head, logits, layers, host, encode)
     }
@@ -3418,6 +3442,8 @@ impl FlashNextSession {
         let mut owned = Vec::new();
         let width = self.hc_dims.width();
         let mut cur = 0_usize;
+        #[cfg(test)]
+        let mut head_phase = HostPhase::new("decode encode", "last trunk");
         let mut decode = HcDecode::new(&self.kernels, qwen4_resident_decode);
         let ctx = LayerEncoder {
             kernels: &self.kernels,
@@ -3543,6 +3569,8 @@ impl FlashNextSession {
         if !head {
             return Ok(());
         }
+        #[cfg(test)]
+        head_phase.next("final mixer");
         let encoder = step_stage!(encoders, Mixer, decode.mix_stage());
         {
             #[cfg(feature = "devtools")]
@@ -3561,6 +3589,8 @@ impl FlashNextSession {
                 stages.as_mut().map(|hook| hook as &mut _),
             )?;
         }
+        #[cfg(test)]
+        head_phase.next("lm_head and argmax");
         let encoder = step_stage!(encoders, LmHead, "projection (may fuse partial argmax)");
         if logits {
             self.executor.encode_matmul_weight_buffers(

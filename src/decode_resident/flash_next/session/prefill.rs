@@ -29,6 +29,8 @@ use super::super::qsa_rows::{
 };
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
+#[cfg(test)]
+use crate::chrome_trace::warm::Phase as HostPhase;
 use crate::metal_backend::observer::{Observer, StageEncoder};
 use crate::metal_backend::ops::linear::ProjectionRows;
 #[cfg(all(test, feature = "devtools"))]
@@ -448,6 +450,8 @@ impl FlashNextSession {
         tokens: usize,
         extra_bytes: impl Fn(usize) -> u64,
     ) -> Result<(usize, MirrorPlan)> {
+        #[cfg(test)]
+        let mut host = HostPhase::new("guard", "workspace fit");
         let guard = crate::memory_guard::process_memory_guard();
         if rows > 1 {
             self.prefill_buffers.take_if(|b| !b.fits(rows));
@@ -455,13 +459,19 @@ impl FlashNextSession {
         loop {
             // NOTE: Halving the chunk can turn a replay tail into a batched
             // sparse row or vice versa. Keep the plan for the accepted shape.
+            #[cfg(test)]
+            host.next("mirror plan and pipelines");
             let mirrors = self.qsa_mirror_plan(rows, tokens)?;
             // NOTE: Each eviction repeats the scratch estimate for the same
             // row count. Cache it per size if guard retries show up in profiles.
+            #[cfg(test)]
+            host.next("scratch budget");
             let bytes = self
                 .row_prefill_bytes(rows, tokens)?
                 .saturating_add(extra_bytes(rows));
             // Release optional checkpoints before changing the cold shape.
+            #[cfg(test)]
+            host.next("memory admission");
             match mirrors.admit(guard, bytes) {
                 Ok(plan) => return Ok((rows, plan)),
                 Err(error) => {
@@ -481,10 +491,16 @@ impl FlashNextSession {
         if let Some(buffers) = self.prefill_buffers.take().filter(|b| b.fits(rows)) {
             return Ok(buffers);
         }
+        #[cfg(test)]
+        let mut host = HostPhase::new("allocation", "row buffers");
         let fast = fast_prefill_projections(rows, false);
         let mut buffers = Box::new(self.allocate_row_buffers(rows, fast));
         if fast {
+            #[cfg(test)]
+            host.next("prepare FAST pipelines");
             self.kernels.prepare_fast_prefill(self.executor.device())?;
+            #[cfg(test)]
+            host.next("HC and PLE scratch");
             let mirror_bytes = hc_bf16_mirror_bytes(self.hc_dims, rows);
             if mirror_bytes > 0 {
                 buffers.hc.normed_bf16 = Some(
@@ -755,6 +771,8 @@ impl FlashNextSession {
         mut visit: Option<&mut ResidualVisitor<'_, P>>,
         profile: &mut P,
     ) -> Result<()> {
+        #[cfg(test)]
+        let mut host = HostPhase::new("prefill host", "setup");
         let _observation = self.trace.observe();
         let seed = visit.is_some();
         let embedding_bytes = (self.ckpt.config.hidden * std::mem::size_of::<f32>()) as u64;
@@ -787,6 +805,8 @@ impl FlashNextSession {
         }
         // A smaller chunk under memory pressure changes the bits only where the
         // exact NA applies (chunks of 32 rows or more), within K2.
+        #[cfg(test)]
+        host.next("guard");
         let (rows, mirrors) =
             self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len(), extra_bytes)?;
         profile.rows(rows);
@@ -796,6 +816,8 @@ impl FlashNextSession {
         }
         // Guard the full cold shape first. A smaller guarded chunk can select
         // different kernels, even when it divides a checkpoint exactly.
+        #[cfg(test)]
+        host.next("prefix check");
         let reused = self.rewind_prefix(tokens, rows, mtp_prompt)?;
         if reused == tokens.len() {
             return Ok(());
@@ -808,14 +830,22 @@ impl FlashNextSession {
             return Ok(());
         }
         // NOTE: A failed mirror allocation must leave reusable row buffers in place.
+        #[cfg(test)]
+        host.next("allocate QSA mirrors");
         let mirrors = mirrors.allocate(self.executor.device())?;
+        #[cfg(test)]
+        host.next("acquire workspace");
         let mut buffers = self.prefill_row_buffers(rows)?;
+        #[cfg(test)]
+        host.next("chunks and context");
         buffers.qsa_mirrors = mirrors;
         let mut chunks = tokens[reused..].chunks(rows).enumerate().peekable();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
         // (slot i % 2); a single-token chunk (only the last) is a replay.
         let mut context = self.ple_state.context.clone();
         if let Some((_, first)) = chunks.peek() {
+            #[cfg(test)]
+            host.next("stage first");
             let trace = self.trace.prefill("prefill chunk");
             let staging = trace.start();
             self.stage_chunk::<crate::metal_backend::observer::Active>(
@@ -827,6 +857,8 @@ impl FlashNextSession {
             )?;
             trace.finish("staging", staging);
         }
+        #[cfg(test)]
+        host.next("chunk loop");
         while let Some((i, chunk)) = chunks.next() {
             if chunk.len() == 1 {
                 self.replay_profiled(chunk[0], profile)?;
@@ -871,6 +903,8 @@ impl FlashNextSession {
         }
         // All submissions and visitors are synchronous. Discard the workspace
         // on any error above, including staging or a failed completion.
+        #[cfg(test)]
+        host.next("release mirrors and retain workspace");
         buffers.qsa_mirrors.clear();
         self.prefill_buffers = Some(buffers);
         Ok(())
@@ -912,6 +946,8 @@ impl FlashNextSession {
         context: &mut NgramContext,
         mut contexts: Option<&mut Vec<NgramContext>>,
     ) -> Result<()> {
+        #[cfg(test)]
+        let mut host = HostPhase::new("staging", "validate ids");
         let c = &self.ckpt.config;
         if tokens.iter().any(|&t| t >= c.vocab) {
             return Err(InferError::Shape(format!(
@@ -919,7 +955,11 @@ impl FlashNextSession {
             )));
         }
         let p = &self.ckpt.ngram_params;
+        #[cfg(test)]
+        host.next("embedding reads and upload");
         self.stage_embeddings::<O>(tokens, &buffers.input[slot])?;
+        #[cfg(test)]
+        host.next("n-gram ids");
         let mut ple_ids = Vec::new();
         for (r, &token) in tokens.iter().enumerate() {
             let ids = context.step(
@@ -938,6 +978,8 @@ impl FlashNextSession {
                 contexts.push(context.clone());
             }
         }
+        #[cfg(test)]
+        host.next("PLE gather and upload");
         if let Some(ple) = &buffers.ple {
             stage_rows_batch::<O>(&self.ckpt, &ple_ids, &ple.input[slot])?;
         }
@@ -957,6 +999,8 @@ impl FlashNextSession {
         next: Option<(&[usize], usize)>,
         profile: &mut impl PrefillProfile,
     ) -> Result<usize> {
+        #[cfg(test)]
+        let mut host = HostPhase::new("chunk", "checks and rollback metadata");
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let rows = tokens.len();
@@ -978,6 +1022,8 @@ impl FlashNextSession {
                 LayerState::Linear(_) => None,
             })
             .collect();
+        #[cfg(test)]
+        host.next("new command and encoder");
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
         // Profiling (devtools): one profiled "step" per chunk.
@@ -993,12 +1039,16 @@ impl FlashNextSession {
         };
         #[cfg(not(feature = "devtools"))]
         let mut encoders: Encoders<'_> = Encoders::single(command_buffer);
+        #[cfg(test)]
+        host.next("encode input");
         let encoded = crate::metal_backend::with_row_exact_matmuls(|| {
             // The staged streams become the residual rows on the GPU, so the
             // host may restage `input[slot]` once this buffer completes.
             let encoder = row_stage!(encoders, Hc, "input copy");
             self.encode_embeddings(encoder, &buffers.input[slot], &buffers.h[0], rows)?;
             post_dispatch_barrier(&encoder);
+            #[cfg(test)]
+            host.next("encode trunk");
             self.encode_rows(&mut encoders, buffers, rows, base.0, slot, None)
         });
         if let Err(error) = encoded {
@@ -1021,16 +1071,22 @@ impl FlashNextSession {
             }
             return Err(error);
         }
+        #[cfg(test)]
+        host.next("end encoding");
         encoders.end();
         #[cfg(feature = "devtools")]
         {
             self.profiler = profiler;
         }
         trace.finish("encode", encoding);
+        #[cfg(test)]
+        host.next("submit through completion");
         let mut staged = Ok(());
         let committed = {
             let mut stage_next = || {
                 if let Some((next, next_slot)) = next {
+                    #[cfg(test)]
+                    let _next = HostPhase::new("overlap", "stage next");
                     let staging = trace.start();
                     staged = self.stage_chunk::<crate::metal_backend::observer::Active>(
                         buffers, next_slot, next, context, None,
@@ -1041,6 +1097,8 @@ impl FlashNextSession {
             };
             profile.submit(trace, command_buffer, Some(&mut stage_next))
         };
+        #[cfg(test)]
+        host.next("publish state");
         self.finish_submission::<crate::metal_backend::observer::Active>(
             command_buffer,
             committed,
@@ -1184,6 +1242,8 @@ impl FlashNextSession {
         slot: usize,
         verify: Option<&VerifyBuffers>,
     ) -> Result<usize> {
+        #[cfg(test)]
+        let mut brick = HostPhase::new("encode", "projection policy and scratch");
         let c = &self.ckpt.config;
         let (hidden, top_k, ple_layer) = (c.hidden, c.top_k, c.ple_layer);
         // Each layer finishes reading its scratch before the next writes it.
@@ -1224,6 +1284,8 @@ impl FlashNextSession {
                 crate::metal_backend::ops::shadow::layer(index);
             }
             if index == ple_layer {
+                #[cfg(test)]
+                brick.next("PLE");
                 let encoder = row_stage!(encoders, Ple, "lookup/project/gate (merged)");
                 if fast {
                     let scratch = buffers.ple.as_ref().ok_or_else(|| {
@@ -1291,6 +1353,8 @@ impl FlashNextSession {
             }
             let layer = &self.weights.layers[index];
             // Attention hyper-connection of all rows, into `x`.
+            #[cfg(test)]
+            brick.next("attention HC");
             self.mix_hc_rows(encoders, buffers, &layer.attn_hc, rows, cur, &mut hc)?;
             #[cfg(all(test, feature = "devtools"))]
             if row_trace::begin_layer(index) {
@@ -1322,6 +1386,8 @@ impl FlashNextSession {
             }
             match (&layer.mixer, &mut self.states[index]) {
                 (MixerWeights::Linear(w), LayerState::Linear(state)) => {
+                    #[cfg(test)]
+                    brick.next("DeltaNet");
                     let encoder = row_stage!(encoders, DeltaNet, "in_proj");
                     // Clones retain buffer handles, not state data. The row
                     // encoder captures SSM after each scan row and reconstructs
@@ -1368,6 +1434,8 @@ impl FlashNextSession {
                     linear_index += 1;
                 }
                 (MixerWeights::Full(w), LayerState::Full(full)) => {
+                    #[cfg(test)]
+                    brick.next("QSA projections");
                     let encoder = row_stage!(encoders, Qsa, "projections");
                     let (kv, indexer_state) = &mut **full;
                     let indexer = w.indexer.as_ref().ok_or_else(|| {
@@ -1437,6 +1505,8 @@ impl FlashNextSession {
                             post_dispatch_barrier(&encoder);
                         }
                     }
+                    #[cfg(test)]
+                    brick.next("QSA core and KV");
                     let mut layer = QsaRowsLayer {
                         arena: &self.arena,
                         kernels: &self.kernels,
@@ -1528,6 +1598,8 @@ impl FlashNextSession {
                     }
                     #[cfg(feature = "devtools")]
                     let encoder = encoders.at_stage(Brick::Qsa, "out_proj")?;
+                    #[cfg(test)]
+                    brick.next("QSA output");
                     with_fast_matmuls(fast, || {
                         encode_qsa_output(
                             &self.executor,
@@ -1559,6 +1631,8 @@ impl FlashNextSession {
                     &[("attention output", &buffers.branch, rows * hidden)],
                 )?;
             }
+            #[cfg(test)]
+            brick.next("attention combine and MLP HC");
             self.combine_rows(
                 encoders,
                 buffers,
@@ -1571,6 +1645,8 @@ impl FlashNextSession {
             // MLP hyper-connection of all rows, then the batched MoE.
             let layer = &self.weights.layers[index];
             self.mix_hc_rows(encoders, buffers, &layer.mlp_hc, rows, cur, &mut hc)?;
+            #[cfg(test)]
+            brick.next("MoE");
             let cooperative =
                 prefill_coop_enabled(fast) && self.executor.shared_rows_coop_ready(&layer.moe);
             if prefill && !cooperative {
@@ -1667,6 +1743,8 @@ impl FlashNextSession {
             let encoder = encoders.at(Brick::Moe)?;
             post_dispatch_barrier(&encoder);
             // PLE transforms the residual before the next attention HC.
+            #[cfg(test)]
+            brick.next("MLP combine");
             let next = match self.weights.layers.get(index + 1) {
                 Some(_) if index + 1 == ple_layer => None,
                 Some(next) => Some(&next.attn_hc),
@@ -1686,6 +1764,8 @@ impl FlashNextSession {
                 )?;
             }
         }
+        #[cfg(test)]
+        brick.next("release encoding temporaries");
         encoders.clear_layer();
         if let Some(verify) = verify {
             self.encode_verify_mixer(encoders, verify, rows, cur, hc.pending)?;

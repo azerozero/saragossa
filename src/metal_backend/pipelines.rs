@@ -15,7 +15,11 @@ pub(super) fn cached_pipeline<T>(
     slot: &LazyPipeline<T>,
     build: impl FnOnce() -> Result<T>,
 ) -> Result<&T> {
+    #[cfg(test)]
+    let _lookup = crate::chrome_trace::warm::Phase::new("pipeline", "lazy lookup");
     slot.get_or_init(|| {
+        #[cfg(test)]
+        let _build = crate::chrome_trace::warm::Phase::new("pipeline build", "cache miss");
         build().map_err(|error| match error {
             InferError::Metal(message) => message,
             other => other.to_string(),

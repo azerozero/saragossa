@@ -15,6 +15,8 @@ mod metadata;
 #[cfg(gpu_metal)]
 pub(crate) use metadata::declined;
 pub(crate) mod paths;
+#[cfg(test)]
+pub(crate) mod warm;
 
 const HOST: &str = "host Instant";
 const GPU: &str = "Metal GPUStartTime";
@@ -629,7 +631,10 @@ pub(crate) mod flash {
         /// Only a live sink can request submission clocks from the backend.
         #[inline]
         pub(super) fn submit_with<T>(self, send: impl FnOnce(bool) -> T) -> T {
-            send(self.active().is_some())
+            let active = self.active().is_some();
+            #[cfg(test)]
+            let active = active || warm::enabled();
+            send(active)
         }
 
         #[cfg(gpu_metal)]
@@ -694,6 +699,16 @@ pub(crate) mod flash {
             let (start, end) = wait
                 .gpu
                 .unwrap_or_else(|| metal_backend::command_buffer_gpu_times(command));
+            #[cfg(test)]
+            if warm::enabled() {
+                warm::completed(
+                    self.stage,
+                    wait.submission,
+                    wait.started,
+                    wait.elapsed,
+                    (start, end),
+                );
+            }
             if let Some(sink) = self.active() {
                 sink.write(|writer| {
                     if let Some((since, elapsed)) = wait.submission {

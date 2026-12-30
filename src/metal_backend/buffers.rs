@@ -1130,6 +1130,8 @@ impl MetalExecutor {
         label: &'static str,
         options: MTLResourceOptions,
     ) -> Result<metal::Buffer> {
+        #[cfg(test)]
+        let _scratch = crate::chrome_trace::warm::Phase::new("scratch", "executor cache");
         let requested = ScratchBufferKey::current(label, len, element);
         let mut buffers = self
             .scratch_buffers
