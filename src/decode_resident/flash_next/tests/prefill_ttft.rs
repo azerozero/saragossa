@@ -89,14 +89,25 @@ fn warm_prefill(oracle: bool, mtp: bool) -> DiagResult {
                     let (ttft, first) = mtp_first(&mut session, &ids)?;
                     return Ok((ttft, None, first));
                 }
+                let capture = (!slot.warm)
+                    .then(|| crate::chrome_trace::warm::Request::start(session.trace))
+                    .flatten();
                 let started = Instant::now();
+                let mut phase = crate::chrome_trace::warm::Phase::new("probe", "begin prompt");
                 session.begin_prompt(false)?;
+                phase.next("prefill");
                 session.prefill(prefix)?;
                 let prefill = started.elapsed();
+                phase.next("step");
                 let step = session.step(last, false, false)?;
-                Ok((started.elapsed(), Some(prefill), step.argmax))
+                let ttft = started.elapsed();
+                drop(phase);
+                if let Some(capture) = capture {
+                    capture.finish(started, prefill, ttft);
+                }
+                Ok((ttft, Some(prefill), step.argmax))
             };
-            // Trace only the discarded request. Counters below are outside the clock.
+            // Capture dispatch paths only on the discarded request.
             let mut dn = [0; 2];
             let mut ba_nax = None;
             let (ttft, prefill, first) = if slot.warm && (campaign || !mtp) {

@@ -24,6 +24,8 @@ impl Qwen4ExpCheckpoint {
                 ids.len()
             )));
         }
+        #[cfg(test)]
+        let mut gather = crate::chrome_trace::warm::Phase::new("affine PLE", "sort and group rows");
         let mut jobs: Vec<_> = ids
             .iter()
             .copied()
@@ -39,6 +41,8 @@ impl Qwen4ExpCheckpoint {
             fragments.push((part, batch));
             remaining = rest;
         }
+        #[cfg(test)]
+        gather.next("shard reads and dequantization");
         if ids.len() <= self.config.ngram_heads() {
             return self.gather_shard(&mut fragments);
         }

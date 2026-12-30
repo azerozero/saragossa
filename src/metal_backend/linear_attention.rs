@@ -3683,8 +3683,17 @@ impl MetalExecutor {
         if copies.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        let encoding = crate::chrome_trace::warm::Phase::new("reset", "encode blit");
         let command_buffer = self.queue.new_command_buffer();
         encode_linear_attn_copies(command_buffer, copies);
+        #[cfg(test)]
+        if crate::chrome_trace::warm::enabled() {
+            drop(encoding);
+            return crate::chrome_trace::flash::Tracing::default()
+                .prefill("reset blit")
+                .submit(command_buffer, None);
+        }
         commit_and_wait(command_buffer)
     }
 

@@ -240,6 +240,8 @@ pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
         duty_request_interrupted, duty_sleep_with, duty_wake_epoch, effective_gpu_share,
         gpu_share_generation,
     };
+    #[cfg(test)]
+    let _pacing = crate::chrome_trace::warm::Phase::new("completion", "duty pacing");
     // NOTE: read the generation first so a realtime transition between reads
     // interrupts the sleep instead of keeping the old, lower share.
     let generation = gpu_share_generation();
