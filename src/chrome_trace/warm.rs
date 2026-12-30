@@ -12,8 +12,14 @@ enum Event {
     Command(&'static str, f64, f64),
 }
 
+#[derive(Default)]
+struct Buffer {
+    events: Vec<Event>,
+    missed: usize,
+}
+
 thread_local! {
-    static EVENTS: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
+    static EVENTS: RefCell<Option<Buffer>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn enabled() -> bool {
@@ -22,8 +28,13 @@ pub(crate) fn enabled() -> bool {
 
 fn record(event: Event) {
     EVENTS.with_borrow_mut(|events| {
-        if let Some(events) = events {
-            events.push(event);
+        if let Some(buffer) = events {
+            // Report a shortfall after TTFT instead of growing during capture.
+            if buffer.events.len() < buffer.events.capacity() {
+                buffer.events.push(event);
+            } else {
+                buffer.missed += 1;
+            }
         }
     });
 }
@@ -31,16 +42,31 @@ fn record(event: Event) {
 pub(crate) struct Request(&'static flash::Sink);
 
 impl Request {
-    pub(crate) fn start(trace: flash::Tracing) -> Option<Self> {
+    pub(crate) fn start(trace: flash::Tracing, chunks: usize, layers: usize) -> Option<Self> {
         // The probe opens exactly one session per process. Only it can opt
         // into timings when a path alone would just write the snapshot.
         let sink = trace.header?;
-        EVENTS.with_borrow_mut(|events| *events = Some(Vec::with_capacity(32768)));
+        // Budget scratch leases, pipeline lookups and encode spans per layer.
+        // Add one block per chunk for staging and submission, and one pass
+        // for the reset blits and final token. Reserve before the probe clock.
+        const EVENTS_PER_LAYER: usize = 64;
+        let capacity = (chunks + 1) * (layers + 1) * EVENTS_PER_LAYER;
+        EVENTS.set(Some(Buffer {
+            events: Vec::with_capacity(capacity),
+            missed: 0,
+        }));
         Some(Self(sink))
     }
 
     pub(crate) fn finish(self, start: Instant, prefill: Duration, ttft: Duration) {
-        let events = EVENTS.take().unwrap_or_default();
+        let Buffer { events, missed } = EVENTS.take().unwrap_or_default();
+        assert_eq!(
+            missed,
+            0,
+            "warm trace needs {} events, reserved {}",
+            events.len() + missed,
+            events.capacity()
+        );
         self.0.write(|writer| {
             writer.host("warm prefill", "request", start, prefill)?;
             writer.host("last token", "request", start + prefill, ttft - prefill)?;
@@ -125,17 +151,45 @@ pub(super) fn completed(
 }
 
 #[test]
+fn long_requests_reserve_before_capture_and_never_grow() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let writer = super::Writer::create(&dir.path().join("long.json"))?;
+    let trace = flash::Tracing::with_sink(Box::leak(Box::new(flash::Sink::new(writer))));
+    let capacity = || EVENTS.with_borrow(|slot| slot.as_ref().unwrap().events.capacity());
+    let short = Request::start(trace, 2, 40).unwrap();
+    let small = capacity();
+    drop(short);
+
+    let long = Request::start(trace, 32, 40).unwrap();
+    let reserved = capacity();
+    assert!(reserved > small);
+    assert!(reserved > 32_768);
+    for _ in 0..=reserved {
+        record(Event::Command("prefill chunk", 1.0, 2.0));
+    }
+    EVENTS.with_borrow(|slot| {
+        let buffer = slot.as_ref().unwrap();
+        assert_eq!(buffer.events.capacity(), reserved);
+        assert_eq!(buffer.events.len(), reserved);
+        assert_eq!(buffer.missed, 1);
+    });
+    drop(long);
+    assert!(!enabled());
+    Ok(())
+}
+
+#[test]
 fn only_measured_requests_collect_commands_and_exact_timer_boundaries() -> std::io::Result<()> {
     use super::Writer;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("warm.json");
     let sink = Box::leak(Box::new(flash::Sink::new(Writer::create(&path)?)));
     let trace = flash::Tracing::with_sink(sink);
-    assert!(Request::start(flash::Tracing::default()).is_none());
+    assert!(Request::start(flash::Tracing::default(), 2, 40).is_none());
     assert!(Phase::new("host", "disabled").since.is_none());
-    drop(Request::start(trace));
+    drop(Request::start(trace, 2, 40));
     assert!(!enabled());
-    let request = Request::start(trace).unwrap();
+    let request = Request::start(trace, 2, 40).unwrap();
     let start = Instant::now();
     let mut phase = Phase::new("host", "setup");
     phase.next("encode");

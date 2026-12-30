@@ -95,9 +95,15 @@ fn warm_prefill(oracle: bool, mtp: bool) -> DiagResult {
                 // An active sink selects measured submits, reroutes reset blits
                 // and adds per-phase clock reads inside TTFT. This trace is for
                 // attribution only and cannot be compared with untraced TTFT.
-                let capture = (!slot.warm)
-                    .then(|| crate::chrome_trace::warm::Request::start(session.trace))
-                    .flatten();
+                let capture = if slot.warm {
+                    None
+                } else {
+                    crate::chrome_trace::warm::Request::start(
+                        session.trace,
+                        prefix.len().div_ceil(expected),
+                        session.draft_target().config.layer_kinds.len(),
+                    )
+                };
                 let started = Instant::now();
                 let mut phase = crate::chrome_trace::warm::Phase::new("probe", "begin prompt");
                 session.begin_prompt(false)?;
