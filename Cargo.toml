@@ -27,6 +27,12 @@ pkg-fmt = "tgz"
 [profile.release]
 strip = true
 
+# NOTE: xtask hashes the 30+ GB model on every campaign start and resume. An
+# unoptimised sha2 takes tens of minutes on one busy core, which then trips the
+# load gate it is waiting for.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [lib]
 name = "saragossa"
 path = "src/lib.rs"
