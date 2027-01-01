@@ -306,12 +306,23 @@ measured a median TTFT speedup over grouped MoE of 1.0586× at 4k and
 preserved the bits of the earlier two-pass BM32 implementation, which
 measured 1.043× and 1.042× in separate runs.
 
-`SARAGOSSA_QWEN4_HC_UP_MIX=1` fuses the hyper-connection up projection
-and stream mix during eligible FAST prefill. It is off by default. The
-result is bit-identical to the separate operations. On Qwen4 35B, the
-permuted weights add about 170 MiB of resident memory when all sites
-qualify. Unsupported sites and chunks shorter than 32 rows keep the
+Eligible FAST prefill fuses the hyper-connection up projection and stream
+mix by default. Set `SARAGOSSA_QWEN4_HC_UP_MIX=0` before startup to restore
+the separate operations and avoid the extra weight copies. The stream-aligned
+weights add about 170 MiB of resident memory on Qwen4 35B when all sites
+qualify. Unsupported sites and chunks shorter than 32 rows still use the
 separate operations.
+
+Two [xtask ABBA](../perf/methodology.md) runs on M5 Max with Qwen4-35B-A3B
+oQ4e measured time to first token with 2048 rows per chunk and 12 blocks
+per length. Speedup is the ratio of unfused to fused time. The identity
+checks in [#614](https://github.com/azerozero/saragossa/pull/614) produced
+bitwise equal digests with fusion on and off.
+
+| Prompt | Speedup | 95% interval | `p` |
+| --- | ---: | ---: | ---: |
+| 4k (real-text token IDs) | 1.054× | [1.015, 1.095] | 0.014 |
+| 32k (33 distinct token IDs) | 1.039× | [1.038, 1.041] | 0.0005 |
 
 ### Flash-Next decode scheduling
 

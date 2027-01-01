@@ -1057,7 +1057,8 @@ fn qwen4_hc_flag(index: usize, name: &str, cached: &'static OnceLock<bool>) -> b
     qwen4_prefill_fast() && *cached.get_or_init(|| env_flag(name, true))
 }
 
-/// Opt in to the four-stream HC up epilogue only for FAST row prefill.
+/// Fuse four-stream HC up and mix by default in FAST row prefill only.
+/// Set to 0 to keep the separate projection and mix.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_up_mix() -> bool {
     #[cfg(test)]
@@ -1065,7 +1066,24 @@ pub(crate) fn qwen4_hc_up_mix() -> bool {
         return qwen4_prefill_fast() && enabled;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_prefill_fast() && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_HC_UP_MIX", false))
+    qwen4_prefill_fast()
+        && *ENABLED
+            .get_or_init(|| qwen4_hc_up_mix_value(env_var("SARAGOSSA_QWEN4_HC_UP_MIX").as_deref()))
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_hc_up_mix_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value).unwrap_or(true)
+}
+
+#[test]
+fn qwen4_hc_up_mix_defaults_on() {
+    for value in [None, Some(""), Some("invalid"), Some("1")] {
+        assert!(qwen4_hc_up_mix_value(value), "{value:?}");
+    }
+    for value in ["0", "off", "false", " OFF "] {
+        assert!(!qwen4_hc_up_mix_value(Some(value)), "{value:?}");
+    }
 }
 
 #[cfg(all(test, gpu_metal))]

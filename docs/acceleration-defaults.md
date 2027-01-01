@@ -82,6 +82,7 @@ export SARAGOSSA_RUST_MOE_SHARED_U8=0
 export SARAGOSSA_QWEN4_HC_BOUNDARY=0
 export SARAGOSSA_QWEN4_MOE_DECODE=0
 export SARAGOSSA_QWEN4_ENCODE_AHEAD=0
+export SARAGOSSA_QWEN4_HC_UP_MIX=0
 ```
 
 For a two-row comparison with the original Flash-Next verifier, keep
@@ -98,7 +99,7 @@ three-dispatch MoE decode eligible. It also leaves encode-ahead on.
 The campaign did not validate this configuration as a separate arm.
 
 For the 1024-row control E, use `--profile exact` without overrides or keep
-all eight switches above off and set `SARAGOSSA_QWEN4_PREFILL_FAST=0` and
+all switches above off and set `SARAGOSSA_QWEN4_PREFILL_FAST=0` and
 `SARAGOSSA_QWEN4_PREFILL_ROWS=1024`. Controls A and E leave DeltaNet prework,
 HC decode fusion and suffix drafting off and fused shared gate/up on. The
 `exact` preset additionally disables dense Steel and NA GEMM. Use it for
@@ -140,6 +141,7 @@ replay comparisons.
 | [DeltaNet packed u8 projections](perf/flashnext-deltanet-prefill.md#packed-u8-projections) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=4x1` or `2x2` | Qwen4 FAST prefill, aligned gs64 QKV, Z and output, at least 32 rows, no captures or taps | Both schedules target bitwise identity with the unrolled FAST tile. |
 | [DeltaNet dense B+A](perf/flashnext-deltanet-prefill.md#dense-ba-projection) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX=1` | Qwen4 FAST prefill, joined 64 × 2048 f32 gate, at least 32 rows, no captures or taps | Rounding both operands to bf16 can change logits. The held-out KL gate is required before enabling this by default. |
 | HC Down 4x4 output rows in the Qwen4 row prefill (bit-identical) | On | `SARAGOSSA_QWEN4_HC_DOWN_OB=0` disables and restores rows8 | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md#hc-down-with-four-output-rows-per-simdgroup) |
+| Fused HC up projection and stream mix (bit-identical) | On under FAST | `SARAGOSSA_QWEN4_HC_UP_MIX=0` restores separate operations. | Qwen4 Flash-Next, eligible four-stream prefill chunks of at least 32 rows | [Memory cost and measurements](design/configuration.md#flash-next-kernel-defaults) |
 | Cooperative bf16 MoE | Follows FAST. Grouped kernels handle chunks that cannot use compact routing. | `SARAGOSSA_QWEN4_PREFILL_COOP=0` disables both cooperative paths. | Qwen4 Flash-Next | [Grouped MoE and K2](perf/flashnext-row-prefill-na-exact.md) |
 | [Compact BM32 MoE with fused shared combine](perf/flashnext-row-prefill-na-exact.md#bm32-shared-combine) | On under FAST, `SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32` | `SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0` restores grouped MoE. | Qwen4 FAST cooperative prefill, 35B u4/gs64 expert shape, at least 1024 rows | The fused combine preserves two-pass BM32 bits. Compact routing can differ from grouped MoE. |
 | Steel f32 attention for the dense QSA rows in the Qwen4 row prefill (passed K2 v2 tier-1 against the default at the time) | On | `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables (1.044x prefill at 4k, 1.005x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |

@@ -169,7 +169,14 @@ pub(super) fn compare(dir: &Path, real: bool, candidate: flags::Qwen4Ops) -> Res
         !crate::KernelProfile::for_legacy_executor().qmv_u8_dot4,
         "dot4 disables batched verification"
     );
-    let (a, old) = arm(dir, real, flags::Qwen4Ops::default())?;
+    // OPS_LINEAR needs the separate HC up tensor. Match its snapshots and
+    // dispatches in the reference, leaving scan-only comparisons unchanged.
+    let reference = || arm(dir, real, flags::Qwen4Ops::default());
+    let (a, old) = if candidate.linear {
+        flags::with_qwen4_hc_up_mix(false, reference)?
+    } else {
+        reference()?
+    };
     let (b, new) = arm(dir, real, candidate)?;
     assert_eq!(old.len(), new.len());
     let mut snapshots = 0;

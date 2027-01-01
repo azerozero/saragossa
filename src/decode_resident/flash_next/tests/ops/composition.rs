@@ -200,7 +200,10 @@ fn flash_next_ops_composition_real() -> DiagResult {
         crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR").ok_or("missing checkpoint")?;
     let draft = flags::qwen4_dflash_dir().ok_or("missing DFlash draft")?;
     let run = || -> Result<_> { Ok((sparse(&dir)?, resident(&dir, &draft)?)) };
-    let old = flags::with_qwen4_ops(flags::Qwen4Ops::default(), run)?;
+    // The digest includes dispatch paths. Match OPS_LINEAR's separate HC up and mix.
+    let old = flags::with_qwen4_hc_up_mix(false, || {
+        flags::with_qwen4_ops(flags::Qwen4Ops::default(), run)
+    })?;
     assert_eq!(old, run()?, "routes, speculative MTP or resident DFlash");
     eprintln!("ops6-composition-ok fast={}", flags::qwen4_prefill_fast());
     Ok(())

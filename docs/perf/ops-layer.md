@@ -136,8 +136,9 @@ verification and rollback retain their own paths.
 | `SARAGOSSA_QWEN4_OPS_SCAN` | Off | `DeltaScan` binds the fused f32 L2/sigmoid sequence without rollback captures. Try the pipelined kernel under the existing policy. | Direct sequence bindings. A pipeline decline uses the original dk128 sequence kernel. Captures and non-fused scans stay with the row driver. |
 
 Shipping FAST prefill starts at 2,048 rows. The [acceleration defaults](../acceleration-defaults.md#flash-next-controls)
-apply independently of the two adapters. The first six rows below form
-the historical F comparison.
+apply alongside the two adapters, except that `SARAGOSSA_QWEN4_OPS_LINEAR=1`
+keeps HC up and mix separate. The first six rows below form the historical
+F comparison.
 
 | Default control | Eligible path | Disabled or ineligible path |
 | --- | --- | --- |
@@ -149,6 +150,7 @@ the historical F comparison.
 | `SARAGOSSA_QWEN4_HC_BOUNDARY` | Two-dispatch HC boundaries | Original HC stages |
 | `SARAGOSSA_QWEN4_MOE_DECODE` | Three-dispatch eligible AR, depth-one draft and two-row verification | Original seven launches |
 | `SARAGOSSA_QWEN4_ENCODE_AHEAD` | Record one eligible AR step or depth-one cycle ahead | Serial recording |
+| `SARAGOSSA_QWEN4_HC_UP_MIX` | Fused HC up and stream mix in eligible FAST prefill | Separate projection and mix |
 
 For one-pass QSA, pipelined DeltaNet, HC boundaries and three-dispatch
 MoE, a build failure warns once and disables the inherited default.
