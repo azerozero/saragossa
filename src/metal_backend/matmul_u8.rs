@@ -5,8 +5,9 @@ use crate::runtime_flags::DnU8Gemm;
 
 pub(super) const U8_PARTIALS: &str = "qwen4_u8_split_partials";
 pub(super) const U8_UNROLL_BASE: usize = 12;
+const U8_HC_DOWN_BASE: usize = U8_UNROLL_BASE + 2;
 pub(super) const U8_MIN_ROWS: usize = 32;
-pub(super) const U8_PIPELINES: [&str; 14] = [
+pub(super) const U8_PIPELINES: [&str; U8_HC_DOWN_BASE + 2] = [
     "gemm_nax_u8_gs64_m32n32",
     "gemm_nax_u8_gs64_m32n32_vec",
     "gemm_nax_u8_gs64_m32n64",
@@ -21,6 +22,8 @@ pub(super) const U8_PIPELINES: [&str; 14] = [
     "gemm_nax_u8_gs128_m64n64_vec",
     "gemm_nax_u8_gs64_m64n64_vec_unroll",
     "gemm_nax_u8_gs128_m64n64_vec_unroll",
+    "gemm_nax_u8_gs64_m64n32",
+    "gemm_nax_u8_gs64_m64n32_vec",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +117,35 @@ impl<'a> U8TiledWeight<'a> {
 }
 
 impl MetalExecutor {
+    fn supports_u8_tile(&self, index: usize, threads: u64) -> bool {
+        self.qwen4_u8_tiled[index].as_ref().is_some_and(|pso| {
+            pso.thread_execution_width() == 32 && pso.max_total_threads_per_threadgroup() >= threads
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_hc_down_wide_pipelines(&mut self) {
+        self.qwen4_u8_tiled[U8_HC_DOWN_BASE] = None;
+        self.qwen4_u8_tiled[U8_HC_DOWN_BASE + 1] = None;
+    }
+
+    /// Widen only the checked gs64 32x32 scalar/vector pair. Keep the
+    /// original split-K partitions, reduction order and scratch allocation.
+    pub(super) fn hc_down_plan(&self, plan: U8TiledPlan) -> U8TiledPlan {
+        if !matches!(plan.pipeline, 0 | 1) || crate::runtime_flags::qwen4_hc_down_tile() != 64 {
+            return plan;
+        }
+        let pipeline = U8_HC_DOWN_BASE + plan.pipeline;
+        if !self.supports_u8_tile(pipeline, 64) {
+            return plan;
+        }
+        U8TiledPlan {
+            bm: 64,
+            pipeline,
+            ..plan
+        }
+    }
+
     /// No allocations or encoding on decline. Policy is supplied by the FAST
     /// caller so this same selector also describes the memory-budget requests.
     pub(super) fn u8_tiled_plan(
@@ -140,13 +172,7 @@ impl MetalExecutor {
         // falls back to T for such views; A/B can still use their scalar member.
         let vector = vector && weight.offsets[0].is_multiple_of(16);
         let pipeline = usize::from(weight.gs == 128) * 6 + geometry * 2 + usize::from(vector);
-        let threads = (bm / 32) * (bn / 32) * 32;
-        let supports = |index: usize| {
-            self.qwen4_u8_tiled[index].as_ref().is_some_and(|pso| {
-                pso.thread_execution_width() == 32
-                    && pso.max_total_threads_per_threadgroup() >= threads as u64
-            })
-        };
+        let threads = ((bm / 32) * (bn / 32) * 32) as u64;
         // Card 39 keeps the 128-thread, 2x2-simdgroup vector geometry. Missing
         // or unsupported unrolled pipelines fall back to the same vec member.
         let unrolled = U8_UNROLL_BASE + usize::from(weight.gs == 128);
@@ -154,13 +180,13 @@ impl MetalExecutor {
             && bm == 64
             && bn == 64
             && crate::runtime_flags::qwen4_u8_unroll()
-            && supports(unrolled)
+            && self.supports_u8_tile(unrolled, threads)
         {
             unrolled
         } else {
             pipeline
         };
-        if !supports(pipeline) {
+        if !self.supports_u8_tile(pipeline, threads) {
             return None;
         }
         let split_k = if split && bm == 32 && rows <= 1024 && weight.k >= 128 {

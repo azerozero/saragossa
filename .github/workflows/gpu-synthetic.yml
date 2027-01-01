@@ -108,6 +108,7 @@ jobs:
             decode_resident::olala::mamba::scan_tests::olala_mamba_tiled_scan_synthetic
             decode_resident::flash_next::tests::hc_decode::hc_decode_fusion_intermediates_bitwise
             decode_resident::flash_next::tests::hc_decode::hc_boundary_intermediates_bitwise
+            decode_resident::flash_next::tests::hc_down::hc_down_tile_bitwise
             decode_resident::flash_next::tests::hc_down::up_mix::hc_up_mix_masked_bitwise
             decode_resident::flash_next::tests::decode_defaults::qwen4_decode_defaults_fallback_synthetic
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_ar_synthetic
