@@ -58,6 +58,7 @@ pub(crate) struct LinearNaxInput<'a> {
     rows: LinearNaxRows,
     in_dim: usize,
     bf16: Option<Buffer>,
+    hc_normed: bool,
 }
 
 impl<'a> LinearNaxInput<'a> {
@@ -80,19 +81,20 @@ impl<'a> LinearNaxInput<'a> {
             rows: LinearNaxRows::new(rows, capacity),
             in_dim,
             bf16: None,
+            hc_normed: false,
         }
     }
 
-    /// The caller produced this mirror from the unchanged f32 input and
-    /// inserted a barrier. Retain its allocation across both projections;
-    /// an undersized mirror falls back to the ordinary lazy conversion.
-    pub(crate) fn with_bf16(
+    /// Only HC down consumes u8 weights from this input. The dense injection
+    /// shares its bf16 mirror, falling back to lazy conversion if undersized.
+    pub(crate) fn for_hc(
         input: &'a BufferRef,
         rows: usize,
         in_dim: usize,
         mirror: Option<&Buffer>,
     ) -> Self {
         let mut prepared = Self::new(input, rows, in_dim);
+        prepared.hc_normed = true;
         if let Some(mirror) = mirror {
             if rows
                 .checked_mul(in_dim)
@@ -567,9 +569,15 @@ impl MetalExecutor {
             return Ok(true);
         }
         let layout = input.rows;
+        let hc_normed = input.hc_normed;
         let lhs = input.bf16_input(self, encoder)?;
         match (kind, weight) {
             (LinearNaxKind::U8Tiled(plan), _) => {
+                let plan = if hc_normed {
+                    self.hc_down_plan(plan)
+                } else {
+                    plan
+                };
                 let view = U8TiledWeight::from_weight(weight).ok_or_else(|| {
                     InferError::Config("linear FAST u8 selection mismatch".into())
                 })?;

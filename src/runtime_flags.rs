@@ -1078,6 +1078,66 @@ fn qwen4_hc_flag(index: usize, name: &str, cached: &'static OnceLock<bool>) -> b
     qwen4_prefill_fast() && *cached.get_or_init(|| env_flag(name, true))
 }
 
+/// Rows per narrow HC down tile. Only an explicit 64 opts into sharing
+/// dequantized weights across two SIMD groups in FAST prefill.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_down_tile() -> usize {
+    if !qwen4_prefill_fast() {
+        return 32;
+    }
+    #[cfg(test)]
+    if let Some(tile) = QWEN4_HC_DOWN_TILE_TEST_OVERRIDE.get() {
+        return tile;
+    }
+    static TILE: OnceLock<usize> = OnceLock::new();
+    *TILE.get_or_init(|| {
+        qwen4_hc_down_tile_value(env_var("SARAGOSSA_QWEN4_HC_DOWN_TILE").as_deref())
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_hc_down_tile_value(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        Some("64") => 64,
+        Some("32") | None => 32,
+        Some(_) => {
+            stderrln!("saragossa: invalid HC_DOWN_TILE setting, expected 32 or 64. Using 32");
+            32
+        }
+    }
+}
+
+#[test]
+fn qwen4_hc_down_tile_requires_explicit_64() {
+    for value in [
+        None,
+        Some("32"),
+        Some(""),
+        Some("1"),
+        Some("on"),
+        Some("128"),
+    ] {
+        assert_eq!(qwen4_hc_down_tile_value(value), 32, "{value:?}");
+    }
+    for value in ["64", " 64 "] {
+        assert_eq!(qwen4_hc_down_tile_value(Some(value)), 64);
+    }
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_hc_down_tile<R>(tile: usize, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_HC_DOWN_TILE_TEST_OVERRIDE, tile, run)
+}
+
+#[cfg(gpu_metal)]
+#[test]
+fn qwen4_hc_down_tile_requires_fast_prefill() {
+    with_qwen4_hc_down_tile(64, || {
+        with_qwen4_prefill_fast(false, || assert_eq!(qwen4_hc_down_tile(), 32));
+        with_qwen4_prefill_fast(true, || assert_eq!(qwen4_hc_down_tile(), 64));
+    });
+}
+
 /// Fuse four-stream HC up and mix by default in FAST row prefill only.
 /// Set to 0 to keep the separate projection and mix.
 #[cfg(gpu_metal)]
@@ -1134,6 +1194,7 @@ pub(crate) fn qwen4_hc_bf16_mirror() -> bool {
 
 #[cfg(all(test, gpu_metal))]
 thread_local! {
+    static QWEN4_HC_DOWN_TILE_TEST_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
     static QWEN4_HC_UP_MIX_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_TEST_OVERRIDE: Cell<Option<[bool; 1]>> = const { Cell::new(None) };
 }

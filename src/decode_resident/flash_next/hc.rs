@@ -807,7 +807,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     // one barrier; keep that dispatch group intact when profiling.
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
-    let mut normed = LinearNaxInput::with_bf16(&scratch.normed, rows, width, mirror);
+    let mut normed = LinearNaxInput::for_hc(&scratch.normed, rows, width, mirror);
     let mut project_normed = |weight: &MetalLinearWeightBuffers, output: &BufferRef| {
         if let Some(plan) = projection {
             #[cfg(test)]

@@ -844,6 +844,10 @@ U8_FAST(gemm_nax_u8_gs128_m32n64, 128u, 32u, 64u, false)
 U8_FAST(gemm_nax_u8_gs128_m32n64_vec, 128u, 32u, 64u, true)
 U8_FAST(gemm_nax_u8_gs128_m64n64, 128u, 64u, 64u, false)
 U8_FAST(gemm_nax_u8_gs128_m64n64_vec, 128u, 64u, 64u, true)
+// HC down: WN=1 gives both SIMD groups the same B tile. Each of the 64
+// threads stages one 32-weight segment, retaining the 32x32 K16 loop.
+U8_FAST(gemm_nax_u8_gs64_m64n32, 64u, 64u, 32u, false)
+U8_FAST(gemm_nax_u8_gs64_m64n32_vec, 64u, 64u, 32u, true)
 #undef U8_FAST
 
 // Card 39: keep the card 37 vec pipelines above as the A/B reference. Reuse
