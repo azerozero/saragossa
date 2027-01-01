@@ -1,4 +1,4 @@
-//! Card 38 G0 oracles. The orchestrator runs these ignored tests under gpulock.
+//! Synthetic HC row-prefill oracles. Run the ignored tests under gpulock.
 
 mod up_mix;
 
@@ -7,8 +7,10 @@ use crate::decode_resident::flash_next::hc::{
     encode_hc_combine_norm_rows, encode_hc_mix_rows_contig_fast, encode_hc_norm_rows,
     hc_bf16_mirror_bytes, HcRowsScratch, DOWN_CHUNKS, INJECT_CHUNKS,
 };
-use crate::metal_backend::{read_u16_buffer, with_fast_matmuls};
-use crate::runtime_flags::{with_qwen4_hc_flags, with_qwen4_prefill_fast};
+use crate::metal_backend::{capture_dispatch_paths, read_u16_buffer, with_fast_matmuls};
+use crate::runtime_flags::{
+    with_qwen4_hc_down_tile, with_qwen4_hc_flags, with_qwen4_prefill_fast, with_qwen4_u8_flags,
+};
 
 const DIMS: HcDims = HcDims {
     hidden: 2048,
@@ -162,6 +164,51 @@ fn hc_bf16_mirror_g0() -> Result<()> {
     Ok(())
 }
 
+fn projection_weights(executor: &MetalExecutor, rng: &mut DeterministicF32) -> Result<HcWeights> {
+    let inject = rng.fill(DIMS.hc * DIMS.width(), -0.02, 0.02);
+    Ok(HcWeights {
+        norm: buffer(executor, &rng.fill(DIMS.width(), -0.2, 0.2)),
+        down: u8_weight(executor, rng, DIMS.lowrank, DIMS.width(), 0.02)?.0,
+        up: u8_weight(executor, rng, DIMS.width(), DIMS.lowrank, 0.02)?.0,
+        inject: Some(buffer(executor, &inject)),
+        up_mix: None,
+        inject_bf16: Some(executor.weight_buffer_from_f32_as_bf16(&inject)?),
+    })
+}
+
+fn run_site(
+    executor: &MetalExecutor,
+    kernels: &FlashNextKernels,
+    weights: &HcWeights,
+    scratch: &HcRowsScratch,
+    rows: usize,
+    h: &Buffer,
+    x: &Buffer,
+) -> Result<()> {
+    let queue = executor.device().new_command_queue();
+    let command = queue.new_command_buffer();
+    let encoder = command.new_compute_command_encoder();
+    with_fast_matmuls(true, || {
+        encode_hc_mix_rows_contig_fast(
+            kernels,
+            executor,
+            encoder,
+            weights,
+            scratch,
+            DIMS,
+            rows,
+            h,
+            x,
+            false,
+            None,
+            #[cfg(feature = "devtools")]
+            None,
+        )
+    })?;
+    encoder.end_encoding();
+    commit_and_wait(command)
+}
+
 #[test]
 #[ignore = "synthetic HC projections require NAX reference pipelines"]
 fn hc_down_flags_g0() -> Result<()> {
@@ -169,15 +216,7 @@ fn hc_down_flags_g0() -> Result<()> {
     let mut kernels = FlashNextKernels::new(executor.device())?;
     kernels.prepare_fast_prefill(executor.device())?;
     let mut rng = DeterministicF32::new(0x0038_ab00);
-    let inject = rng.fill(DIMS.hc * DIMS.width(), -0.02, 0.02);
-    let weights = HcWeights {
-        norm: buffer(&executor, &rng.fill(DIMS.width(), -0.2, 0.2)),
-        down: u8_weight(&executor, &mut rng, DIMS.lowrank, DIMS.width(), 0.02)?.0,
-        up: u8_weight(&executor, &mut rng, DIMS.width(), DIMS.lowrank, 0.02)?.0,
-        inject: Some(buffer(&executor, &inject)),
-        up_mix: None,
-        inject_bf16: Some(executor.weight_buffer_from_f32_as_bf16(&inject)?),
-    };
+    let weights = projection_weights(&executor, &mut rng)?;
     with_qwen4_prefill_fast(false, || {
         with_qwen4_hc_flags([true], || {
             assert!(!crate::runtime_flags::qwen4_hc_bf16_mirror());
@@ -201,28 +240,7 @@ fn hc_down_flags_g0() -> Result<()> {
                     );
                     let conversions = executor.linear_by_quant_shape_lhs_conversions();
                     let dispatches = executor.linear_by_quant_shape_dispatches();
-                    let queue = executor.device().new_command_queue();
-                    let command = queue.new_command_buffer();
-                    let encoder = command.new_compute_command_encoder();
-                    with_fast_matmuls(true, || {
-                        encode_hc_mix_rows_contig_fast(
-                            &kernels,
-                            &executor,
-                            encoder,
-                            &weights,
-                            &scratch,
-                            DIMS,
-                            rows,
-                            &h,
-                            &x,
-                            false,
-                            None,
-                            #[cfg(feature = "devtools")]
-                            None,
-                        )
-                    })?;
-                    encoder.end_encoding();
-                    commit_and_wait(command)?;
+                    run_site(&executor, &kernels, &weights, &scratch, rows, &h, &x)?;
                     let projected = rows >= 32;
                     assert_eq!(
                         executor.linear_by_quant_shape_lhs_conversions() - conversions,
@@ -248,6 +266,77 @@ fn hc_down_flags_g0() -> Result<()> {
             let got = run([true])?;
             assert_bits(&got.0, &reference.0, "A shared down/mix input");
             assert_bits(&got.1, &reference.1, "A injection/fallback");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "synthetic FAST HC down tiles and masked row tails"]
+fn hc_down_tile_bitwise() -> Result<()> {
+    let executor = MetalExecutor::new()?;
+    let mut kernels = FlashNextKernels::new(executor.device())?;
+    kernels.prepare_fast_prefill(executor.device())?;
+    let mut rng = DeterministicF32::new(0x4843_0064);
+    let weights = projection_weights(&executor, &mut rng)?;
+    let nax = executor.linear_nax_test_pipelines_available();
+    // Hosted Metal without NAX still exercises the unchanged QMV fallback.
+    let cases: &[(usize, bool)] = if nax {
+        &[
+            (31, true),
+            (32, true),
+            (33, false),
+            (63, true),
+            (64, true),
+            (65, true),
+            (1024, true),
+            (1025, false),
+            (2047, true),
+            (2048, true),
+        ]
+    } else {
+        &[(32, true)]
+    };
+    with_qwen4_prefill_fast(true, || -> Result<()> {
+        for &(rows, vector) in cases {
+            let tiled = nax && rows >= 32;
+            let count = rows * DIMS.lowrank * if tiled { 1 } else { DOWN_CHUNKS };
+            let h = buffer(&executor, &rng.fill(rows * DIMS.width(), -2.0, 2.0));
+            let x = zeros(&executor, rows * DIMS.hidden);
+            let work = scratch(&executor, rows, true);
+            let run = |tile| -> Result<Vec<f32>> {
+                // Poison the destination before each run so missed rows cannot
+                // inherit reference bits. SiLU reads down_partial without writing it.
+                let guard = if tiled { 32 } else { 0 };
+                crate::metal_backend::write_f32_buffer(
+                    &work.down_partial,
+                    &vec![f32::NAN; count + guard],
+                )?;
+                let paths = capture_dispatch_paths(|| {
+                    with_qwen4_u8_flags([true, true, vector, true, true], || {
+                        with_qwen4_hc_down_tile(tile, || {
+                            run_site(&executor, &kernels, &weights, &work, rows, &h, &x)
+                        })
+                    })
+                })?;
+                let suffix = if vector { "_vec" } else { "" };
+                let path = format!("gemm_nax_u8_gs64_m{tile}n32{suffix} M={rows} N=256 K=8192");
+                assert_eq!(paths.contains(&path), tiled, "{paths:?}");
+                let reduce = format!("gemm_nax_u8_reduce M={rows} N=256 K=2");
+                assert_eq!(paths.contains(&reduce), tiled && rows <= 1024, "{paths:?}");
+                let mut down = read_f32_buffer(&work.down_partial, count + guard)?;
+                assert!(down[count..].iter().all(|v| v.is_nan()), "{path}");
+                down.truncate(count);
+                assert!(down.iter().all(|v| v.is_finite()), "{path}");
+                Ok(down)
+            };
+            let reference = run(32)?;
+            let wide = run(64)?;
+            assert_bits(
+                &wide,
+                &reference,
+                &format!("HC down rows={rows} vector={vector}"),
+            );
         }
         Ok(())
     })
