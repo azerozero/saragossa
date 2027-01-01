@@ -2004,8 +2004,13 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
         plan_only: false,
     })?;
     let ckpt = Qwen4ExpCheckpoint::open(dst.path())?;
-    let plan = crate::runtime_flags::with_qwen4_encode_ahead(false, || load_plan(&ckpt));
-    let candidate = crate::runtime_flags::with_qwen4_encode_ahead(true, || load_plan(&ckpt));
+    let plan_for = |ahead| {
+        crate::runtime_flags::with_qwen4_prefill_no_cast(false, || {
+            crate::runtime_flags::with_qwen4_encode_ahead(ahead, || load_plan(&ckpt))
+        })
+    };
+    let plan = plan_for(false);
+    let candidate = plan_for(true);
     assert_eq!(plan.len(), 3 + ckpt.config.layer_kinds.len());
     assert!(plan
         .iter()

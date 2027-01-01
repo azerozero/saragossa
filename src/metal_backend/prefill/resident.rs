@@ -2186,6 +2186,7 @@ impl MetalExecutor {
                                 false,
                                 None,
                                 None,
+                                None,
                             )
                         },
                     )

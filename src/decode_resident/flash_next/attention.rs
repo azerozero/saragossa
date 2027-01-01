@@ -223,6 +223,7 @@ pub(crate) fn encode_qsa(
         qk,
         false,
         None,
+        None,
     )?;
     encode_qsa_core(
         arena, kernels, executor, encoder, kv, weights, scratch, dims, sparse, position,
@@ -311,6 +312,7 @@ pub(crate) fn encode_qsa_projections(
     [q_gate, k, v]: [&BufferRef; 3],
     qk: Option<(&MetalLinearWeightBuffers, &BufferRef)>,
     share_bf16_input: bool,
+    mirror: Option<&Buffer>,
     projection: Option<ProjectionRows>,
 ) -> Result<()> {
     let projections = [
@@ -325,7 +327,14 @@ pub(crate) fn encode_qsa_projections(
         #[cfg(test)]
         crate::metal_backend::ops::shadow::visit_rows("qsa_group", rows);
     } else if share_bf16_input {
-        executor.encode_shared_input_projections(encoder, x, rows, dims.hidden, projections)?;
+        executor.encode_shared_projections_with_mirror(
+            encoder,
+            x,
+            rows,
+            dims.hidden,
+            mirror,
+            projections,
+        )?;
     } else {
         for (weight, target) in projections {
             executor.encode_matmul_weight_buffers(

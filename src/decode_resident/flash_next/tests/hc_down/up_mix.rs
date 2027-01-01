@@ -16,6 +16,7 @@ fn hc_up_mix_load_plan_cpu() -> DiagResult {
     ckpt.config.hc_count = DIMS.hc;
     ckpt.config.hidden = DIMS.hidden;
     ckpt.config.hc_lowrank = DIMS.lowrank;
+    ckpt.config.experts = 256;
     with_qwen4_prefill_fast(true, || {
         with_qwen4_ops(Default::default(), || {
             let plan = |enabled| {
@@ -30,7 +31,24 @@ fn hc_up_mix_load_plan_cpu() -> DiagResult {
                         .collect::<Vec<_>>()
                 })
             };
-            assert_eq!(plan(true), plan(false));
+            use crate::runtime_flags::with_qwen4_prefill_no_cast;
+            let baseline = with_qwen4_prefill_no_cast(false, || plan(true));
+            assert_eq!(baseline, with_qwen4_prefill_no_cast(false, || plan(false)));
+            let cached = with_qwen4_prefill_no_cast(true, || plan(true));
+            assert_eq!(baseline.len(), cached.len());
+            let trunk = 3..3 + ckpt.config.layer_kinds.len();
+            let injection = (DIMS.hc * DIMS.width() * 2) as u64;
+            for (i, (&(resident, transient), &actual)) in baseline.iter().zip(&cached).enumerate() {
+                let router = if trunk.contains(&i) { 1_u64 << 20 } else { 0 };
+                assert_eq!(
+                    actual,
+                    (
+                        resident + router,
+                        transient + router.saturating_sub(injection)
+                    ),
+                    "load stage {i}"
+                );
+            }
         })
     });
     Ok(())
@@ -109,6 +127,7 @@ fn site(
                 #[cfg(feature = "devtools")]
                 None,
             )
+            .map(|_| ())
         })
     })?;
     encoder.end_encoding();
@@ -190,7 +209,7 @@ fn hc_up_mix_masked_bitwise() -> Result<()> {
             let x = buffer(executor, &vec![f32::NAN; 64 * DIMS.hidden]);
             let command = queue.new_command_buffer();
             let encoder = command.new_compute_command_encoder();
-            up_mix.encode(executor, encoder, &work.low, &work.normed, &x, rows)?;
+            up_mix.encode(executor, encoder, &work.low, [&work.normed, &x], rows, None)?;
             encoder.end_encoding();
             commit_and_wait(command)?;
             let output = read_f32_buffer(&x, 64 * DIMS.hidden)?;

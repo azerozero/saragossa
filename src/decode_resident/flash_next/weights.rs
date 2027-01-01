@@ -98,13 +98,18 @@ pub(crate) struct LoadStage {
 }
 
 impl LoadStage {
-    /// Two HC injections per layer retain bf16 copies. Their upload vectors
-    /// are temporary and coexist one at a time with the original f32 data.
-    fn with_hc_injections(mut self, ckpt: &Qwen4ExpCheckpoint) -> Self {
-        let bytes = (ckpt.config.hc_count * ckpt.config.hc_width()) as u64
-            * std::mem::size_of::<u16>() as u64;
-        self.resident += 2 * bytes;
-        self.transient += bytes;
+    /// Both HC injections and the optional trunk router retain bf16
+    /// copies. Uploads run in sequence, so only one temporary vector is live.
+    fn with_bf16_copies(mut self, ckpt: &Qwen4ExpCheckpoint, cache_router: bool) -> Self {
+        let c = &ckpt.config;
+        let injection = (c.hc_count * c.hc_width() * size_of::<u16>()) as u64;
+        let router = if cache_router {
+            (c.experts * c.hidden * size_of::<u16>()) as u64
+        } else {
+            0
+        };
+        self.resident += 2 * injection + router;
+        self.transient += injection.max(router);
         self
     }
 
@@ -158,11 +163,11 @@ pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
     for index in 0..c.layer_kinds.len() {
         stages.push(
             LoadStage::from_checkpoint(ckpt, &Qwen4ExpCheckpoint::layer_prefix(index))
-                .with_hc_injections(ckpt),
+                .with_bf16_copies(ckpt, crate::runtime_flags::qwen4_prefill_no_cast()),
         );
     }
     if c.mtp_layers == 1 {
-        stages.push(LoadStage::from_checkpoint(ckpt, "mtp.").with_hc_injections(ckpt));
+        stages.push(LoadStage::from_checkpoint(ckpt, "mtp.").with_bf16_copies(ckpt, false));
     }
     if load_seed_embedding(ckpt) {
         stages.push(embedding_stage(ckpt));
@@ -463,7 +468,11 @@ impl FlashNextWeights {
         );
         let router = dense(ckpt, &format!("{m}gate.weight"), c.experts, c.hidden)?;
         let shared_gate = dense(ckpt, &format!("{m}shared_expert_gate.weight"), 1, c.hidden)?;
-        let moe = executor.resolve_moe_shared_weights(&router, &experts, &shared, &shared_gate)?;
+        let mut moe =
+            executor.resolve_moe_shared_weights(&router, &experts, &shared, &shared_gate)?;
+        if !prefix.starts_with("mtp.") && crate::runtime_flags::qwen4_prefill_no_cast() {
+            moe.prepare_router_bf16(executor, &router)?;
+        }
         self.keepalive.extend([router, shared_gate]);
         if let Some((attn_up, mlp_up)) = up_sources {
             // Finish the base layer before checking each optional upload.

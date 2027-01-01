@@ -1598,12 +1598,38 @@ impl MetalExecutor {
         batch: usize,
         spec: LinearAttentionStepSpec,
     ) -> Result<()> {
+        self.encode_rms_gate_rows(
+            encoder,
+            [y_buffer, z_buffer, norm_weight_buffer, gated_buffer],
+            (z_offset, z_stride),
+            batch,
+            spec,
+            false,
+        )
+    }
+
+    pub(super) fn encode_rms_gate_rows(
+        &self,
+        encoder: impl DispatchEncoder,
+        [y_buffer, z_buffer, norm_weight_buffer, gated_buffer]: [&BufferRef; 4],
+        (z_offset, z_stride): (u64, usize),
+        batch: usize,
+        spec: LinearAttentionStepSpec,
+        bf16: bool,
+    ) -> Result<()> {
         let dims = [
             checked_u32(spec.num_value_heads, "linear-attn value heads")?,
             checked_u32(spec.value_head_dim, "linear-attn value head dim")?,
             checked_u32(batch, "linear-attn rms batch")?,
         ];
-        encoder.bind_pipeline(if spec.l2_qk_sigmoid_gate {
+        encoder.bind_pipeline(if bf16 {
+            debug_assert!(spec.l2_qk_sigmoid_gate);
+            let name = "linear_attn_rms_gate_sigmoid_batch_dv128_bf16";
+            encoder.observe(|| trace_dispatch_path(name, batch, spec.num_value_heads, 128));
+            cached_pipeline(&self.dn_rms_gate_bf16, || {
+                pipelines::pipeline(&self.library, &self.device, name)
+            })?
+        } else if spec.l2_qk_sigmoid_gate {
             &self.linear_attn_rms_gate_sigmoid_batch_dv128_f32
         } else {
             &self.linear_attn_rms_gate_batch_dv128_f32

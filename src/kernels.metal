@@ -3421,10 +3421,11 @@ kernel void affine_qmm2_fast_aligned_u3_gs64_f32(
     }
 }
 
-kernel void swiglu_f32(
+template <typename Output>
+kernel void swiglu_rows(
     device const float* gate [[buffer(0)]],
     device const float* up [[buffer(1)]],
-    device float* out [[buffer(2)]],
+    device Output* out [[buffer(2)]],
     constant uint& len [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
@@ -3432,8 +3433,14 @@ kernel void swiglu_f32(
         return;
     }
     const float g = gate[gid];
-    out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+    const float value = (g / (1.0f + exp(-g))) * up[gid];
+    out[gid] = Output(value);
 }
+
+template [[host_name("swiglu_f32")]]
+kernel void swiglu_rows<float>(device const float*, device const float*, device float*, constant uint&, uint);
+template [[host_name("swiglu_bf16")]]
+kernel void swiglu_rows<bfloat>(device const float*, device const float*, device bfloat*, constant uint&, uint);
 
 kernel void geglu_tanh_f32(
     device const float* gate [[buffer(0)]],
@@ -5402,11 +5409,12 @@ kernel void linear_attn_rms_gate_batch_dv128_f32(
 
 // Batched (grid.y = token) variant of `linear_attn_rms_gate_sigmoid_dv128_f32`,
 // same per-token arithmetic: `y·rsqrt(mean(y²)+ε)·w·σ(z)`.
-kernel void linear_attn_rms_gate_sigmoid_batch_dv128_f32(
+template <typename Output>
+kernel void linear_attn_rms_gate_sigmoid_batch_dv128(
     device const float* y [[buffer(0)]],
     device const float* z [[buffer(1)]],
     device const float* norm_weight [[buffer(2)]],
-    device float* gated [[buffer(3)]],
+    device Output* gated [[buffer(3)]],
     constant uint3& dims [[buffer(4)]],
     constant float& eps [[buffer(5)]],
     constant uint& z_stride [[buffer(6)]],
@@ -5431,9 +5439,19 @@ kernel void linear_attn_rms_gate_sigmoid_batch_dv128_f32(
     for (uint i = 0u; i < 4u; ++i) {
         const uint col = lane + 32u * i;
         const float zg = z[zbase + col];
-        gated[base + col] = v[i] * inv * norm_weight[col] * (1.0f / (1.0f + exp(-zg)));
+        const float value = v[i] * inv * norm_weight[col] * (1.0f / (1.0f + exp(-zg)));
+        gated[base + col] = Output(value);
     }
 }
+
+template [[host_name("linear_attn_rms_gate_sigmoid_batch_dv128_f32")]]
+kernel void linear_attn_rms_gate_sigmoid_batch_dv128<float>(
+    device const float*, device const float*, device const float*, device float*,
+    constant uint3&, constant float&, constant uint&, uint, uint2);
+template [[host_name("linear_attn_rms_gate_sigmoid_batch_dv128_bf16")]]
+kernel void linear_attn_rms_gate_sigmoid_batch_dv128<bfloat>(
+    device const float*, device const float*, device const float*, device bfloat*,
+    constant uint3&, constant float&, constant uint&, uint, uint2);
 
 kernel void affine_gather_matmul_rhs_t_u32_f32(
     device const float* lhs [[buffer(0)]],

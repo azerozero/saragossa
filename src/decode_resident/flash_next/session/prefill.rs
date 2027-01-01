@@ -1355,7 +1355,8 @@ impl FlashNextSession {
             // Attention hyper-connection of all rows, into `x`.
             #[cfg(test)]
             brick.next("attention HC");
-            self.mix_hc_rows(encoders, buffers, &layer.attn_hc, rows, cur, &mut hc)?;
+            let attention_bf16 =
+                self.mix_hc_rows(encoders, buffers, &layer.attn_hc, rows, cur, &mut hc)?;
             #[cfg(all(test, feature = "devtools"))]
             if row_trace::begin_layer(index) {
                 row_trace::save(
@@ -1418,6 +1419,7 @@ impl FlashNextSession {
                                     self.linear_dims,
                                     prefill.then_some(LinearAttnRowPrefill {
                                         pool: &mut self.prefill_scratch,
+                                        input_bf16: attention_bf16,
                                         capture_taps: buffers.dflash_taps.is_some(),
                                         projection,
                                         shared_scan: ops.scan,
@@ -1455,6 +1457,7 @@ impl FlashNextSession {
                             [q_gate, k, v],
                             Some((&indexer.qk_proj, qk)),
                             fast,
+                            attention_bf16,
                             projection,
                         )
                     })?;
@@ -1644,7 +1647,8 @@ impl FlashNextSession {
             cur = 1 - cur;
             // MLP hyper-connection of all rows, then the batched MoE.
             let layer = &self.weights.layers[index];
-            self.mix_hc_rows(encoders, buffers, &layer.mlp_hc, rows, cur, &mut hc)?;
+            let moe_bf16 =
+                self.mix_hc_rows(encoders, buffers, &layer.mlp_hc, rows, cur, &mut hc)?;
             #[cfg(test)]
             brick.next("MoE");
             let cooperative =
@@ -1697,6 +1701,7 @@ impl FlashNextSession {
                     top_k,
                     fast && crate::runtime_flags::moe_verify_tail_level() != 0,
                     fast,
+                    moe_bf16,
                     prefill.then_some(&mut self.prefill_scratch),
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
@@ -1774,15 +1779,15 @@ impl FlashNextSession {
     }
 
     /// The initial mix and the one after PLE must start from the residual.
-    fn mix_hc_rows<O: Observer>(
+    fn mix_hc_rows<'rows, O: Observer>(
         &self,
         encoders: &mut Encoders<'_, O>,
-        buffers: &RowBuffers,
+        buffers: &'rows RowBuffers,
         weights: &HcWeights,
         rows: usize,
         cur: usize,
         hc: &mut RowHc<'_>,
-    ) -> Result<()> {
+    ) -> Result<Option<&'rows Buffer>> {
         if let Some(boundary) = hc.boundary {
             let site = if let Some(site) = hc.pending.take() {
                 debug_assert!(std::ptr::eq(site.weights, weights));
@@ -1799,7 +1804,7 @@ impl FlashNextSession {
             if let Some(site) = site {
                 let encoder = row_stage!(encoders, Hc, "silu/up/mix/inject");
                 site.mix(encoder, &buffers.hc, &buffers.x)?;
-                return Ok(());
+                return Ok(None);
             }
         }
         let encoder = if hc.norm_ready {
@@ -1841,6 +1846,7 @@ impl FlashNextSession {
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )
+            .map(|_| None)
         }
     }
 

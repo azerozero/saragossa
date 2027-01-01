@@ -2771,6 +2771,7 @@ impl MetalExecutor {
             key_dim,
         } = dims;
         let projection = prefill.as_ref().and_then(|p| p.projection);
+        let input_bf16 = prefill.as_ref().and_then(|p| p.input_bf16);
         let shared_scan = prefill.as_ref().is_some_and(|p| p.shared_scan);
         let capture_taps = prefill.as_ref().is_some_and(|p| p.capture_taps);
         let mut scratch = RowScratch {
@@ -2916,9 +2917,10 @@ impl MetalExecutor {
             }
             None => None,
         };
-        // NOTE: Only the opt-in B+A path can reuse the preceding conversion.
-        // Split QKV and Z retain their independent dispatches by default.
-        let mut prepared = LinearNaxInput::new(matmul_input, rows, in_dim);
+        // A normalized input no longer matches the mirror from HC. The
+        // ordinary split path keeps independent scratch across fallbacks.
+        let mirror = input_bf16.filter(|_| input_norm.is_none());
+        let mut prepared = LinearNaxInput::with_mirror(matmul_input, rows, in_dim, mirror);
         // Both views of a full projection borrow its capacity for the entire
         // scan. Only the Metal handles are cloned, the lease stays here.
         let qkv_z = if let Some((buffer, stride)) = &full_projection {
@@ -2943,7 +2945,7 @@ impl MetalExecutor {
                     let z_buffer = scratch.f32([rows, value_dim], "linear_attn_rows_z")?;
                     project(
                         encoder,
-                        &mut LinearNaxInput::new(matmul_input, rows, in_dim),
+                        &mut LinearNaxInput::with_mirror(matmul_input, rows, in_dim, mirror),
                         first,
                         &qkv_buffer,
                     )?;
@@ -3398,6 +3400,14 @@ impl MetalExecutor {
                     ],
                 )?;
             }
+            // The ordinary sigmoid gate has one reader. Only reuse its
+            // storage for packed bf16 after pinning the exact output tile.
+            let direct =
+                if !prework && projection.is_none() && dn_u8.is_some() && scratch.pool.is_some() {
+                    self.bf16_projection(&weights.out_proj, rows, value_dim, dn_u8)?
+                } else {
+                    None
+                };
             if prework {
                 self.encode_dn_norm_gate(
                     encoder,
@@ -3408,20 +3418,20 @@ impl MetalExecutor {
                     spec,
                 )?;
             } else {
-                self.encode_linear_attn_rms_gate_batch(
+                self.encode_rms_gate_rows(
                     encoder,
-                    &y_rows,
-                    z_buffer,
-                    z_offset,
-                    z_stride,
-                    &weights.norm_weight,
-                    &gated_batch_buffer,
+                    [&y_rows, z_buffer, &weights.norm_weight, &gated_batch_buffer],
+                    (z_offset, z_stride),
                     rows,
                     spec,
+                    direct.is_some(),
                 )?;
             }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
+            if let Some(direct) = direct {
+                return direct.encode(self, encoder, &gated_batch_buffer, output_buffer);
+            }
             return project(
                 encoder,
                 &mut LinearNaxInput::new(&gated_batch_buffer, rows, value_dim),

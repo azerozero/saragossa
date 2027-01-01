@@ -160,28 +160,41 @@ impl HcUpMix {
         executor: &MetalExecutor,
         encoder: impl DispatchEncoder,
         low: &BufferRef,
-        normed: &BufferRef,
-        x: &BufferRef,
+        [normed, x]: [&BufferRef; 2],
         rows: usize,
+        mirror: Option<&BufferRef>,
     ) -> Result<()> {
         if rows == 0
             || rows > u32::MAX as usize / WIDTH
             || low.length() < (rows * RANK * 4) as u64
             || normed.length() < (rows * WIDTH * 4) as u64
             || x.length() < (rows * HIDDEN * 4) as u64
+            || mirror.is_some_and(|b| b.length() < (rows * HIDDEN * 2) as u64)
         {
             return Err(InferError::Dimension("HC up/mix row span".into()));
         }
         let mut input = LinearNaxInput::new(low, rows, RANK);
-        let lhs = input.bf16_input(executor, encoder)?;
+        // The paired SiLU kernel has already packed low when emitting a
+        // branch mirror. Otherwise retain the original f32 scratch ABI.
+        let lhs = if mirror.is_some() {
+            low
+        } else {
+            input.bf16_input(executor, encoder)?
+        };
         encoder.bind_pipeline(&self.pso)?;
-        for (index, buffer) in [&**lhs, &self.packed, &self.scales, &self.biases, normed, x]
+        for (index, buffer) in [lhs, &self.packed, &self.scales, &self.biases, normed, x]
             .into_iter()
             .enumerate()
         {
             encoder.set_buffer(index as u64, Some(buffer), 0);
         }
-        byte_helpers::set_u32_bytes(&encoder, 6, &[rows as u32], "HC up/mix rows")?;
+        byte_helpers::set_u32_bytes(
+            &encoder,
+            6,
+            &[rows as u32, u32::from(mirror.is_some())],
+            "HC up/mix rows",
+        )?;
+        encoder.set_buffer(7, Some(mirror.unwrap_or(x)), 0);
         encoder.observe(|| {
             profile_dispatch_shape(DispatchProfileShape::matmul(
                 KERNEL, rows, RANK, WIDTH, 64, 8,
