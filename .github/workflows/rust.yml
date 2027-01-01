@@ -149,10 +149,10 @@ jobs:
       - name: Rust toolchain
         run: rustup default stable
       # The system hooks use the same tools as the local workstation.
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-deny,cargo-machete,cargo-audit
-      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
+      - uses: j178/prek-action@a823005f58e444f53aa44082571ac2cc45c38a87 # v3.1.3
         with:
           # Hygiene and dependencies on Ubuntu; Rust/Metal in the macOS job.
           # Gitleaks scans the commits in its own job.
@@ -247,7 +247,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: features-macos-${{ matrix.partition }}
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-hack
       - name: Each feature with Metal
@@ -382,14 +382,14 @@ jobs:
         with:
           shared-key: coverage-cpu-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-llvm-cov
       - name: CPU test coverage
         run: cargo llvm-cov --locked --no-default-features --features devtools --lib --bins --lcov --output-path lcov.info
       - name: Upload coverage
         if: needs.changes.outputs.codecov == 'true'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: lcov.info
           fail_ci_if_error: true
