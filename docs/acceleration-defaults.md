@@ -154,11 +154,20 @@ replay comparisons.
 | Temporary bf16 KV mirror | On under FAST | `SARAGOSSA_QWEN4_QSA_BF16_KV=0` | Flash-Next one-pass sparse FAST prefill only | [Memory budget and fallback](perf/flashnext-qsa-sparse.md#bf16-kv-mirror) |
 | Indexed QSA pass 1 for AR and verification | On for sparse d256 GQA with two-pass SDPA | `SARAGOSSA_QWEN4_QSA_INDEXED_AR=0` restores the gather. | Qwen4 Flash-Next, resident AR and batched verification | [Synthetic bitwise oracle](../src/decode_resident/flash_next/tests/qsa_indexed_ar.rs) |
 | Two-dispatch HC boundaries | On for eligible u8/gs64 projections | `SARAGOSSA_QWEN4_HC_BOUNDARY=0` disables this path. The earlier `SARAGOSSA_QWEN4_HC_DECODE_FUSION` stays off by default. | Qwen4 Flash-Next, resident AR and batched verification (2–8 rows) | [Eligibility and rollback](perf/flashnext-resident.md#two-dispatch-hc-boundaries) |
-| QSA index scores | 4×4 SIMD tiles for two or more sparse d128 prefill queries, including exact mode | `SARAGOSSA_QWEN4_QSA_SCORE_TILE=4x8` tests eight blocks per tile. `SARAGOSSA_QWEN4_QSA_BATCH=0` overrides either tile and restores row scores. | Qwen4 Flash-Next prefill only | [Score bits and selection oracle](../src/decode_resident/flash_next/tests/qsa_scores.rs) |
+| [QSA index scores](#flash-next-qsa-score-tiles) | 4×4 SIMD tiles for two or more sparse d128 prefill queries, including exact mode | `SARAGOSSA_QWEN4_QSA_SCORE_TILE=4x8` tests eight blocks per tile. `SARAGOSSA_QWEN4_QSA_BATCH=0` overrides either tile and restores row scores. | Qwen4 Flash-Next prefill only | [Score bits and selection oracle](../src/decode_resident/flash_next/tests/qsa_scores.rs) |
 | Exact NA GEMM, variant `b` | On inside the Qwen4 row prefill only, from 32 rows (since #451); off elsewhere | `SARAGOSSA_RUST_NA_EXACT=off` turns it off; `=b\|a\|c` forces a variant everywhere | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Yield on keyboard or mouse input | Off. Once enabled, the share varies from 10% to 50% by default, capped by the configured share. | `--auto-yield`. Add `--set serve.auto_yield_dynamic=false` to hold `serve.auto_yield_share` (default 25%) while yielding. | `serve` on macOS | [GPU sharing](design/configuration.md#gpu-sharing) |
 | Work-conserving GPU yield (`serve` auto-yield) | Off | Opt-in `--auto-yield-adaptive`, `serve.auto_yield_adaptive`, `SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE=1` | All, `serve` on macOS | `Adaptive` in `serve/auto_yield.rs`; [configuration](design/configuration.md) |
 | Thermal regulation (`--power`) | Off (`--power default`) | Opt-in `--power quiet\|auto\|guarded`; `SARAGOSSA_RUST_POWER_QUIET=0` ignores it | All, `serve` and `run` | [thermal-guarded](perf/thermal-guarded.md) |
+
+### Flash-Next QSA score tiles
+
+`SARAGOSSA_QWEN4_QSA_SCORE_TILE=4x8` stays opt-in because it helped only
+with long contexts. The ABBA comparison against the default 4×4 tile
+scheduled 12 blocks per context length. At 4k, the speedup in time to first
+token was 1.0009× (neutral across 11 valid blocks). At 32k, it was 1.006×,
+with all 10 valid blocks above 1×. When batching is on, an invalid setting
+prints a warning to stderr and falls back to 4×4.
 
 ### Flash-Next encode-ahead
 

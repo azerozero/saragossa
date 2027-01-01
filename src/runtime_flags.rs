@@ -921,12 +921,16 @@ pub(crate) enum QsaScoreTile {
 #[cfg(any(test, gpu_metal))]
 fn qsa_score_tile_value(batched: bool, value: Option<&str>) -> Option<QsaScoreTile> {
     if !batched {
-        None
-    } else if value.is_some_and(|s| s.trim().eq_ignore_ascii_case("4x8")) {
-        Some(QsaScoreTile::Simd4x8)
-    } else {
-        Some(QsaScoreTile::Simd4x4)
+        return None;
     }
+    let value = value.unwrap_or("4x4").trim();
+    if value.eq_ignore_ascii_case("4x8") {
+        return Some(QsaScoreTile::Simd4x8);
+    }
+    if !value.eq_ignore_ascii_case("4x4") {
+        stderrln!("saragossa: invalid QSA_SCORE_TILE setting, expected 4x4 or 4x8. Using 4x4");
+    }
+    Some(QsaScoreTile::Simd4x4)
 }
 
 /// The batch kill switch takes precedence over the experimental tile.
@@ -946,11 +950,30 @@ pub(crate) fn qwen4_qsa_score_tile() -> Option<QsaScoreTile> {
 }
 
 #[test]
-fn qsa_score_tile_4x8_requires_opt_in_and_batching() {
-    for value in [None, Some(""), Some("1"), Some("4x4"), Some("8x4")] {
+fn qsa_score_tile_4x8_requires_opt_in_and_batching() -> std::io::Result<()> {
+    const CHILD: &str = "SARAGOSSA_TEST_QSA_SCORE_TILE_CHILD";
+    const INVALID: [&str; 3] = ["", "1", "8x4"];
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "runtime_flags::qsa_score_tile_4x8_requires_opt_in_and_batching",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let warning = "invalid QSA_SCORE_TILE setting, expected 4x4 or 4x8. Using 4x4";
+        assert_eq!(stderr.matches(warning).count(), INVALID.len(), "{stderr}");
+        return Ok(());
+    }
+
+    for value in [None, Some("4x4"), Some(" 4X4 ")] {
         assert_eq!(
             qsa_score_tile_value(true, value),
-            Some(QsaScoreTile::Simd4x4)
+            Some(QsaScoreTile::Simd4x4),
+            "{value:?}"
         );
     }
     for value in ["4x8", " 4X8 "] {
@@ -960,6 +983,15 @@ fn qsa_score_tile_4x8_requires_opt_in_and_batching() {
         );
         assert_eq!(qsa_score_tile_value(false, Some(value)), None);
     }
+    for value in INVALID {
+        assert_eq!(
+            qsa_score_tile_value(true, Some(value)),
+            Some(QsaScoreTile::Simd4x4),
+            "{value:?}"
+        );
+        assert_eq!(qsa_score_tile_value(false, Some(value)), None);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, gpu_metal))]
