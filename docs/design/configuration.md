@@ -331,6 +331,24 @@ the following TTFT speedups for `2x2` relative to `0`.
 The 4k interval for `4x1` included 1 (1.008×, [0.988, 1.029]), so that
 schedule remains an explicit choice.
 
+For the hyper-connection (HC) down projection, FAST prefill defaults to
+`SARAGOSSA_QWEN4_HC_DOWN_TILE=64`. On eligible narrow gs64 u8 NAX projections
+with at least 32 rows, two SIMD groups share a tile of dequantized weights.
+The 64×32 tile keeps the 32×32 tile's accumulation order and split-K
+partitions. Set `32` to restore the smaller tile. An empty or invalid value
+warns and selects `32`. If the wide pipeline for the selected loader is
+unavailable, the engine keeps the original 32×32 plan.
+
+On M5 Max with Qwen4-35B-A3B oQ4e, 12 [xtask ABBA](../perf/methodology.md)
+blocks per length compared `64` with `32` using real-text token IDs and
+2048 rows per chunk. Speedup is time to first token with `32` divided by
+time to first token with `64`.
+
+| Prompt | Speedup | 95% interval | `p` |
+| --- | ---: | ---: | ---: |
+| 4k | 1.0047× | [1.0034, 1.0060] | 0.0005 |
+| 32k | 1.0049× | [1.0037, 1.0061] | 0.0005 |
+
 Eligible FAST prefill fuses the hyper-connection up projection and stream
 mix by default. Set `SARAGOSSA_QWEN4_HC_UP_MIX=0` (or `off` or `false`)
 before startup to restore the separate operations and avoid the extra
