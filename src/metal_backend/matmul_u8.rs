@@ -222,21 +222,29 @@ impl MetalExecutor {
                 && matches!((view.n, view.k), (12288 | 8192 | 4096, 2048) | (2048, 4096)))
             .then_some((mode, plan, view))
         });
-        let Some((mode, plan, view)) = candidate else {
-            return self
-                .encode_linear_prepared_or_fallback(
+        if let Some((mode, plan, view)) = candidate {
+            self.validate_linear_fallback_buffers(input, rows, k, weight, output)?;
+            if let Some(kernel) = self.dn_u8_pipeline(mode)? {
+                let lhs = prepared.bf16_input(self, encoder)?;
+                return self.dispatch_u8_kernel(
                     encoder,
-                    prepared,
-                    weight,
+                    lhs,
+                    &view,
                     output,
-                    eligibility::fast_prefill_matmuls_active(),
-                )
-                .map(|_| ());
-        };
-        self.validate_linear_fallback_buffers(input, rows, k, weight, output)?;
-        let kernel = self.dn_u8_pipeline(mode)?;
-        let lhs = prepared.bf16_input(self, encoder)?;
-        self.dispatch_u8_kernel(encoder, lhs, &view, output, rows.into(), plan, Some(kernel))
+                    rows.into(),
+                    plan,
+                    Some(kernel),
+                );
+            }
+        }
+        self.encode_linear_prepared_or_fallback(
+            encoder,
+            prepared,
+            weight,
+            output,
+            eligibility::fast_prefill_matmuls_active(),
+        )
+        .map(|_| ())
     }
 
     pub(super) fn u8_tiled_scratch_key(

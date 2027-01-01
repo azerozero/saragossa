@@ -61,12 +61,15 @@ bash scripts/check_flash_next_ops.sh "$tmp/before" "$tmp/logs"
 For the real checks, use an Apple GPU that supports the grouped path and a
 full 40-layer oQ4e checkpoint with MTP. Start with a clean environment and
 set `SARAGOSSA_QWEN4EXP_DIR` to that directory. Run each tuple in a fresh
-process. This example compares both plans with the original path under
-shipping defaults.
+process. Keep HC up and mix separate in both arms. The linear plan reads
+the intermediate HC up tensor. Pin packed DeltaNet u8 GEMM off as well
+because the frozen witness includes dispatch paths.
 
 ```sh
 export SARAGOSSA_REQUIRE_METAL=1 SARAGOSSA_REQUIRE_REAL_MODELS=1
 export SARAGOSSA_RUST_GPU_TIMESTAMPS=0
+export SARAGOSSA_QWEN4_HC_UP_MIX=0
+export SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=0
 export OPS6_PROFILE=F OPS6_MASK=111111 SARAGOSSA_RUST_METAL_FAST_MATH=0
 export OPS6_ROUTE=both SARAGOSSA_QWEN4_OPS_LINEAR=1 SARAGOSSA_QWEN4_OPS_SCAN=1
 op=decode_resident::flash_next::tests::ops

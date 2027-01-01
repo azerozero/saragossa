@@ -126,8 +126,8 @@ with deterministic activations. It includes activation and weight conversion,
 checks the first, middle and last output rows, then takes the median GPU
 duration of six passes alternating forward and reverse order.
 
-For aligned u8 group-size-64 QKV, Z and output projections, the FAST
-selector normally chooses the unrolled 64×64 vector tile. The sweep
+For aligned u8 group-size-64 QKV, Z and output projections, the sweep
+uses the original unrolled 64×64 vector tile as its FAST reference. It
 includes 32×32, 32×64, 64×64 and a probe-only 128×64 specialization.
 Dense f32 B/A bypass that selector. The probe compares the resident path
 with the 64×32 bf16 NAX path and reports the sampled error. Tile timings
@@ -173,24 +173,31 @@ and none when disabled. A silent fallback fails the probe.
 
 ## Packed u8 projections
 
-`SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM` is off by default. Choose `4x1`
-(`1` also selects it) or `2x2` to change how four SIMD groups share a
-64 × 64 output tile. Each group computes 16 × 64 or 32 × 32 elements,
-respectively. Both variants prefetch the next 64-wide K group's packed
-weights and affine parameters into registers. Two alternating 9 KiB
+`SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM` defaults to `2x2`. Four SIMD groups
+each compute 32 × 32 elements of a 64 × 64 output tile. The alternative
+`4x1` gives each group 16 × 64 elements. For compatibility, `1` and `on`
+still select `4x1`. Set `0` or `off` to restore the original FAST path.
+Both variants prefetch the next 64-wide K group's packed weights and
+affine parameters into registers. Two alternating 9 KiB
 threadgroup banks allow one barrier per K group. The extra bank and
-registers can reduce occupancy. Neither schedule has a measured speedup yet.
+registers can reduce occupancy. The [12-block ABBA comparisons](../design/configuration.md#flash-next-kernel-defaults)
+measured 1.0071× at 4k and 1.0091× at 32k for `2x2`.
 
-Only batched FAST prefill with 16 key heads and 32 value heads can select
-these kernels. They replace the aligned gs64 unrolled u8 tile for QKV and
-Z (joined or split) and the output projection, starting at 32 rows.
-Disabling the u8 loader or unrolled tile retains the original selector.
+Only batched FAST prefill with native NAX (Metal 4 and Apple GPU family 10),
+16 key heads and 32 value heads can select these kernels. They replace
+the aligned gs64 unrolled u8 tile for QKV and Z (joined or split) and the
+output projection, starting at 32 rows. The engine keeps the original
+selector if native NAX or the unrolled tile is unavailable, or if the
+u8 loader is disabled.
+
 Dense B/A, QSA, verification, rollback captures, DFlash taps, decode and
 exact prefill keep their usual kernels. Both schedules use one lazy library
 with the same NA source as FAST, including `SARAGOSSA_RUST_KERNELS_PATH`.
-Each pipeline compiles on first use. A compilation failure is an error.
-Schedule names are case-insensitive. Invalid settings and requests with
-FAST disabled warn once and leave the corresponding optimization off.
+Each pipeline compiles on first use. If the default fails to build, the
+engine warns once and falls back to the original selector. An explicit
+schedule propagates the build error. Names are case-insensitive. Invalid
+settings and explicit requests with FAST disabled warn once and leave
+the optimization off.
 
 The activation conversion, bf16 affine rounding, K16 accumulation order
 and f32 stores follow FAST. Check every output bit against FAST and
@@ -226,9 +233,9 @@ done
 
 The identity test compares trunk state and next-token logit bits with
 both layouts requested, first in exact mode and then in FAST. The tile
-sweep includes both schedules when the flag is set. The u8 ABBA probe
+sweep includes both schedules by default on native NAX. The u8 ABBA probe
 varies only the GEMM and counts dispatches during warm-up. The separate
-`qwen4_dn_abba` scan and prework probe rejects an active u8 schedule.
+`qwen4_dn_abba` scan and prework probe pins u8 GEMM off in both arms.
 
 At full depth, run the DFlash control with both candidates requested.
 It first checks that both kernels ran without taps. It then verifies zero

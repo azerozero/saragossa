@@ -12,9 +12,10 @@ while IFS= read -r key; do
     case "$key" in SARAGOSSA_*|RETI_*|OPS6_*) unset "$key" ;; esac
 done < <(compgen -e)
 export SARAGOSSA_REQUIRE_METAL=1 SARAGOSSA_RUST_GPU_TIMESTAMPS=0
-# NOTE: The frozen witness predates the QSA bf16 KV mirror, folded MoE
-# decode and encode-ahead. Keep both arms on the historical schedule.
-export SARAGOSSA_QWEN4_QSA_BF16_KV=0
+# NOTE: The frozen witness predates the QSA bf16 KV mirror, HC up/mix
+# fusion, packed DeltaNet GEMM, folded MoE decode and encode-ahead.
+export SARAGOSSA_QWEN4_QSA_BF16_KV=0 SARAGOSSA_QWEN4_HC_UP_MIX=0
+export SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=0
 export SARAGOSSA_QWEN4_MOE_DECODE=0 SARAGOSSA_QWEN4_ENCODE_AHEAD=0
 op=decode_resident::flash_next::tests::ops
 witness="$op::flash_next_prefill_witness_synthetic"

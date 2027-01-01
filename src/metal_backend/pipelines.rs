@@ -240,6 +240,22 @@ fn read_runtime_kernel(root: &Path, names: &[&str]) -> Result<String> {
     )))
 }
 
+/// The cooperative tensor lane layout requires Apple family 10. Metal 4
+/// alone also admits older GPUs that emulate the matrix operations.
+#[expect(unsafe_code, reason = "metal-rs 0.33 lacks MTLGPUFamilyApple10")]
+pub(crate) fn supports_native_nax(device: &Device) -> bool {
+    use metal::objc::runtime::{Sel, BOOL, YES};
+    use metal::objc::Message;
+
+    if !device.supports_family(metal::MTLGPUFamily::Metal4) {
+        return false;
+    }
+    // SAFETY: The borrowed MTLDevice lives through this synchronous call.
+    // supportsFamily: takes an NSInteger (Apple10 = 1010) and returns BOOL.
+    unsafe { device.send_message::<_, BOOL>(Sel::register("supportsFamily:"), (1010_isize,)) }
+        .is_ok_and(|supported| supported == YES)
+}
+
 /// Compiles the SEPARATE NA library (MPP `#include`), once for all
 /// its pipelines. `None` if MetalPerformancePrimitives is absent (macOS < 26)
 /// or if the source does not compile → f32 fallback, reported once on stderr:
@@ -1194,6 +1210,7 @@ impl MetalExecutor {
             tts_predictor_ops: false,
             kernel_profile,
             rope_frequencies: super::rope::RopeFrequencyCache::default(),
+            native_nax: supports_native_nax(&device),
             device,
             queue,
             dense_matmul_rhs_t_f32,

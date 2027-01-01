@@ -124,6 +124,7 @@ mod pipelines;
 #[cfg(test)]
 pub(crate) use self::flags::with_metal_fast_math_override;
 pub use self::pipelines::compile_options;
+pub(crate) use self::pipelines::supports_native_nax;
 mod prefill;
 #[cfg(test)]
 pub(crate) use self::eligibility::with_qmm_skinny_min_batch_override;
@@ -315,6 +316,7 @@ pub struct MetalExecutor {
     pub(crate) tts_predictor_ops: bool,
     kernel_profile: crate::KernelProfile,
     rope_frequencies: rope::RopeFrequencyCache,
+    pub(crate) native_nax: bool,
     device: Device,
     queue: CommandQueue,
     dense_matmul_rhs_t_f32: ComputePipelineState,
@@ -405,7 +407,7 @@ pub struct MetalExecutor {
     hc_up_mix: LazyPipeline,
     na_source: std::borrow::Cow<'static, str>,
     dn_u8_library: LazyPipeline<metal::Library>,
-    dn_u8_gemm: [LazyPipeline; 2],
+    dn_u8_gemm: [LazyPipeline<Option<ComputePipelineState>>; 2],
     dn_prework: LazyPipeline,
     dn_norm_gate: LazyPipeline,
     linear_attn_gated_delta_seq_dk128_tg4_f32: ComputePipelineState,

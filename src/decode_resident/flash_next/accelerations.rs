@@ -1,10 +1,7 @@
 //! One startup snapshot of engine policies. Keep device/shape dispatch
 //! decisions separate from the requested switches. Never dump raw environment.
 
-use super::{
-    draft_head::DraftHead, hc, kernels::FlashNextKernels, prefill_kernels, qsa_rows,
-    session::prefill,
-};
+use super::{draft_head::DraftHead, hc, kernels::FlashNextKernels, qsa_rows, session::prefill};
 use crate::metal_backend::MetalExecutor;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 use crate::runtime_flags::{self as flags, metal_flags as metal};
@@ -25,7 +22,10 @@ pub(super) fn snapshot(
     args["device"] = json!(executor.device().name());
     args["nax_available"] = json!(nax);
     args["nax_selected"] = json!(false);
-    args["native_nax"] = json!(prefill_kernels::supports_qsa_nax(executor.device()));
+    args["native_nax"] = json!(executor.native_nax);
+    if !executor.native_nax && args[flags::DN_U8_GEMM]["value"] != "off" {
+        args[flags::DN_U8_GEMM] = json!({"value":"off","source":"no native NAX"});
+    }
     args["model_sha256"] = json!(ckpt.trace_config_digest);
     args["model_layers"] = json!(ckpt.config.layer_kinds.len());
     args["model_mtp_layers"] = json!(ckpt.config.mtp_layers);
@@ -460,6 +460,10 @@ mod tests {
         assert_eq!(
             args["SARAGOSSA_QWEN4_PREFILL_FAST"],
             json!({"value":true,"source":"env"})
+        );
+        assert_eq!(
+            args[flags::DN_U8_GEMM],
+            json!({"value":"2x2","source":"default"})
         );
         assert_eq!(
             args["SARAGOSSA_QWEN4_QSA_ONEPASS"],

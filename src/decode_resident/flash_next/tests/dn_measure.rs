@@ -9,6 +9,8 @@ use crate::test_support::abba::Arm;
 use crate::{metal_backend, runtime_flags, Result};
 use std::time::Instant;
 
+const GEMM_REQUIRED: &str = "enable FAST and use DN_U8_GEMM=2x2 (default) or 4x1";
+
 fn rows() -> std::result::Result<usize, Box<dyn std::error::Error>> {
     let rows = runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS")
         .unwrap_or_else(|| "2048".into())
@@ -115,17 +117,14 @@ fn ba_dispatch_count_rejects_resident_fallback() {
 #[test]
 #[ignore = "real weights and diagnostic IDs, cold-prefix TTFT or per-block profile"]
 fn qwen4_dn_abba() -> DiagResult {
-    assert!(
-        runtime_flags::qwen4_dn_u8_gemm().is_none(),
-        "use qwen4_dn_u8_abba for GEMM"
-    );
-    dn_abba(None)
+    // Keep the scan/prework comparison on the original projections from session open.
+    runtime_flags::with_dn_u8_gemm(None, || dn_abba(None))
 }
 
 #[test]
 #[ignore = "real weights and diagnostic IDs, DeltaNet u8 off versus one schedule"]
 fn qwen4_dn_u8_abba() -> DiagResult {
-    let mode = runtime_flags::qwen4_dn_u8_gemm().ok_or("set DN_U8_GEMM to 4x1 or 2x2")?;
+    let mode = runtime_flags::qwen4_dn_u8_gemm().ok_or(GEMM_REQUIRED)?;
     dn_abba(Some(mode))
 }
 
@@ -298,7 +297,7 @@ fn qwen4_dn_tapped_prefill_identity() -> DiagResult {
     let (_, prefix) = ids.split_last().ok_or("empty prompt")?;
     let rows = rows()?.min(prefix.len());
     assert!(rows >= 32 && runtime_flags::qwen4_prefill_fast());
-    let mode = runtime_flags::qwen4_dn_u8_gemm().ok_or("set DN_U8_GEMM to 4x1 or 2x2")?;
+    let mode = runtime_flags::qwen4_dn_u8_gemm().ok_or(GEMM_REQUIRED)?;
     assert!(runtime_flags::qwen4_dn_ba_nax(), "set DN_BA_NAX=1");
     let mut session = dn_session(ids.len())?;
     let layers = session.deltanet_and_moe().linear.len();

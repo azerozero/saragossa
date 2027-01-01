@@ -27,7 +27,7 @@ fn dn_u8_gemm_scope_cpu() {
     use crate::metal_backend::dn_prefill::u8_gemm;
     use crate::runtime_flags::{with_dn_u8_gemm, with_qwen4_prefill_fast, DnU8Gemm};
     let s = production_spec();
-    let selected = || u8_gemm(s, 2048, true, false);
+    let selected = || u8_gemm(s, 2048, true, false, true);
     for mode in [DnU8Gemm::Simd4x1, DnU8Gemm::Simd2x2] {
         with_dn_u8_gemm(Some(mode), || {
             assert_eq!(selected(), None);
@@ -36,12 +36,13 @@ fn dn_u8_gemm_scope_cpu() {
                 with_qwen4_prefill_fast(true, || {
                     with_dn_u8_gemm(None, || assert_eq!(selected(), None));
                     assert_eq!(selected(), Some(mode));
-                    assert_eq!(u8_gemm(s, 31, true, false), None);
-                    assert_eq!(u8_gemm(s, 32, true, false), Some(mode));
-                    assert_eq!(u8_gemm(s, 2047, true, false), Some(mode));
-                    assert_eq!(u8_gemm(s, 2048, false, false), None);
-                    assert_eq!(u8_gemm(s, 2048, true, true), None);
-                    assert_eq!(u8_gemm(spec(), 2048, true, false), None);
+                    assert_eq!(u8_gemm(s, 2048, true, false, false), None);
+                    assert_eq!(u8_gemm(s, 31, true, false, true), None);
+                    assert_eq!(u8_gemm(s, 32, true, false, true), Some(mode));
+                    assert_eq!(u8_gemm(s, 2047, true, false, true), Some(mode));
+                    assert_eq!(u8_gemm(s, 2048, false, false, true), None);
+                    assert_eq!(u8_gemm(s, 2048, true, true, true), None);
+                    assert_eq!(u8_gemm(spec(), 2048, true, false, true), None);
                     with_row_exact_matmuls(|| assert_eq!(selected(), None));
                     let _greedy = install_verify_greedy_scope(true);
                     with_verify_strict_override(true, || assert_eq!(selected(), None));
