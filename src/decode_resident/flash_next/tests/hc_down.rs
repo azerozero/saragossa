@@ -181,6 +181,119 @@ fn projection_weights(executor: &MetalExecutor, rng: &mut DeterministicF32) -> R
     })
 }
 
+/// Both layouts see the same incoming residual, branch and injection partials.
+struct Boundary {
+    rows: usize,
+    h: Buffer,
+    f: Buffer,
+    partial: Vec<f32>,
+}
+
+impl Boundary {
+    fn new(executor: &MetalExecutor, rng: &mut DeterministicF32, rows: usize) -> Self {
+        Self {
+            rows,
+            h: buffer(executor, &rng.fill(rows * DIMS.width(), -2.0, 2.0)),
+            f: buffer(executor, &rng.fill(rows * DIMS.hidden, -0.5, 0.5)),
+            partial: rng.fill(rows * DIMS.hc * INJECT_CHUNKS, -1.0, 1.0),
+        }
+    }
+
+    fn combine(
+        &self,
+        executor: &MetalExecutor,
+        kernels: &FlashNextKernels,
+        weights: &HcWeights,
+        work: &HcRowsScratch,
+        inverse: bool,
+    ) -> Result<(Buffer, Option<HcNorm>)> {
+        let len = self.rows * DIMS.width();
+        let out = buffer(executor, &vec![f32::NAN; len]);
+        crate::metal_backend::write_f32_buffer(&work.inject, &self.partial)?;
+        // Poison the whole row so a stale full-row read cannot pass.
+        crate::metal_backend::write_f32_buffer(&work.normed, &vec![f32::NAN; len])?;
+        let queue = executor.device().new_command_queue();
+        let command = queue.new_command_buffer();
+        let encoder = command.new_compute_command_encoder();
+        let layout = with_qwen4_hc_inv_norm(inverse, || {
+            encode_hc_combine_norm_rows(
+                kernels,
+                encoder,
+                work,
+                DIMS,
+                self.rows,
+                &self.h,
+                &self.f,
+                &out,
+                Some(weights),
+            )
+        })?;
+        encoder.end_encoding();
+        commit_and_wait(command)?;
+        Ok((out, layout))
+    }
+}
+
+#[test]
+#[ignore = "synthetic HC combine residual, inverse and bf16 mirror bits"]
+fn hc_inv_norm_combine_bitwise() -> Result<()> {
+    let executor = MetalExecutor::new()?;
+    let mut kernels = FlashNextKernels::new(executor.device())?;
+    let mut rng = DeterministicF32::new(0x4843_4901);
+    let weights = projection_weights(&executor, &mut rng)?;
+    let gain = read_f32_buffer(&weights.norm, DIMS.width())?;
+    with_qwen4_prefill_fast(true, || -> Result<()> {
+        with_qwen4_hc_inv_norm(true, || kernels.prepare_fast_prefill(executor.device()))?;
+        for rows in [1, 31, 65, 2048] {
+            metal::objc::rc::autoreleasepool(|| -> Result<()> {
+                let case = Boundary::new(&executor, &mut rng, rows);
+                let len = rows * DIMS.width();
+                let old = scratch(&executor, rows, false);
+                let new = scratch(&executor, rows, false);
+                let run =
+                    |work, inverse| case.combine(&executor, &kernels, &weights, work, inverse);
+                let (reference, full) = with_qwen4_hc_flags([true], || run(&old, false))?;
+                let (out, compact) = with_qwen4_hc_flags([true], || run(&new, true))?;
+                assert_eq!(full, Some(HcNorm::Full));
+                assert_eq!(compact, Some(HcNorm::Inverse));
+                let h = read_f32_buffer(&out, len)?;
+                assert!(h.iter().all(|v| v.is_finite()));
+                assert_bits(&h, &read_f32_buffer(&reference, len)?, "residual");
+                let mirror = |work: &HcRowsScratch| {
+                    read_u16_buffer(
+                        work.normed_bf16.as_ref().expect("invariant: test mirror"),
+                        len + 32,
+                    )
+                };
+                let got = mirror(&new)?;
+                assert!(got[len..].iter().all(|&v| v == BF16_GUARD));
+                assert!(got[..len].iter().all(|&v| v != BF16_GUARD));
+                assert!(got == mirror(&old)?, "bf16 mirror rows={rows}");
+                let inv = read_f32_buffer(&new.normed, len)?;
+                assert!(inv[..rows * DIMS.hc]
+                    .iter()
+                    .all(|x| x.is_finite() && *x > 0.0));
+                assert!(inv[rows * DIMS.hc..].iter().all(|v| v.is_nan()));
+                for (i, n) in read_f32_buffer(&old.normed, len)?.into_iter().enumerate() {
+                    let rebuilt = (h[i] * inv[i / DIMS.hidden]) * (1.0 + gain[i % DIMS.width()]);
+                    assert_eq!(rebuilt.to_bits(), n.to_bits(), "norm rows={rows} i={i}");
+                }
+                if rows == 31 {
+                    let (_, layout) = with_qwen4_hc_flags([false], || run(&new, true))?;
+                    assert_eq!(layout, Some(HcNorm::Full));
+                    assert_bits(
+                        &read_f32_buffer(&new.normed, len)?,
+                        &read_f32_buffer(&old.normed, len)?,
+                        "mirror disabled",
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+}
+
 fn run_site(
     executor: &MetalExecutor,
     kernels: &FlashNextKernels,

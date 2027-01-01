@@ -79,7 +79,7 @@ fn site(
     kernels: &FlashNextKernels,
     weights: &HcWeights,
     scratch: &HcRowsScratch,
-    h: &Buffer,
+    (h, norm): (&Buffer, Option<HcNorm>),
     rows: usize,
     enabled: bool,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -104,7 +104,7 @@ fn site(
                 rows,
                 h,
                 &x,
-                None,
+                norm,
                 None,
                 #[cfg(feature = "devtools")]
                 None,
@@ -154,7 +154,7 @@ fn hc_up_mix_site_bitwise() -> Result<()> {
                         // a full-sized up buffer left over from the reference.
                         work.up = zeros(executor, 1);
                     }
-                    site(executor, kernels, weights, &work, &h, rows, enabled)
+                    site(executor, kernels, weights, &work, (&h, None), rows, enabled)
                 };
                 let (x, inject) = run(false)?;
                 let (mixed, injected) = run(true)?;
@@ -171,6 +171,69 @@ fn hc_up_mix_site_bitwise() -> Result<()> {
     })
 }
 
+fn check_inverse_mix(
+    executor: &MetalExecutor,
+    kernels: &FlashNextKernels,
+    weights: &HcWeights,
+    case: &Boundary,
+) -> Result<()> {
+    let rows = case.rows;
+    let tiled = weights.up_mix.is_some() && rows >= HcUpMix::MIN_ROWS;
+    let chunks = if tiled { 1 } else { DOWN_CHUNKS };
+    let run = |layout, fused| -> Result<_> {
+        let mut work = scratch(executor, rows, true);
+        if fused {
+            work.up = zeros(executor, 1);
+        }
+        let (h, norm) =
+            case.combine(executor, kernels, weights, &work, layout == HcNorm::Inverse)?;
+        assert_eq!(norm, Some(layout));
+        let (x, inject) = site(executor, kernels, weights, &work, (&h, norm), rows, fused)?;
+        let down = read_f32_buffer(&work.down_partial, rows * DIMS.lowrank * chunks)?;
+        assert!(down.iter().all(|v| v.is_finite()));
+        Ok((down, inject, x))
+    };
+    // Exercise both epilogues on the same masked tile. Otherwise follow
+    // production selection and vary only the layout across the boundary.
+    let modes: &[bool] = if tiled && rows == 65 {
+        &[false, true]
+    } else {
+        &[tiled]
+    };
+    for &fused in modes {
+        let (down, inject, x) = run(HcNorm::Full, fused)?;
+        let (got_down, got_inject, got_x) = run(HcNorm::Inverse, fused)?;
+        let label = format!("rows={rows} fused={fused}");
+        assert_bits(&got_down, &down, &format!("down {label}"));
+        assert_bits(&got_inject, &inject, &format!("injection {label}"));
+        assert_bits(&got_x, &x, &format!("mix {label}"));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "synthetic HC inverse norm through down, injection and both mix paths"]
+fn hc_inv_norm_up_mix_bitwise() -> Result<()> {
+    let check = |executor: &MetalExecutor, kernels: &FlashNextKernels, weights: &HcWeights| {
+        let mut rng = DeterministicF32::new(0x4843_4902);
+        // Short rows force f32 QMV and injection even on NAX devices.
+        // Cross a masked tile and the split-K cutoff on the tiled route.
+        let rows: &[usize] = if weights.up_mix.is_some() {
+            &[1, 31, 32, 65, 1025, 2048]
+        } else {
+            &[1, 31, 33]
+        };
+        for &rows in rows {
+            metal::objc::rc::autoreleasepool(|| {
+                let case = Boundary::new(executor, &mut rng, rows);
+                check_inverse_mix(executor, kernels, weights, &case)
+            })?;
+        }
+        Ok(())
+    };
+    with_qwen4_hc_inv_norm(true, || with_qwen4_hc_flags([true], || fixture(check)))
+}
+
 /// The real M < 32 site uses QMV. Exercise these masks in the epilogue
 /// itself against the first M rows of a tiled FAST site as well.
 #[test]
@@ -183,7 +246,7 @@ fn hc_up_mix_masked_bitwise() -> Result<()> {
         let mut rng = DeterministicF32::new(0x4843_0002);
         let work = scratch(executor, 32, true);
         let h = buffer(executor, &rng.fill(32 * DIMS.width(), -2.0, 2.0));
-        let (reference, _) = site(executor, kernels, weights, &work, &h, 32, false)?;
+        let (reference, _) = site(executor, kernels, weights, &work, (&h, None), 32, false)?;
         let queue = executor.device().new_command_queue();
         for rows in [1, 16, 17] {
             let count = rows * DIMS.hidden;
