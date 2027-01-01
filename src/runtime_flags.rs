@@ -1082,28 +1082,41 @@ fn qwen4_hc_flag(index: usize, name: &str, cached: &'static OnceLock<bool>) -> b
 /// Set to 0 to keep the separate projection and mix.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_up_mix() -> bool {
+    qwen4_prefill_fast() && qwen4_hc_up_mix_override().unwrap_or(true)
+}
+
+/// Only an explicit opt-in makes the extra weight allocation mandatory.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_up_mix_override() -> Option<bool> {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_HC_UP_MIX_TEST_OVERRIDE.get() {
-        return qwen4_prefill_fast() && enabled;
+        return Some(enabled);
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_prefill_fast()
-        && *ENABLED
-            .get_or_init(|| qwen4_hc_up_mix_value(env_var("SARAGOSSA_QWEN4_HC_UP_MIX").as_deref()))
+    static SETTING: OnceLock<Option<bool>> = OnceLock::new();
+    *SETTING.get_or_init(|| qwen4_hc_up_mix_value(env_var("SARAGOSSA_QWEN4_HC_UP_MIX").as_deref()))
 }
 
 #[cfg(any(test, gpu_metal))]
-fn qwen4_hc_up_mix_value(value: Option<&str>) -> bool {
-    value.and_then(env_flag_value).unwrap_or(true)
+fn qwen4_hc_up_mix_value(value: Option<&str>) -> Option<bool> {
+    let setting = env_flag_value(value?);
+    if setting.is_none() {
+        stderrln!(
+            "saragossa: invalid HC_UP_MIX setting, expected 0/off or 1/on. Using the default (on)"
+        );
+    }
+    setting
 }
 
 #[test]
-fn qwen4_hc_up_mix_defaults_on() {
-    for value in [None, Some(""), Some("invalid"), Some("1")] {
-        assert!(qwen4_hc_up_mix_value(value), "{value:?}");
+fn qwen4_hc_up_mix_distinguishes_defaults_from_explicit_settings() {
+    for value in [None, Some(""), Some("  "), Some("invalid")] {
+        assert_eq!(qwen4_hc_up_mix_value(value), None, "{value:?}");
+    }
+    for value in ["1", "on", "true", " ON "] {
+        assert_eq!(qwen4_hc_up_mix_value(Some(value)), Some(true), "{value:?}");
     }
     for value in ["0", "off", "false", " OFF "] {
-        assert!(!qwen4_hc_up_mix_value(Some(value)), "{value:?}");
+        assert_eq!(qwen4_hc_up_mix_value(Some(value)), Some(false), "{value:?}");
     }
 }
 

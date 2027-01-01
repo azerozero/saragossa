@@ -136,7 +136,16 @@ pub(super) fn u8_gemm(
     native_nax: bool,
 ) -> Option<DnU8Gemm> {
     let mode = crate::runtime_flags::qwen4_dn_u8_gemm()?;
-    (native_nax && fast_projection(spec, rows, batched, captures)).then_some(mode)
+    if !native_nax {
+        if crate::runtime_flags::qwen4_dn_u8_gemm_override() == Some(true) {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                stderrln!("saragossa: DN_U8_GEMM ignored because native NAX is unavailable");
+            });
+        }
+        return None;
+    }
+    fast_projection(spec, rows, batched, captures).then_some(mode)
 }
 
 impl MetalLinearWeightBuffers {

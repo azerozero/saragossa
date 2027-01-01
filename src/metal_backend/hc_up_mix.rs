@@ -4,6 +4,7 @@ use super::matmul_u8::{U8_MIN_ROWS, U8_UNROLL_BASE};
 use super::observer::DispatchEncoder;
 use super::*;
 use crate::MemoryGuard;
+use std::sync::Once;
 
 const HIDDEN: usize = 2048;
 const STREAMS: usize = 4;
@@ -73,12 +74,22 @@ impl HcUpMix {
         {
             return Ok(false);
         }
-        // All decline checks have passed. Only this site's permutation and
-        // upload scratch are additional to the current process footprint.
-        if let Some(guard) = guard {
-            guard
-                .check_allocation(Self::RESIDENT_BYTES + Self::TRANSIENT_BYTES)
-                .map_err(InferError::MemoryGuard)?;
+        // The live footprint already includes copies admitted at earlier sites.
+        let Some(guard) = guard else {
+            return Ok(true);
+        };
+        if let Err(error) = guard.check_allocation(Self::RESIDENT_BYTES + Self::TRANSIENT_BYTES) {
+            if crate::runtime_flags::qwen4_hc_up_mix_override() == Some(true) {
+                return Err(InferError::MemoryGuard(error));
+            }
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                stderrln!(
+                    "saragossa: MemoryGuard declined extra HC_UP_MIX weights. \
+                     Using separate up and mix at affected sites"
+                );
+            });
+            return Ok(false);
         }
         Ok(true)
     }
@@ -188,8 +199,8 @@ impl HcUpMix {
     }
 }
 
-#[test]
-fn hc_up_mix_budget_cpu() -> Result<()> {
+#[cfg(test)]
+fn check_up_mix_budget(forced: bool) -> Result<()> {
     let guard = |cap| {
         MemoryGuard::from_limits(
             true,
@@ -208,11 +219,64 @@ fn hc_up_mix_budget_cpu() -> Result<()> {
     for (scale, bias) in [(f32::NAN, 0.0), (1.0, f32::INFINITY)] {
         assert!(!admit(scale, bias, peak - 1)?);
     }
-    assert!(matches!(
-        admit(1.0, 0.0, peak - 1),
-        Err(InferError::MemoryGuard(_))
-    ));
-    assert!(admit(1.0, 0.0, peak)?);
+    // Two sites share the cached setting and the one-time warning.
+    for _ in 0..2 {
+        assert!(crate::runtime_flags::qwen4_hc_up_mix());
+        let refused = admit(1.0, 0.0, peak - 1);
+        if forced {
+            assert!(matches!(refused, Err(InferError::MemoryGuard(_))));
+        } else {
+            assert!(!refused?);
+        }
+        assert!(admit(1.0, 0.0, peak)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn hc_up_mix_budget_cpu() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "SARAGOSSA_TEST_HC_UP_MIX_BUDGET";
+    const FLAG: &str = "SARAGOSSA_QWEN4_HC_UP_MIX";
+    if let Ok(mode) = std::env::var(CHILD) {
+        check_up_mix_budget(mode == "forced")?;
+        return Ok(());
+    }
+
+    // Isolate the flag cache and capture stderr for each load policy.
+    for (mode, value, invalid, declines) in [
+        ("default", None, 0, 1),
+        ("empty", Some(""), 1, 1),
+        ("invalid", Some("yes"), 1, 1),
+        ("forced", Some("1"), 0, 0),
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args(["--exact", "metal_backend::hc_up_mix::hc_up_mix_budget_cpu"])
+            .env(CHILD, mode)
+            .env("SARAGOSSA_QWEN4_PREFILL_FAST", "1")
+            .env_remove("RETI_QWEN4_HC_UP_MIX")
+            .env_remove(FLAG);
+        if let Some(value) = value {
+            child.env(FLAG, value);
+        }
+        let output = child.output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{mode}: {stdout}\n{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("invalid HC_UP_MIX").count(),
+            invalid,
+            "{mode}: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("MemoryGuard declined").count(),
+            declines,
+            "{mode}: {stderr}"
+        );
+    }
     Ok(())
 }
 

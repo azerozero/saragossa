@@ -307,12 +307,16 @@ preserved the bits of the earlier two-pass BM32 implementation, which
 measured 1.043× and 1.042× in separate runs.
 
 For [packed DeltaNet u8 projections](../perf/flashnext-deltanet-prefill.md#packed-u8-projections),
-`SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM` defaults to `2x2`. Set `0` or `off`
-to restore the usual FAST tile. The alternative `4x1` also accepts the
-legacy values `1` and `on`. Both schedules require native NAX and at least
-32 rows of batched FAST prefill. Rollback captures, DFlash taps and strict
-verification keep the original path. Without native NAX or a usable
-unrolled gs64 tile, the engine uses the existing projection selector.
+`SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM` defaults to `2x2`. Set `0`, `off` or
+`false` to restore the usual FAST tile. The alternative `4x1` also accepts
+the legacy values `1`, `on` and `true`. An empty or invalid value emits a
+warning and disables packed GEMM.
+
+Both schedules require native NAX and at least 32 rows of batched FAST
+prefill. Rollback captures, DFlash taps and strict verification keep the
+original path. Without native NAX or a usable unrolled gs64 tile, the
+engine uses the existing projection selector. If native NAX is unavailable,
+an explicit schedule emits one warning on stderr. The default stays silent.
 
 The [bitwise checks in #593](https://github.com/azerozero/saragossa/pull/593)
 compared the packed schedules with the unrolled FAST tile. With real-text
@@ -328,11 +332,18 @@ The 4k interval for `4x1` included 1 (1.008×, [0.988, 1.029]), so that
 schedule remains an explicit choice.
 
 Eligible FAST prefill fuses the hyper-connection up projection and stream
-mix by default. Set `SARAGOSSA_QWEN4_HC_UP_MIX=0` before startup to restore
-the separate operations and avoid the extra weight copies. The stream-aligned
-weights add about 170 MiB of resident memory on Qwen4 35B when all sites
-qualify. Unsupported sites and chunks shorter than 32 rows still use the
+mix by default. Set `SARAGOSSA_QWEN4_HC_UP_MIX=0` (or `off` or `false`)
+before startup to restore the separate operations and avoid the extra
+weight copies. An empty or invalid value emits a warning and keeps the
+default. Unsupported sites and chunks shorter than 32 rows still use the
 separate operations.
+
+The stream-aligned weights add about 170 MiB of resident memory on Qwen4
+35B when all sites qualify. By default, if `MemoryGuard` refuses a site's
+extra weights and upload scratch, the loader warns once on stderr and
+keeps the separate operations at that site. With an explicit
+`SARAGOSSA_QWEN4_HC_UP_MIX=1` (or `on` or `true`), the same refusal fails
+the load.
 
 Two [xtask ABBA](../perf/methodology.md) runs on M5 Max with Qwen4-35B-A3B
 oQ4e measured time to first token with 2048 rows per chunk and 12 blocks
