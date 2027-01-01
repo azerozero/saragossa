@@ -218,6 +218,7 @@ jobs:
             decode_resident::flash_next::tests::qwen4_gpu_sections_dispatch_mtp_identity_synthetic
             decode_resident::flash_next::tests::qsa_indexed_ar::qwen4_qsa_indexed_ar_bitwise
             decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_batch_selection_bitwise
+            decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_score_tile_4x8_bitwise
             metal_backend::ops::encode_ahead::tests::encode_ahead_late_input_and_cancellation
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_mtp_synthetic
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_errors_synthetic
