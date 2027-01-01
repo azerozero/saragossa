@@ -5,6 +5,12 @@ use metal::{ComputePipelineState, Device};
 use super::super::kernels::{compile_kernel, compile_kernels};
 use crate::{InferError, Result};
 
+/// Exact fallbacks when FAST down or injection declines the bf16 mirror.
+pub(super) struct HcInvKernels {
+    pub(super) down: ComputePipelineState,
+    pub(super) inject: ComputePipelineState,
+}
+
 /// FAST pipelines, separate from decode and verification.
 pub(crate) struct FastPrefillKernels {
     pub(super) qsa_onepass: Option<ComputePipelineState>,
@@ -14,25 +20,37 @@ pub(crate) struct FastPrefillKernels {
     pub(super) hc_mix_rows_local: ComputePipelineState,
     pub(super) hc_combine_norm_rows: ComputePipelineState,
     pub(super) hc_norm_mirror_rows: ComputePipelineState,
+    pub(super) hc_inv: Option<HcInvKernels>,
     pub(super) ple_gate_rows: ComputePipelineState,
     pub(super) ple_conv_add_rows: ComputePipelineState,
 }
 
 impl FastPrefillKernels {
     pub(super) fn new(device: &Device) -> Result<Self> {
+        let inverse = crate::runtime_flags::qwen4_hc_inv_norm();
+        let mut names = vec![
+            "flash_next_hc_mix_rows_local_f32",
+            "flash_next_hc_combine_norm_rows_f32",
+            "flash_next_hc_norm_mirror_rows_f32",
+            "flash_next_ple_gate_rows_f32",
+            "flash_next_ple_conv_add_rows_f32",
+        ];
+        if inverse {
+            names.extend([
+                "flash_next_hc_down_inv_rows",
+                "flash_next_hc_inject_inv_rows",
+            ]);
+        }
         let mut pipelines = compile_kernels(
             device,
             concat!(
+                include_str!("hc_partials.metal"),
+                include_str!("hc_down_rows.metal"),
+                include_str!("../../metal_backend/hc_inv_norm.metal"),
                 include_str!("prefill_kernels.metal"),
                 include_str!("hc_combine_norm.metal")
             ),
-            &[
-                "flash_next_hc_mix_rows_local_f32",
-                "flash_next_hc_combine_norm_rows_f32",
-                "flash_next_hc_norm_mirror_rows_f32",
-                "flash_next_ple_gate_rows_f32",
-                "flash_next_ple_conv_add_rows_f32",
-            ],
+            &names,
             false,
         )?
         .into_iter();
@@ -68,6 +86,14 @@ impl FastPrefillKernels {
             hc_norm_mirror_rows: next()?,
             ple_gate_rows: next()?,
             ple_conv_add_rows: next()?,
+            hc_inv: if inverse {
+                Some(HcInvKernels {
+                    down: next()?,
+                    inject: next()?,
+                })
+            } else {
+                None
+            },
         };
         if kernels
             .hc_combine_norm_rows

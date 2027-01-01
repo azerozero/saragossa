@@ -16,8 +16,8 @@ use super::super::attention::{
 use super::super::encoders::{Brick, Encoders};
 use super::super::hc::{
     encode_hc_combine_norm_rows, encode_hc_combine_rows_contig, encode_hc_mix_rows_contig,
-    encode_hc_mix_rows_contig_fast, hc_bf16_mirror_bytes, hc_combine_norm_supported, HcRowsScratch,
-    HcWeights, DOWN_CHUNKS, INJECT_CHUNKS,
+    encode_hc_mix_rows_contig_fast, hc_bf16_mirror_bytes, hc_combine_norm_supported, HcNorm,
+    HcRowsScratch, HcWeights, DOWN_CHUNKS, INJECT_CHUNKS,
 };
 use super::super::hc_boundary;
 use super::super::ple::{
@@ -61,7 +61,7 @@ macro_rules! row_stage {
 struct RowHc<'a> {
     fast: bool,
     projection: Option<ProjectionRows>,
-    norm_ready: bool,
+    norm: Option<HcNorm>,
     boundary: Option<&'a hc_boundary::Kernels>,
     pending: Option<hc_boundary::Site<'a>>,
 }
@@ -1348,7 +1348,7 @@ impl FlashNextSession {
                     }
                 }
                 debug_assert!(hc.pending.is_none());
-                hc.norm_ready = false;
+                hc.norm = None;
                 cur = 1 - cur;
             }
             let layer = &self.weights.layers[index];
@@ -1802,7 +1802,7 @@ impl FlashNextSession {
                 return Ok(());
             }
         }
-        let encoder = if hc.norm_ready {
+        let encoder = if hc.norm.is_some() {
             row_stage!(encoders, Hc, "down/inject")
         } else {
             row_stage!(encoders, Hc, "norm")
@@ -1820,7 +1820,7 @@ impl FlashNextSession {
                 rows,
                 &buffers.h[cur],
                 &buffers.x,
-                hc.norm_ready,
+                hc.norm.take(),
                 hc.projection,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
@@ -1858,7 +1858,7 @@ impl FlashNextSession {
         // while the following mix omits its standalone norm sample.
         let encoder = row_stage!(encoders, Hc, "combine");
         debug_assert!(hc.pending.is_none());
-        hc.norm_ready = false;
+        hc.norm = None;
         if let Some(site) = hc.boundary.zip(next).and_then(|(kernels, weights)| {
             hc_boundary::Site::new(kernels, &self.executor, self.hc_dims, weights, rows)
         }) {
@@ -1870,7 +1870,7 @@ impl FlashNextSession {
             )?;
             hc.pending = Some(site);
         } else if hc.fast && hc_combine_norm_supported(self.hc_dims) {
-            encode_hc_combine_norm_rows(
+            hc.norm = encode_hc_combine_norm_rows(
                 &self.kernels,
                 encoder,
                 &buffers.hc,
@@ -1879,9 +1879,8 @@ impl FlashNextSession {
                 &buffers.h[cur],
                 &buffers.branch,
                 &buffers.h[1 - cur],
-                next.map(|weights| &*weights.norm),
+                next,
             )?;
-            hc.norm_ready = next.is_some();
         } else {
             encode_hc_combine_rows_contig(
                 &self.kernels,

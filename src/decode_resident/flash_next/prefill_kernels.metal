@@ -22,21 +22,25 @@ kernel void flash_next_hc_mix_rows_local_f32(
     device const float* normed [[buffer(0)]],
     device const float* up [[buffer(1)]],
     device float* x [[buffer(2)]],
-    constant uint2& dims [[buffer(3)]],
+    constant uint4& dims [[buffer(3)]],
+    device const float* inv [[buffer(4)]],
+    device const float* gain [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= dims.x) return;
     const uint width = dims.x * dims.y;
-    normed += gid.y * width;
+    const uint offset = gid.y * width;
     up += gid.y * width;
     x += gid.y * dims.x;
     if (dims.y != 4u) {
-        hc_mix(normed, up, x, dims.x, dims.y, gid.x);
+        hc_mix(normed + offset, up, x, dims.x, dims.y, gid.x);
         return;
     }
+    const HcInvNorm input = {normed, inv, gain};
     float n[4], u[4];
     for (uint s = 0u; s < 4u; ++s) {
-        n[s] = normed[s * dims.x + gid.x];
+        const uint i = offset + s * dims.x + gid.x;
+        n[s] = dims.z != 0u ? input[i] : normed[i];
         u[s] = up[s * dims.x + gid.x];
     }
     float acc = 0.0f;
@@ -44,6 +48,52 @@ kernel void flash_next_hc_mix_rows_local_f32(
         acc += (1.0f / (1.0f + exp(-u[s]))) * n[s];
     }
     x[gid.x] = acc / float(dims.y);
+}
+
+// NAX consumes the bf16 mirror directly. A declined projection still needs
+// the original f32 input, with the same row blocking and reduction order.
+kernel void flash_next_hc_down_inv_rows(
+    device const float* h [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* biases [[buffer(3)]],
+    device float* partial [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    constant uint& chunks [[buffer(6)]],
+    constant uint2& batch [[buffer(7)]],
+    device const float* inv [[buffer(8)]],
+    device const float* gain [[buffer(9)]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tile [[threadgroup_position_in_grid]]
+) {
+    const HcInvNorm input = {h, inv, gain};
+    if (batch.y != 0u) {
+        hc_down_rows<4u, 4u>(input, packed, scales, biases, partial, dims, chunks,
+                             batch.x, simd, lane, tile);
+    } else {
+        hc_down_rows<8u, 1u>(input, packed, scales, biases, partial, dims, chunks,
+                             batch.x, simd, lane, tile);
+    }
+}
+
+kernel void flash_next_hc_inject_inv_rows(
+    device const float* h [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* partial [[buffer(2)]],
+    constant uint2& dims [[buffer(3)]],
+    constant uint& streams [[buffer(4)]],
+    device const float* inv [[buffer(5)]],
+    device const float* gain [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup float shared[8];
+    const HcInvNorm input = {h + tg.z * dims.x, inv + tg.z * streams, gain};
+    hc_inject_partial(input, w, partial + tg.z * streams * dims.y, dims,
+                      tid, lane, simd, tg.xy, shared);
 }
 
 // Standalone HC norm before the first site or after a PLE boundary. Retain

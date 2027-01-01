@@ -112,6 +112,7 @@ fn settings(skinny: bool, moe_available: bool) -> Value {
     setting!("QWEN4_HC_BOUNDARY", flags::qwen4_hc_boundary());
     setting!("QWEN4_HC_DECODE_FUSION", flags::qwen4_hc_decode_fusion());
     setting!("QWEN4_HC_BF16_MIRROR", flags::qwen4_hc_bf16_mirror());
+    setting!("QWEN4_HC_INV_NORM", flags::qwen4_hc_inv_norm());
     setting!("QWEN4_HC_DOWN_OB", hc::hc_down_ob_enabled());
     setting!("QWEN4_HC_DOWN_TILE", flags::qwen4_hc_down_tile());
     setting!("QWEN4_U8_NARROW", flags::qwen4_u8_narrow());
@@ -434,6 +435,7 @@ mod tests {
                 .env("SARAGOSSA_OPS_SCAN", "1")
                 .env("SARAGOSSA_QWEN4_MOE_DECODE", "1")
                 .env("SARAGOSSA_QWEN4_HC_DOWN_TILE", "32")
+                .env("SARAGOSSA_QWEN4_HC_INV_NORM", "1")
                 .env("SARAGOSSA_QWEN4_HC_BOUNDARY", "invalid");
             check_child(&mut command, CHILD, "1");
             return Ok(());
@@ -489,6 +491,10 @@ mod tests {
             json!({"value":false,"source":"profile"})
         );
         assert_eq!(args["SARAGOSSA_QWEN4_HC_BOUNDARY"]["source"], "default");
+        assert_eq!(
+            args["SARAGOSSA_QWEN4_HC_INV_NORM"],
+            json!({"value":true,"source":"env"})
+        );
         assert_eq!(
             args["SARAGOSSA_QWEN4_HC_DOWN_TILE"],
             json!({"value":32,"source":"env"})

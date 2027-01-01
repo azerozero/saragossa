@@ -1,6 +1,6 @@
 //! Replay one dense, seeded HC site. Compare the injection ABI before combine.
 use super::*;
-use crate::metal_backend::{capture_dispatch_paths, HcUpMix};
+use crate::metal_backend::{capture_dispatch_paths, HcMixInput, HcUpMix};
 use crate::runtime_flags::{with_qwen4_hc_up_mix, with_qwen4_ops, with_qwen4_u8_flags};
 
 #[cfg(feature = "devtools")]
@@ -104,7 +104,7 @@ fn site(
                 rows,
                 h,
                 &x,
-                false,
+                None,
                 None,
                 #[cfg(feature = "devtools")]
                 None,
@@ -190,7 +190,14 @@ fn hc_up_mix_masked_bitwise() -> Result<()> {
             let x = buffer(executor, &vec![f32::NAN; 64 * DIMS.hidden]);
             let command = queue.new_command_buffer();
             let encoder = command.new_compute_command_encoder();
-            up_mix.encode(executor, encoder, &work.low, &work.normed, &x, rows)?;
+            up_mix.encode(
+                executor,
+                encoder,
+                &work.low,
+                HcMixInput::Normalized(&work.normed),
+                &x,
+                rows,
+            )?;
             encoder.end_encoding();
             commit_and_wait(command)?;
             let output = read_f32_buffer(&x, 64 * DIMS.hidden)?;

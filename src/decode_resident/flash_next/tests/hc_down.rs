@@ -5,11 +5,12 @@ mod up_mix;
 use super::*;
 use crate::decode_resident::flash_next::hc::{
     encode_hc_combine_norm_rows, encode_hc_mix_rows_contig_fast, encode_hc_norm_rows,
-    hc_bf16_mirror_bytes, HcRowsScratch, DOWN_CHUNKS, INJECT_CHUNKS,
+    hc_bf16_mirror_bytes, HcNorm, HcRowsScratch, DOWN_CHUNKS, INJECT_CHUNKS,
 };
 use crate::metal_backend::{capture_dispatch_paths, read_u16_buffer, with_fast_matmuls};
 use crate::runtime_flags::{
-    with_qwen4_hc_down_tile, with_qwen4_hc_flags, with_qwen4_prefill_fast, with_qwen4_u8_flags,
+    with_qwen4_hc_down_tile, with_qwen4_hc_flags, with_qwen4_hc_inv_norm, with_qwen4_prefill_fast,
+    with_qwen4_u8_flags,
 };
 
 const DIMS: HcDims = HcDims {
@@ -72,7 +73,7 @@ fn hc_bf16_mirror_g0() -> Result<()> {
     let mut kernels = FlashNextKernels::new(executor.device())?;
     kernels.prepare_fast_prefill(executor.device())?;
     let mut rng = DeterministicF32::new(0x0038_a001);
-    let norm = buffer(&executor, &rng.fill(DIMS.width(), -0.2, 0.2));
+    let weights = projection_weights(&executor, &mut rng)?;
     for rows in [1, 31, 2048] {
         let len = rows * DIMS.width();
         let old = scratch(&executor, rows, false);
@@ -94,37 +95,41 @@ fn hc_bf16_mirror_g0() -> Result<()> {
             let command = queue.new_command_buffer();
             let encoder = command.new_compute_command_encoder();
             if fused {
-                with_qwen4_prefill_fast(true, || -> Result<()> {
-                    with_qwen4_hc_flags([false], || {
-                        encode_hc_combine_norm_rows(
-                            &kernels,
-                            encoder,
-                            &old,
-                            DIMS,
-                            rows,
-                            &h,
-                            &f,
-                            &old_out,
-                            Some(&norm),
-                        )
-                    })?;
-                    with_qwen4_hc_flags([true], || {
-                        encode_hc_combine_norm_rows(
-                            &kernels,
-                            encoder,
-                            &new,
-                            DIMS,
-                            rows,
-                            &h,
-                            &f,
-                            &new_out,
-                            Some(&norm),
-                        )
+                with_qwen4_prefill_fast(true, || {
+                    with_qwen4_hc_inv_norm(false, || -> Result<()> {
+                        for (enabled, work, out) in
+                            [(false, &old, &old_out), (true, &new, &new_out)]
+                        {
+                            let layout = with_qwen4_hc_flags([enabled], || {
+                                encode_hc_combine_norm_rows(
+                                    &kernels,
+                                    encoder,
+                                    work,
+                                    DIMS,
+                                    rows,
+                                    &h,
+                                    &f,
+                                    out,
+                                    Some(&weights),
+                                )
+                            })?;
+                            assert_eq!(layout, Some(HcNorm::Full));
+                        }
+                        Ok(())
                     })
                 })?;
             } else {
-                encode_hc_norm_rows(&kernels, encoder, &norm, &old, DIMS, rows, &h, None)?;
-                encode_hc_norm_rows(&kernels, encoder, &norm, &new, DIMS, rows, &h, Some(mirror))?;
+                encode_hc_norm_rows(&kernels, encoder, &weights.norm, &old, DIMS, rows, &h, None)?;
+                encode_hc_norm_rows(
+                    &kernels,
+                    encoder,
+                    &weights.norm,
+                    &new,
+                    DIMS,
+                    rows,
+                    &h,
+                    Some(mirror),
+                )?;
             }
             executor.encode_f32_to_bf16(encoder, &old.normed, &converted, len)?;
             encoder.end_encoding();
@@ -199,7 +204,7 @@ fn run_site(
             rows,
             h,
             x,
-            false,
+            None,
             None,
             #[cfg(feature = "devtools")]
             None,

@@ -8,12 +8,16 @@ kernel void flash_next_hc_up_mix(
     device const bfloat* biases [[buffer(3)]],
     device const float* normed [[buffer(4)]],
     device float* x [[buffer(5)]],
-    constant uint& rows [[buffer(6)]],
+    constant uint2& batch [[buffer(6)]],
+    device const float* inv [[buffer(7)]],
+    device const float* gain [[buffer(8)]],
     uint2 tile [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
     constexpr uint K = 256u, H = 2048u, STRIDE = 72u;
+    const uint rows = batch.x;
+    const HcInvNorm input = {normed, inv, gain};
     const uint m = tile.y * 64u + sg * 16u;
     threadgroup metal::vec<bfloat,8> storage[64u * STRIDE / 8u];
     threadgroup bfloat* weights = (threadgroup bfloat*)storage;
@@ -51,12 +55,16 @@ kernel void flash_next_hc_up_mix(
         for (uint j = 0; j < 4u; ++j) {
             const uint d = tile.x * 16u + uint(coord.x) + j;
             const uint index = i * 4u + j;
-            const device float* n = normed + row * (4u * H) + d;
+            float n[4];
+            for (uint s = 0u; s < 4u; ++s) {
+                const uint col = (row * 4u + s) * H + d;
+                n[s] = batch.y != 0u ? input[col] : normed[col];
+            }
             float acc = 0.0f;
             acc += (1.0f / (1.0f + exp(-c0[index]))) * n[0];
-            acc += (1.0f / (1.0f + exp(-c1[index]))) * n[H];
-            acc += (1.0f / (1.0f + exp(-c2[index]))) * n[2u * H];
-            acc += (1.0f / (1.0f + exp(-c3[index]))) * n[3u * H];
+            acc += (1.0f / (1.0f + exp(-c1[index]))) * n[1];
+            acc += (1.0f / (1.0f + exp(-c2[index]))) * n[2];
+            acc += (1.0f / (1.0f + exp(-c3[index]))) * n[3];
             x[row * H + d] = acc / 4.0f;
         }
     }
