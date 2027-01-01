@@ -55,11 +55,12 @@ kernel void flash_next_hc_up_mix(
         for (uint j = 0; j < 4u; ++j) {
             const uint d = tile.x * 16u + uint(coord.x) + j;
             const uint index = i * 4u + j;
-            float n[4];
-            for (uint s = 0u; s < 4u; ++s) {
-                const uint col = (row * 4u + s) * H + d;
-                n[s] = batch.y != 0u ? input[col] : normed[col];
-            }
+            // Keep the four stream loads explicit. A dynamically indexed
+            // array introduces an inner loop even for the full-row path.
+            const uint col = row * (4u * H) + d;
+            const float4 n = batch.y != 0u
+                ? float4(input[col], input[col + H], input[col + 2u * H], input[col + 3u * H])
+                : float4(normed[col], normed[col + H], normed[col + 2u * H], normed[col + 3u * H]);
             float acc = 0.0f;
             acc += (1.0f / (1.0f + exp(-c0[index]))) * n[0];
             acc += (1.0f / (1.0f + exp(-c1[index]))) * n[1];
