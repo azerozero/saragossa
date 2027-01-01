@@ -1052,6 +1052,41 @@ pub(crate) fn with_qwen4_qsa_bf16_kv<R>(enabled: bool, run: impl FnOnce() -> R) 
     with_test_override(&QWEN4_QSA_BF16_KV_TEST_OVERRIDE, enabled, run)
 }
 
+/// Stage Q once per threadgroup only in the one-pass bf16 KV reader.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_q_hoist_enabled() -> bool {
+    if !qwen4_qsa_bf16_kv_enabled() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_Q_HOIST_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| qwen4_qsa_q_hoist_value(env_var("SARAGOSSA_QWEN4_QSA_Q_HOIST").as_deref()))
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_qsa_q_hoist_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value).unwrap_or(false)
+}
+
+#[test]
+fn qwen4_qsa_q_hoist_requires_opt_in() {
+    for value in [None, Some(""), Some("0"), Some("off"), Some("invalid")] {
+        assert!(!qwen4_qsa_q_hoist_value(value), "{value:?}");
+    }
+    for value in ["1", "true", " ON "] {
+        assert!(qwen4_qsa_q_hoist_value(Some(value)), "{value:?}");
+    }
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_qsa_q_hoist<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_QSA_Q_HOIST_TEST_OVERRIDE, enabled, run)
+}
+
 /// Share f32 K/V stages across the eight GQA heads in sparse QSA row prefill.
 /// Default ON in both exact and FAST prefill; `0` restores the indexed kernel.
 /// Staging preserves the split, token order and per-head arithmetic.
@@ -2657,6 +2692,7 @@ thread_local! {
     static QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_ONEPASS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_BF16_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_QSA_Q_HOIST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static MOE_VERIFY_OVERRIDES: Cell<Option<(u8, usize)>> = const { Cell::new(None) };
     static QWEN4_MOE_DECODE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

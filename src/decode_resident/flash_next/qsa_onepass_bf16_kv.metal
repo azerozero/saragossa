@@ -79,6 +79,17 @@ kernel void flash_next_qsa_onepass_bf16_kv_d256_gqa8(
     float peak = -FLT_MAX;
     float mass = 0.0f;
 
+#ifdef QSA_Q_HOIST
+    // Keep the 32 live bf16 values per lane out of the register working set.
+    // Each lane reads only its own slots, so staging needs no extra barrier.
+    threadgroup bfloat4 staged_q[4][2][2][32];
+    UNROLL for (ushort d = 0; d < 32; d += 8) {
+        UNROLL for (ushort part = 0; part < 2; ++part) {
+            staged_q[d / 8][part][side][lane] = bfloat4(query[q_base + d + part]);
+        }
+    }
+#endif
+
     // Each full step consumes eight selected blocks. The last, optional
     // step sees only the causal suffix, never a 513th selection.
     for (uint start = 0; start < 512 + uint(tail != 0); start += 8) {
@@ -97,9 +108,13 @@ kernel void flash_next_qsa_onepass_bf16_kv_d256_gqa8(
         UNROLL for (ushort j = 0; j < 16; ++j) { dots[j] = 0.0f; }
         UNROLL for (ushort d = 0; d < 32; d += 8) {
             UNROLL for (ushort part = 0; part < 2; ++part) {
-                const float4 a = query[q_base + d + part];
+#ifdef QSA_Q_HOIST
+                const bfloat4 a = staged_q[d / 8][part][side][lane];
+#else
+                const bfloat4 a = bfloat4(query[q_base + d + part]);
+#endif
                 UNROLL for (ushort j = 0; j < 4; ++j) {
-                    q[8 * part + j] = bfloat(a[j]);
+                    q[8 * part + j] = a[j];
                     q[8 * part + 4 + j] = bfloat(0.0f);
                 }
             }

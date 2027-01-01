@@ -41,6 +41,7 @@ pub(super) fn snapshot(
         ),
         ("SARAGOSSA_QWEN4_QSA_ONEPASS", args["native_nax"] == true),
         ("SARAGOSSA_QWEN4_QSA_BF16_KV", args["native_nax"] == true),
+        ("SARAGOSSA_QWEN4_QSA_Q_HOIST", args["native_nax"] == true),
     ] {
         if !built && args[key]["value"] == true {
             args[key] = json!({"value":false,"source":"declined build"});
@@ -92,6 +93,7 @@ fn settings(skinny: bool, moe_available: bool) -> Value {
     setting!("QWEN4_QSA_DENSE_STEEL", qsa_rows::qsa_dense_steel_enabled());
     setting!("QWEN4_QSA_ONEPASS", flags::qwen4_qsa_onepass_enabled());
     setting!("QWEN4_QSA_BF16_KV", flags::qwen4_qsa_bf16_kv_enabled());
+    setting!("QWEN4_QSA_Q_HOIST", flags::qwen4_qsa_q_hoist_enabled());
     setting!("QWEN4_QSA_INDEXED_AR", flags::qwen4_qsa_indexed_ar());
     setting!("QWEN4_QSA_STAGE", flags::qwen4_qsa_stage_enabled());
     let score_tile = flags::qwen4_qsa_score_tile();
@@ -430,6 +432,7 @@ mod tests {
             command
                 .env("SARAGOSSA_QWEN4_PREFILL_FAST", "1")
                 .env("SARAGOSSA_QWEN4_QSA_SCORE_TILE", "4x8")
+                .env("SARAGOSSA_QWEN4_QSA_Q_HOIST", "1")
                 .env("SARAGOSSA_QWEN4_OPS_SCAN", "0")
                 .env("SARAGOSSA_OPS_SCAN", "1")
                 .env("SARAGOSSA_QWEN4_MOE_DECODE", "1")
@@ -488,6 +491,16 @@ mod tests {
             args["SARAGOSSA_QWEN4_QSA_ONEPASS"],
             json!({"value":false,"source":"profile"})
         );
+        assert_eq!(args["SARAGOSSA_QWEN4_QSA_Q_HOIST"]["value"], false);
+        flags::with_qwen4_qsa_onepass(true, || {
+            flags::with_qwen4_qsa_bf16_kv(false, || assert!(!flags::qwen4_qsa_q_hoist_enabled()));
+            flags::with_qwen4_qsa_bf16_kv(true, || {
+                assert!(flags::qwen4_qsa_q_hoist_enabled());
+                flags::with_qwen4_qsa_q_hoist(false, || {
+                    assert!(!flags::qwen4_qsa_q_hoist_enabled())
+                });
+            });
+        });
         assert_eq!(args["SARAGOSSA_QWEN4_HC_BOUNDARY"]["source"], "default");
         assert_eq!(
             args["SARAGOSSA_QWEN4_HC_DOWN_TILE"],

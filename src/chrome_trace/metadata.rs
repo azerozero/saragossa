@@ -150,6 +150,13 @@ pub(crate) fn declined(switch: &str) {
                 if switch == "SARAGOSSA_QWEN4_QSA_ONEPASS" {
                     args["SARAGOSSA_QWEN4_QSA_BF16_KV"] = args[switch].clone();
                 }
+                if matches!(
+                    switch,
+                    "SARAGOSSA_QWEN4_QSA_ONEPASS" | "SARAGOSSA_QWEN4_QSA_BF16_KV"
+                ) && args["SARAGOSSA_QWEN4_QSA_Q_HOIST"]["value"] == true
+                {
+                    args["SARAGOSSA_QWEN4_QSA_Q_HOIST"] = args[switch].clone();
+                }
                 true
             })
         });
@@ -190,6 +197,7 @@ mod tests {
         writer.start_snapshot(json!({
             "nax_selected": false,
             "SARAGOSSA_QWEN4_QSA_ONEPASS": {"value":true,"source":"default"},
+            "SARAGOSSA_QWEN4_QSA_Q_HOIST": {"value":true,"source":"env"},
             "SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM": {"value":"2x2","source":"default"}
         }))?;
         writer.gpu("AR step", 1.0, 1.001)?;
@@ -215,6 +223,10 @@ mod tests {
         assert_eq!(args["prompt_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(args["nax_selected"], true);
         assert_eq!(args["SARAGOSSA_QWEN4_QSA_ONEPASS"]["value"], false);
+        assert_eq!(
+            args["SARAGOSSA_QWEN4_QSA_Q_HOIST"],
+            json!({"value":false,"source":"declined build"})
+        );
         assert_eq!(
             args["SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM"],
             json!({"value":"off","source":"declined build"})

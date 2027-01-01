@@ -89,6 +89,9 @@ impl FastPrefillKernels {
         }
         if self.qsa_onepass_bf16_kv.is_none() && !self.qsa_bf16_kv_declined {
             static WARNED: std::sync::Once = std::sync::Once::new();
+            let source = include_str!("qsa_onepass_bf16_kv.metal");
+            let hoisted = crate::runtime_flags::qwen4_qsa_q_hoist_enabled()
+                .then(|| format!("#define QSA_Q_HOIST 1\n{source}"));
             self.qsa_onepass_bf16_kv = crate::runtime_flags::build_default_kernel(
                 "SARAGOSSA_QWEN4_QSA_BF16_KV",
                 crate::runtime_flags::qwen4_qsa_bf16_kv_override(),
@@ -96,7 +99,7 @@ impl FastPrefillKernels {
                 || {
                     compile_qsa_onepass(
                         device,
-                        include_str!("qsa_onepass_bf16_kv.metal"),
+                        hoisted.as_deref().unwrap_or(source),
                         "flash_next_qsa_onepass_bf16_kv_d256_gqa8",
                     )
                 },
