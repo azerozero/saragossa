@@ -400,6 +400,107 @@ fn compare(rows: usize, reference: &[f32], actual: &[f32]) {
 }
 
 #[test]
+#[ignore = "synthetic Metal FAST router, shared SwiGLU and compact expert outputs"]
+fn qwen4_no_cast_moe_bitwise() -> Result<()> {
+    use crate::runtime_flags::{
+        with_qwen4_prefill_fast, with_qwen4_prefill_no_cast, with_qwen4_u8_flags,
+    };
+    let ex = MetalExecutor::new_for_flash_next()?;
+    if !ex.linear_nax_test_pipelines_available() {
+        return Ok(());
+    }
+    let mut weights = with_shared_u8(&ex, weights(&ex)?)?;
+    let rows = 1024;
+    let mut rng = DeterministicF32::new(0x35b8_0016);
+    let input = ex.buffer_from_slice(&fixture_input(&mut rng, rows), "input")?;
+    let mirror = ex.buffer_from_slice(&vec![0_u16; rows * H], "input mirror")?;
+    let mut values = rng.fill(E * H, -0.02, 0.02);
+    for (i, bits) in [0x3f80_8000, 0x3f81_8000, 0xbf80_8000, 0xbf81_8000]
+        .into_iter()
+        .enumerate()
+    {
+        values[i] = f32::from_bits(bits);
+    }
+    let router = Linear::new(Tensor::from_vec(vec![E, H], values)?, None)?;
+    weights.router = ex.resolve_linear_weight_buffers(router.weight(), "test router")?;
+    weights.prepare_router_bf16(&ex, &router)?;
+    let MetalLinearWeightBuffers::Dense {
+        rhs,
+        rhs_bf16: Some(packed),
+        ..
+    } = &weights.router
+    else {
+        return Err(InferError::Metal("missing router mirror".into()));
+    };
+    let expected = ex.buffer_from_slice(&vec![0_u16; E * H], "router reference")?;
+    let cb = ex.queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    ex.encode_f32_to_bf16(guard.encoder(), rhs, &expected, E * H)?;
+    ex.encode_f32_to_bf16(guard.encoder(), &input, &mirror, rows * H)?;
+    guard.end();
+    commit_and_wait(cb)?;
+    assert_eq!(
+        read_u16_buffer(packed, E * H)?,
+        read_u16_buffer(&expected, E * H)?
+    );
+    let run = |direct| -> Result<_> {
+        let out = ex.buffer_from_slice(&vec![f32::NAN; rows * H + 32], "output")?;
+        let cb = ex.queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        let paths = with_qwen4_prefill_no_cast(direct, || {
+            capture_dispatch_paths(|| {
+                ex.encode_moe_shared_rows_coop(
+                    guard.encoder(),
+                    &mut Vec::new(),
+                    &input,
+                    None,
+                    &out,
+                    rows,
+                    H,
+                    &weights,
+                    8,
+                    true,
+                    true,
+                    direct.then_some(&mirror),
+                    None,
+                    None,
+                )
+            })
+        })?;
+        guard.end();
+        commit_and_wait(cb)?;
+        let count = |prefix: &str| paths.iter().filter(|p| p.starts_with(prefix)).count();
+        assert_eq!(
+            count("f32_to_bf16 "),
+            if direct { 0 } else { 3 },
+            "{paths:?}"
+        );
+        assert_eq!(count("swiglu_bf16 "), usize::from(direct));
+        assert_eq!(count("moe_seg_gate_"), 1, "{paths:?}");
+        let bits = read_u32_buffer(&out, rows * H + 32)?;
+        assert!(bits[rows * H..].iter().all(|&b| b == f32::NAN.to_bits()));
+        assert!(bits[..rows * H]
+            .iter()
+            .all(|&b| f32::from_bits(b).is_finite()));
+        Ok(bits)
+    };
+    with_qwen4_prefill_fast(true, || {
+        with_qwen4_u8_flags([true; 5], || {
+            with_qwen4_moe_seg(true, || {
+                with_fast_matmuls(true, || -> Result<()> {
+                    let reference = run(false)?;
+                    let direct = run(true)?;
+                    for (i, (a, b)) in reference.iter().zip(&direct).enumerate() {
+                        assert_eq!(a, b, "MoE output word {i}");
+                    }
+                    Ok(())
+                })
+            })
+        })
+    })
+}
+
+#[test]
 #[ignore = "synthetic Metal: Qwen4 u4 segmented MoE requires MPP"]
 fn qwen4_moe_seg_matches_grouped() -> TestResult {
     let grouped = moe_coop_tiled_trace_for_test();

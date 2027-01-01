@@ -110,6 +110,9 @@ jobs:
             decode_resident::flash_next::tests::hc_decode::hc_boundary_intermediates_bitwise
             decode_resident::flash_next::tests::hc_down::hc_down_tile_bitwise
             decode_resident::flash_next::tests::hc_down::up_mix::hc_up_mix_masked_bitwise
+            decode_resident::flash_next::tests::hc_down::up_mix::hc_no_cast_bitwise
+            metal_backend::tests::no_cast::dn_rms_gate_bf16_bitwise
+            metal_backend::tests::no_cast::prepared_projections_bitwise
             decode_resident::flash_next::tests::decode_defaults::qwen4_decode_defaults_fallback_synthetic
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_ar_synthetic
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_hybrid_synthetic
@@ -215,6 +218,7 @@ jobs:
             decode_resident::flash_next::tests::draft_head::native_u6_subset_matches_masked_logits
             decode_resident::flash_next::tests::hc_decode::hc_boundary_verify_rows_bitwise
             decode_resident::flash_next::tests::hc_down::up_mix::hc_up_mix_site_bitwise
+            decode_resident::flash_next::tests::hc_down::up_mix::hc_silu_bf16_bitwise
             decode_resident::flash_next::tests::qwen4_gpu_sections_identity_synthetic
             decode_resident::flash_next::tests::qwen4_gpu_sections_dispatch_mtp_identity_synthetic
             decode_resident::flash_next::tests::qsa_indexed_ar::qwen4_qsa_indexed_ar_bitwise
@@ -257,6 +261,8 @@ jobs:
             metal_backend::tests::rows_exact_norms_and_prologue
             metal_backend::tests::rows_exact_linear_stages
             metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
+            metal_backend::tests::no_cast::swiglu_bf16_bitwise
+            metal_backend::tests::moe_segments::qwen4_no_cast_moe_bitwise
             metal_backend::tests::dn_prefill::dn_ba_nax_matches_cpu
             metal_backend::tests::moe_decode_fast::g0_moe_decode_topk_par_bitwise
             metal_backend::tests::moe_decode_fast::folded::moe_decode_verify_bitwise

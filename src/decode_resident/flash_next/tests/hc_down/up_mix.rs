@@ -62,7 +62,9 @@ fn fixture(
             with_qwen4_u8_flags([true; 5], || {
                 let executor = MetalExecutor::new()?;
                 let mut kernels = FlashNextKernels::new(executor.device())?;
-                kernels.prepare_fast_prefill(executor.device())?;
+                crate::runtime_flags::with_qwen4_prefill_no_cast(true, || {
+                    kernels.prepare_fast_prefill(executor.device())
+                })?;
                 let mut rng = DeterministicF32::new(0x4843_5504);
                 let source = LinearWeight::AffineQuantized(affine_quantized(
                     &mut rng,
@@ -185,6 +187,148 @@ fn hc_up_mix_site_bitwise() -> Result<()> {
                 );
                 Ok(())
             })?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "synthetic Metal HC SiLU at both down reduction widths"]
+fn hc_silu_bf16_bitwise() -> Result<()> {
+    use crate::decode_resident::flash_next::set_value;
+    use crate::metal_backend::post_dispatch_barrier;
+    use metal::MTLSize;
+    let ex = MetalExecutor::new()?;
+    let mut kernels = FlashNextKernels::new(ex.device())?;
+    with_qwen4_prefill_fast(true, || {
+        crate::runtime_flags::with_qwen4_prefill_no_cast(true, || {
+            kernels.prepare_fast_prefill(ex.device())
+        })
+    })?;
+    let direct = kernels
+        .fast_prefill()?
+        .hc_silu_scale_rows_bf16
+        .as_ref()
+        .expect("invariant: no-cast pipeline requested");
+    let mut rng = DeterministicF32::new(0x4843_5100);
+    for (rows, n, chunks) in [(31, 255, DOWN_CHUNKS), (65, 256, 1), (32, 257, DOWN_CHUNKS)] {
+        let len = rows * n;
+        let partial = buffer(&ex, &rng.fill(len * chunks, -12.0, 12.0));
+        let f32 = zeros(&ex, len);
+        let reference = bf16_buffer(&ex, len);
+        let actual = bf16_buffer(&ex, len + 32);
+        let queue = ex.device().new_command_queue();
+        let cb = queue.new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        for (pso, output) in [(&kernels.hc_silu_scale_rows, &f32), (direct, &actual)] {
+            enc.set_compute_pipeline_state(pso);
+            enc.set_buffer(0, Some(&partial), 0);
+            enc.set_buffer(1, Some(output), 0);
+            set_value(enc, 2, &(n as u32));
+            set_value(enc, 3, &(DIMS.hc as f32));
+            set_value(enc, 4, &(chunks as u32));
+            enc.dispatch_thread_groups(
+                MTLSize::new(n.div_ceil(256) as u64, rows as u64, 1),
+                MTLSize::new(256, 1, 1),
+            );
+            post_dispatch_barrier(enc);
+        }
+        ex.encode_f32_to_bf16(enc, &f32, &reference, len)?;
+        enc.end_encoding();
+        commit_and_wait(cb)?;
+        let got = read_u16_buffer(&actual, len + 32)?;
+        assert_eq!(&got[..len], read_u16_buffer(&reference, len)?);
+        assert!(got[len..].iter().all(|&x| x == BF16_GUARD));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "synthetic Metal HC low and branch mirrors against both native casts"]
+fn hc_no_cast_bitwise() -> Result<()> {
+    use crate::runtime_flags::with_qwen4_prefill_no_cast;
+    fixture(|ex, kernels, weights| {
+        let mut rng = DeterministicF32::new(0x4843_0016);
+        for rows in [31, 32, 65, 127] {
+            let count = rows * DIMS.hidden;
+            let low = rows * DIMS.lowrank;
+            let h = buffer(ex, &rng.fill(rows * DIMS.width(), -2.0, 2.0));
+            let original = scratch(ex, rows, true);
+            let work = scratch(ex, rows, true);
+            let (reference, inject) = with_qwen4_prefill_no_cast(false, || {
+                site(ex, kernels, weights, &original, &h, rows, true)
+            })?;
+            let x = buffer(ex, &vec![f32::NAN; count + 32]);
+            let expected_x = bf16_buffer(ex, count);
+            let expected_low = bf16_buffer(ex, low);
+            let queue = ex.device().new_command_queue();
+            let cb = queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            let direct = rows >= HcUpMix::MIN_ROWS && weights.up_mix.is_some();
+            let paths = capture_dispatch_paths(|| {
+                with_qwen4_prefill_no_cast(true, || {
+                    with_qwen4_hc_flags([true], || {
+                        let branch = encode_hc_mix_rows_contig_fast(
+                            kernels,
+                            ex,
+                            enc,
+                            weights,
+                            &work,
+                            DIMS,
+                            rows,
+                            &h,
+                            &x,
+                            false,
+                            None,
+                            #[cfg(feature = "devtools")]
+                            None,
+                        )?;
+                        assert_eq!(branch.is_some(), direct);
+                        Ok(())
+                    })
+                })
+            })?;
+            if direct {
+                assert!(
+                    !paths.iter().any(|p| p.starts_with("f32_to_bf16 ")),
+                    "{paths:?}"
+                );
+                ex.encode_f32_to_bf16(enc, &original.low, &expected_low, low)?;
+                ex.encode_f32_to_bf16(enc, &x, &expected_x, count)?;
+            }
+            enc.end_encoding();
+            commit_and_wait(cb)?;
+            let got = read_f32_buffer(&x, count + 32)?;
+            assert_bits(&got[..count], &reference, "HC f32 mixed");
+            assert!(got[count..].iter().all(|v| v.is_nan()));
+            assert_bits(
+                &read_f32_buffer(&work.inject, inject.len())?,
+                &inject,
+                "HC inject",
+            );
+            if direct {
+                assert_eq!(
+                    read_u16_buffer(&work.low, low)?,
+                    read_u16_buffer(&expected_low, low)?
+                );
+                let mirror = work.normed_bf16.as_ref().expect("invariant: test mirror");
+                assert_eq!(
+                    read_u16_buffer(mirror, count)?,
+                    read_u16_buffer(&expected_x, count)?
+                );
+                // Beyond the compact branch, the old norm must remain intact.
+                let full = rows * DIMS.width() + 32;
+                assert_eq!(
+                    &read_u16_buffer(mirror, full)?[count..],
+                    &read_u16_buffer(
+                        original
+                            .normed_bf16
+                            .as_ref()
+                            .expect("invariant: reference mirror"),
+                        full
+                    )?[count..]
+                );
+            }
         }
         Ok(())
     })
