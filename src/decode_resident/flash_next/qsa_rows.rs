@@ -6,7 +6,8 @@
 //! kernels (same arithmetic, pointers offset by the row): q/gate split,
 //! norm + RoPE, K/V append, pooling of the blocks completed inside the chunk,
 //! index queries, block scores and top-k. Sparse d128 prefill tiles four
-//! queries by four blocks. `SARAGOSSA_QWEN4_QSA_BATCH=0` restores row scores.
+//! queries by four blocks, or eight with `SARAGOSSA_QWEN4_QSA_SCORE_TILE=4x8`.
+//! `SARAGOSSA_QWEN4_QSA_BATCH=0` restores row scores for either tile.
 //! Dense rows keep every complete block and use the Steel f32 prefill
 //! kernel by default (not bit-exact).
 //! `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it and restores the row
@@ -33,6 +34,7 @@ use super::session::is_row_prefill;
 use super::set_value;
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{post_dispatch_barrier, MetalExecutor, PrefillAttentionSpec};
+use crate::runtime_flags::QsaScoreTile;
 use crate::{InferError, Result};
 
 mod mirror;
@@ -269,7 +271,7 @@ impl IndexRows {
         !is_verify && self.rows > 1 && self.idx.head_dim == 128
     }
 
-    pub(super) fn score_grid(&self, batched: bool) -> Result<(usize, usize)> {
+    pub(super) fn score_grid(&self, tile: Option<QsaScoreTile>) -> Result<(usize, usize)> {
         let max_complete = (self.first_visible + self.rows - 1) / self.idx.compress;
         if max_complete > self.stride {
             return Err(InferError::Dimension(format!(
@@ -277,10 +279,13 @@ impl IndexRows {
                 self.stride
             )));
         }
-        // Eight SIMD groups per threadgroup. Each covers a square of
-        // four rows by four blocks in qsa_scores.metal, or one score.
-        let tile = if batched { 4 } else { 1 };
-        Ok((max_complete.div_ceil(8 * tile), self.rows.div_ceil(tile)))
+        // Eight SIMD groups advance along the block axis only.
+        let (rows, blocks) = match tile {
+            None => (1, 1),
+            Some(QsaScoreTile::Simd4x4) => (4, 4),
+            Some(QsaScoreTile::Simd4x8) => (4, 8),
+        };
+        Ok((max_complete.div_ceil(8 * blocks), self.rows.div_ceil(rows)))
     }
 
     pub(super) fn encode_scores(
@@ -295,9 +300,9 @@ impl IndexRows {
             .index_scores_batch
             .as_ref()
             .filter(|_| self.supports_batch(is_verify));
-        let (x, y) = self.score_grid(batch.is_some())?;
-        if let Some(batch) = batch {
-            encoder.bind_pipeline(batch)?;
+        let (x, y) = self.score_grid(batch.map(|(tile, _)| *tile))?;
+        if let Some((_, pipeline)) = batch {
+            encoder.bind_pipeline(pipeline)?;
             set_value(&encoder, 4, &[self.stride as u32, self.rows as u32]);
         } else {
             encoder.bind_pipeline(&kernels.index_scores_rows)?;

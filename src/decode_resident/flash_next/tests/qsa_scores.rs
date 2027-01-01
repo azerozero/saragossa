@@ -6,7 +6,7 @@ use crate::metal_backend::{
     install_dispatch_barrier_scope, post_dispatch_barrier, read_u32_buffer, EncoderEndGuard,
 };
 use crate::qwen4_exp::attention::{select_for_query, QsaDims};
-use crate::runtime_flags::with_qwen4_qsa_batch;
+use crate::runtime_flags::{with_qwen4_qsa_score_tile, QsaScoreTile};
 use metal::{ComputeCommandEncoderRef, MTLSize};
 
 const IDX: IndexerDims = IndexerDims {
@@ -27,6 +27,8 @@ enum Scorer {
 /// CPU only. Exercise the real dispatch dimensions without a device.
 #[test]
 fn qsa_score_grid_cpu() -> Result<()> {
+    let standard = Some(QsaScoreTile::Simd4x4);
+    let wide = Some(QsaScoreTile::Simd4x8);
     let mut index = IndexRows {
         idx: IDX,
         first_visible: 2052,
@@ -35,18 +37,22 @@ fn qsa_score_grid_cpu() -> Result<()> {
     };
     assert!(index.supports_batch(false));
     assert!(!index.supports_batch(true));
-    assert_eq!(index.score_grid(false)?, (128, 2045));
-    assert_eq!(index.score_grid(true)?, (32, 512));
+    assert_eq!(index.score_grid(None)?, (128, 2045));
+    assert_eq!(index.score_grid(standard)?, (32, 512));
+    assert_eq!(index.score_grid(wide)?, (16, 512));
     index.stride -= 1;
-    assert!(index.score_grid(true).is_err());
+    assert!(index.score_grid(standard).is_err());
+    assert!(index.score_grid(wide).is_err());
     index.rows = 2;
-    assert_eq!(index.score_grid(true)?, (17, 1));
+    assert_eq!(index.score_grid(standard)?, (17, 1));
+    assert_eq!(index.score_grid(wide)?, (9, 1));
     index.rows = 1;
     assert!(!index.supports_batch(false));
     index.rows = 2048;
     index.first_visible = 30721;
     index.stride = 8192;
-    assert_eq!(index.score_grid(true)?, (256, 512));
+    assert_eq!(index.score_grid(standard)?, (256, 512));
+    assert_eq!(index.score_grid(wide)?, (128, 512));
     index.idx.head_dim = 256;
     assert!(!index.supports_batch(false));
     Ok(())
@@ -89,7 +95,9 @@ fn per_row(
 #[ignore = "Metal score and selection identity; run under gpulock"]
 fn qwen4_qsa_batch_selection_bitwise() -> Result<()> {
     let executor = MetalExecutor::new()?;
-    let kernels = with_qwen4_qsa_batch(true, || FlashNextKernels::new(executor.device()))?;
+    let kernels = with_qwen4_qsa_score_tile(QsaScoreTile::Simd4x4, || {
+        FlashNextKernels::new(executor.device())
+    })?;
     assert!(kernels.index_scores_batch.is_some());
     let queue = executor.device().new_command_queue();
     let _barriers = install_dispatch_barrier_scope();

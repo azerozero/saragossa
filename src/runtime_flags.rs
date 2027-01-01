@@ -910,20 +910,61 @@ pub(crate) fn with_qwen4_qsa_indexed_ar<R>(enabled: bool, run: impl FnOnce() -> 
     with_test_override(&QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE, enabled, run)
 }
 
-/// Tile sparse Flash-Next prefill scores by default. Set to 0 for row scores.
-#[cfg(gpu_metal)]
-pub(crate) fn qwen4_qsa_batch_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = QWEN4_QSA_BATCH_TEST_OVERRIDE.with(Cell::get) {
-        return enabled;
+/// Queries by pooled blocks per SIMD group in sparse d128 prefill.
+#[cfg(any(test, gpu_metal))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QsaScoreTile {
+    Simd4x4,
+    Simd4x8,
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qsa_score_tile_value(batched: bool, value: Option<&str>) -> Option<QsaScoreTile> {
+    if !batched {
+        None
+    } else if value.is_some_and(|s| s.trim().eq_ignore_ascii_case("4x8")) {
+        Some(QsaScoreTile::Simd4x8)
+    } else {
+        Some(QsaScoreTile::Simd4x4)
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_BATCH", true))
+}
+
+/// The batch kill switch takes precedence over the experimental tile.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_score_tile() -> Option<QsaScoreTile> {
+    #[cfg(test)]
+    if let Some(tile) = QWEN4_QSA_TILE_TEST_OVERRIDE.with(Cell::get) {
+        return Some(tile);
+    }
+    static TILE: OnceLock<Option<QsaScoreTile>> = OnceLock::new();
+    *TILE.get_or_init(|| {
+        qsa_score_tile_value(
+            env_flag("SARAGOSSA_QWEN4_QSA_BATCH", true),
+            env_var("SARAGOSSA_QWEN4_QSA_SCORE_TILE").as_deref(),
+        )
+    })
+}
+
+#[test]
+fn qsa_score_tile_4x8_requires_opt_in_and_batching() {
+    for value in [None, Some(""), Some("1"), Some("4x4"), Some("8x4")] {
+        assert_eq!(
+            qsa_score_tile_value(true, value),
+            Some(QsaScoreTile::Simd4x4)
+        );
+    }
+    for value in ["4x8", " 4X8 "] {
+        assert_eq!(
+            qsa_score_tile_value(true, Some(value)),
+            Some(QsaScoreTile::Simd4x8)
+        );
+        assert_eq!(qsa_score_tile_value(false, Some(value)), None);
+    }
 }
 
 #[cfg(all(test, gpu_metal))]
-pub(crate) fn with_qwen4_qsa_batch<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
-    with_test_override(&QWEN4_QSA_BATCH_TEST_OVERRIDE, enabled, run)
+pub(crate) fn with_qwen4_qsa_score_tile<R>(tile: QsaScoreTile, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_QSA_TILE_TEST_OVERRIDE, tile, run)
 }
 
 /// Use BF16 tensor attention for eligible sparse FAST prefill by default.
@@ -2525,7 +2566,7 @@ thread_local! {
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
-    static QWEN4_QSA_BATCH_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_QSA_TILE_TEST_OVERRIDE: Cell<Option<QsaScoreTile>> = const { Cell::new(None) };
     static QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_ONEPASS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_BF16_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

@@ -26,6 +26,9 @@ pub(super) fn snapshot(
     if !executor.native_nax && args[flags::DN_U8_GEMM]["value"] != "off" {
         args[flags::DN_U8_GEMM] = json!({"value":"off","source":"no native NAX"});
     }
+    if kernels.index_scores_batch.is_none() && args["SARAGOSSA_QWEN4_QSA_BATCH"]["value"] == true {
+        args["SARAGOSSA_QWEN4_QSA_SCORE_TILE"] = json!({"value":"off","source":"declined build"});
+    }
     args["model_sha256"] = json!(ckpt.trace_config_digest);
     args["model_layers"] = json!(ckpt.config.layer_kinds.len());
     args["model_mtp_layers"] = json!(ckpt.config.mtp_layers);
@@ -91,7 +94,16 @@ fn settings(skinny: bool, moe_available: bool) -> Value {
     setting!("QWEN4_QSA_BF16_KV", flags::qwen4_qsa_bf16_kv_enabled());
     setting!("QWEN4_QSA_INDEXED_AR", flags::qwen4_qsa_indexed_ar());
     setting!("QWEN4_QSA_STAGE", flags::qwen4_qsa_stage_enabled());
-    setting!("QWEN4_QSA_BATCH", flags::qwen4_qsa_batch_enabled());
+    let score_tile = flags::qwen4_qsa_score_tile();
+    setting!("QWEN4_QSA_BATCH", score_tile.is_some());
+    setting!(
+        "QWEN4_QSA_SCORE_TILE",
+        match score_tile {
+            Some(flags::QsaScoreTile::Simd4x4) => "4x4",
+            Some(flags::QsaScoreTile::Simd4x8) => "4x8",
+            None => "off",
+        }
+    );
     setting!("QWEN4_OPS_LINEAR", ops.linear);
     setting!("QWEN4_OPS_SCAN", ops.scan);
     setting!("QWEN4_DEC_TOPK_PAR", flags::qwen4_dec_topk_par());
@@ -416,6 +428,7 @@ mod tests {
             );
             command
                 .env("SARAGOSSA_QWEN4_PREFILL_FAST", "1")
+                .env("SARAGOSSA_QWEN4_QSA_SCORE_TILE", "4x8")
                 .env("SARAGOSSA_QWEN4_OPS_SCAN", "0")
                 .env("SARAGOSSA_OPS_SCAN", "1")
                 .env("SARAGOSSA_QWEN4_MOE_DECODE", "1")
@@ -464,6 +477,10 @@ mod tests {
         assert_eq!(
             args[flags::DN_U8_GEMM],
             json!({"value":"2x2","source":"default"})
+        );
+        assert_eq!(
+            args["SARAGOSSA_QWEN4_QSA_SCORE_TILE"],
+            json!({"value":"4x8","source":"env"})
         );
         assert_eq!(
             args["SARAGOSSA_QWEN4_QSA_ONEPASS"],

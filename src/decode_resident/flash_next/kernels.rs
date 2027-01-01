@@ -8,6 +8,7 @@ use metal::{ComputePipelineState, Device};
 
 use super::super::kernels::compile_kernels;
 use super::prefill_kernels::FastPrefillKernels;
+use crate::runtime_flags::QsaScoreTile;
 use crate::Result;
 
 const SOURCE: &str = concat!(
@@ -1178,8 +1179,8 @@ pub(crate) struct FlashNextKernels {
     pub(super) norm_rope_rows: ComputePipelineState,
     pub(super) index_pool_rows: ComputePipelineState,
     pub(super) index_scores_rows: ComputePipelineState,
-    /// Absent on opt-out or when the device cannot run the 4x4 tile.
-    pub(super) index_scores_batch: Option<ComputePipelineState>,
+    /// Keep the grid geometry paired with the compiled specialization.
+    pub(super) index_scores_batch: Option<(QsaScoreTile, ComputePipelineState)>,
     pub(super) index_topk_rows: ComputePipelineState,
     pub(super) attention_indexed: ComputePipelineState,
     /// Absent when staging is disabled; the reference pipeline stays available.
@@ -1333,20 +1334,20 @@ impl FlashNextKernels {
             norm_rope_rows: next()?,
             index_pool_rows: next()?,
             index_scores_rows: next()?,
-            index_scores_batch: if crate::runtime_flags::qwen4_qsa_batch_enabled() {
-                let pipeline = compile_kernels(
-                    device,
-                    include_str!("qsa_scores.metal"),
-                    &["flash_next_index_scores_batch_d128_f32"],
-                    false,
-                )?
-                .pop()
-                .ok_or_else(|| {
-                    crate::InferError::Metal("pipeline index_scores_batch absent".into())
-                })?;
+            index_scores_batch: if let Some(tile) = crate::runtime_flags::qwen4_qsa_score_tile() {
+                let name = match tile {
+                    QsaScoreTile::Simd4x4 => "flash_next_index_scores_batch_d128_f32",
+                    QsaScoreTile::Simd4x8 => "flash_next_index_scores_batch_d128_4x8_f32",
+                };
+                let pipeline =
+                    compile_kernels(device, include_str!("qsa_scores.metal"), &[name], false)?
+                        .pop()
+                        .ok_or_else(|| {
+                            crate::InferError::Metal(format!("pipeline {name} absent"))
+                        })?;
                 (pipeline.thread_execution_width() == 32
                     && pipeline.max_total_threads_per_threadgroup() >= 256)
-                    .then_some(pipeline)
+                    .then_some((tile, pipeline))
             } else {
                 None
             },
