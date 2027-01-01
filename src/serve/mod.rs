@@ -39,13 +39,13 @@
 //! - `SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES` (256 MiB): body bytes read or
 //!   queued.
 //!
-//! Without a profile, SIGHUP drains connections and exits unless the
-//! launcher ignored it. With a profile, even under `nohup`, SIGHUP
-//! re-reads the profile (`--profile`/`--config`, `--set` included) and
-//! applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
+//! SIGHUP re-reads the profile (`--profile`/`--config`, `--set` included)
+//! and the `--models-file` registry, even under `nohup`. Without either
+//! source it drains connections and exits unless the launcher ignored it.
+//! A reload applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
 //! `serve.max_tok_s`, `serve.gpu_share`, `serve.idle_unload_secs` and the
-//! `[[models]]` list; any other change or an unreadable model path is rejected
-//! as a whole (see `reload`). `--auto-yield` (opt-in, macOS) lowers `gpu_share`
+//! `[[models]]` list. Any other change or an unreadable model path blocks
+//! the whole reload (see `reload`). `--auto-yield` (opt-in, macOS) lowers `gpu_share`
 //! while the user is working on the Mac (see `auto_yield`). `--background-model
 //! ID` (opt-in) throttles that model's requests during real-time work (see
 //! `priority`).
@@ -65,6 +65,12 @@ macro_rules! serve_log {
     };
 }
 
+#[cfg(feature = "serve")]
+mod admin;
+#[cfg(all(feature = "serve", any(target_vendor = "apple", target_os = "linux")))]
+pub(crate) mod admin_peer;
+#[cfg(feature = "serve")]
+pub(crate) mod admin_protocol;
 #[cfg(feature = "serve")]
 mod anthropic;
 #[cfg(feature = "serve")]
@@ -194,7 +200,9 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     #[cfg(unix)]
     relay::configure(&mut raw_args, &profile.serve).map_err(boxed_error)?;
     let mut args = ServeArgs::parse_with(&profile, raw_args.clone()).map_err(boxed_error)?;
-    reload::watch(config_path, sets, raw_args, profile);
+    let admin_profile = (args.admin || args.admin_socket.is_some())
+        .then(|| admin::profile_name(config_path.as_deref()));
+    reload::watch(config_path, args.models_file, sets, raw_args, profile);
     let shared = shared::EngineShared {
         responses: std::sync::Arc::new(responses::store::ResponseStore::new(
             args.responses_store_mib << 20,
@@ -267,9 +275,17 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             .as_deref()
             .ok_or_else(|| error::ServeError::args("TCP requires a bearer token"))
             .map_err(boxed_error)?;
-        http::serve_tcp(&addr, api_key, &mut state, args.read_timeout).map_err(boxed_error)
+        http::serve_tcp(
+            &addr,
+            api_key,
+            &mut state,
+            args.read_timeout,
+            args.admin_socket.as_deref().zip(admin_profile),
+        )
+        .map_err(boxed_error)
     } else {
-        http::serve_unix(&args.socket, &mut state, args.read_timeout).map_err(boxed_error)
+        http::serve_unix(&args.socket, &mut state, args.read_timeout, admin_profile)
+            .map_err(boxed_error)
     }
 }
 

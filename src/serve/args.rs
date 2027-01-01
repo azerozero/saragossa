@@ -27,6 +27,12 @@ pub(super) struct ServeArgs {
     pub(super) port: Option<u16>,
     /// Socket Unix locale.
     pub(super) socket: PathBuf,
+    /// Opt in to same-user control on the Unix listener.
+    pub(super) admin: bool,
+    /// Dedicated control socket when the inference listener uses TCP.
+    pub(super) admin_socket: Option<PathBuf>,
+    /// Re-read the complete registry from a separate TOML on SIGHUP.
+    pub(super) models_file: bool,
     /// Optional bearer token for the TCP transport.
     pub(super) api_key: Option<String>,
     /// Registry of the exposed models.
@@ -149,6 +155,9 @@ impl ServeArgs {
         let mut host = DEFAULT_HOST.to_string();
         let mut port = None;
         let mut socket = PathBuf::from(DEFAULT_SOCKET);
+        let mut admin = false;
+        let mut admin_socket = None;
+        let mut models_file = None;
         let mut api_key =
             saragossa::runtime_flags::env_var_exact(API_KEY_ENV).filter(|value| !value.is_empty());
         let mut models = Vec::new();
@@ -243,6 +252,12 @@ impl ServeArgs {
                     )
                 }
                 "--socket" => socket = next_value(&mut iter, "--socket")?.into(),
+                "--admin" => admin = true,
+                #[cfg(unix)]
+                "--admin-socket" => {
+                    admin_socket = Some(PathBuf::from(next_value(&mut iter, "--admin-socket")?))
+                }
+                "--models-file" => models_file = Some(next_value(&mut iter, "--models-file")?),
                 "--api-key" | "--bearer-token" => {
                     api_key = Some(next_value(&mut iter, "--api-key")?)
                 }
@@ -429,6 +444,19 @@ impl ServeArgs {
                 .and_then(|v| usize::try_from(v).ok())
                 .unwrap_or(1),
         };
+        if let Some(path) = &models_file {
+            if !models.is_empty() || !profile.models.is_empty() {
+                return Err(ServeError::args(
+                    "--models-file must be the only source of models",
+                ));
+            }
+            models = read_models(path)?;
+        }
+        if admin_socket.is_some() && port.is_none() {
+            return Err(ServeError::args(
+                "--admin-socket requires --port, use --admin with --socket",
+            ));
+        }
         // The CLI wins: a TOML entry with the same id is ignored.
         for entry in &profile.models {
             if !models.iter().any(|model| model.id == entry.id) {
@@ -449,6 +477,11 @@ impl ServeArgs {
                 "--prefix-cache-ssd-share requires --prefix-cache-ssd-dir or serve.prefix_ssd=true",
             ));
         }
+        if admin && port.is_some() {
+            return Err(ServeError::args(
+                "--admin requires a Unix socket and cannot use --port",
+            ));
+        }
         validate_tcp_args(&host, port, api_key.as_deref())?;
         let prefix_ssd_namespace = namespace
             .as_deref()
@@ -458,6 +491,9 @@ impl ServeArgs {
             host,
             port,
             socket,
+            admin,
+            admin_socket,
+            models_file: models_file.is_some(),
             api_key,
             models,
             stt_model,
@@ -633,12 +669,16 @@ pub(super) fn help_text() -> String {
         }
     }
     format!(
-        "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
+        "Usage: saragossa serve [--socket PATH] [--admin] [--port {DEFAULT_PORT} [--admin-socket PATH]] [--models-file TOML] [--host IP] \\
          [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|ID=ORG/REPO|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
          {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile NAME|FILE] [--set section.key=value]...\n\
-         Profiles: exact, fast, low-mem, throughput or a TOML file (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI > --set > env > TOML > preset > default. With a profile, SIGHUP works even under nohup. It reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. Without a profile, SIGHUP drains connections for at most serve.drain_timeout_secs and exits unless the launcher ignored SIGHUP. See `saragossa config print`.\n\
+         Profiles: exact, fast, low-mem, throughput or a TOML file (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI > --set > env > TOML > preset > default. See `saragossa config print`.\n\
+         Use --models-file TOML as the sole source of [[models]] entries (id, path). It works with or without a profile.\n\
+         On Unix, SIGHUP reloads the profile, --models-file or both. The server keeps serving, even under nohup. Only serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the model list can change.\n\
+         With neither a profile nor --models-file, SIGHUP drains connections for at most serve.drain_timeout_secs and exits unless the launcher ignored SIGHUP. --set alone does not enable reloads.\n\
          Speculation: --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*; DFlash requires a loadable drafter). Qwen4 DFlash requires --draft-model PATH and temperature 0.\n\
+         Same-user GET /admin/status, POST /admin/gpu_share and GET /metrics require --admin on Unix or a separate Unix --admin-socket PATH with TCP.\n\
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
          Qwen4: --qwen4-prefix-cache [--qwen4-prefix-cache-bytes N] reuses 2048-row chunks within a named session.\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
@@ -735,6 +775,32 @@ fn validate_tcp_args(host: &str, port: Option<u16>, api_key: Option<&str>) -> Se
         )));
     }
     Ok(())
+}
+
+/// Read only the registry. In particular this file cannot change the active preset.
+fn read_models(path: &str) -> ServeResult<Vec<ServeModelConfig>> {
+    #[derive(serde::Deserialize)]
+    struct Registry {
+        models: Vec<ModelEntry>,
+    }
+    let text =
+        std::fs::read_to_string(path).map_err(|e| ServeError::io("reading --models-file", e))?;
+    let registry: Registry = toml::from_str(&text)
+        .map_err(|e| ServeError::args(format!("--models-file: {}", e.message())))?;
+    let mut models = Vec::new();
+    for entry in &registry.models {
+        let model = config_from_entry(entry)?;
+        if models.iter().any(|m: &ServeModelConfig| m.id == model.id) {
+            return Err(ServeError::args("duplicate id in --models-file"));
+        }
+        models.push(model);
+    }
+    if models.is_empty() {
+        return Err(ServeError::args(
+            "--models-file requires at least one model",
+        ));
+    }
+    Ok(models)
 }
 
 pub(super) fn parse_model_registration(value: &str) -> ServeResult<ServeModelConfig> {
@@ -1312,6 +1378,14 @@ mod tests {
         assert_eq!(model.path, temp.path());
         assert_eq!(model.hf_repo, None);
         Ok(())
+    }
+
+    #[test]
+    fn admin_is_opt_in_and_incompatible_with_tcp() {
+        assert!(!ServeArgs::parse([]).expect("invariant: default args").admin);
+        let args = ["--admin", "--port", "8090", "--api-key", "test"];
+        let error = ServeArgs::parse(args.map(String::from)).expect_err("no admin on TCP");
+        assert!(error.to_string().contains("--admin requires a Unix socket"));
     }
 
     #[test]

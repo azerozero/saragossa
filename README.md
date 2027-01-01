@@ -112,6 +112,8 @@ to catch loading errors at startup.
 
 - **Chat and generate structured text.** Use the [HTTP API](docs/serve.md),
   [JSON schemas](docs/serve-json-schema.md) or [persistent prefix cache](docs/serve-prefix-ssd.md).
+- **Manage a local server on macOS.** Use the [menu bar and local metrics](docs/menubar.md)
+  or [MCP over stdio](docs/mcp.md).
 - **Transcribe recordings.** Use [Whisper](docs/stt-streaming.md),
   [remove noise](docs/voice-isolation.md) or [label speakers](docs/diarization.md).
 - **Synthesize speech.** [Qwen3-TTS](docs/tts-generation.md) produces WAV

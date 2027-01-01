@@ -37,7 +37,7 @@ use super::error::{ServeError, ServeResult};
 use super::mtp;
 use super::protocol::{ChatCompletionRequest, LogprobEntry, ResponseFormatMode, Usage};
 use super::shared::EngineShared;
-use super::status::{ModelLoad, ModelMetrics, Status};
+use super::status::{ModelLoad, ModelMetrics, Observation, Status};
 use super::streaming::{
     CompletionSink, CompletionStreamEvent, StreamTerminalError, StreamingCompletionStart,
     StreamingTextDetokenizer, TextStop,
@@ -471,12 +471,22 @@ impl ServeState {
         );
     }
 
+    fn begin_request(&self, id: &str) -> Option<super::dispatch::Reservation> {
+        self.models
+            .iter()
+            .find(|m| m.id == id)?
+            .status
+            .metrics
+            .begin(1)
+    }
+
     // Eviction needs the whole pool back, including the just-used model's caches.
     fn finish_generation(
         &mut self,
         index: usize,
         result: ServeResult<ServedCompletion>,
     ) -> ServeResult<ServedCompletion> {
+        self.publish_cache(index);
         if let Err(error) = self.enforce_memory_budget(0, Some(index)) {
             if result.is_ok() {
                 return Err(error);
@@ -494,6 +504,7 @@ impl ServeState {
     ) -> ServeResult<ServedCompletion> {
         let max_tokens_cap = self.max_tokens_cap();
         let max_tokens = request.validate(max_tokens_cap)?;
+        let _active = self.begin_request(&request.model);
         if self.validate_qwen4(&request)? {
             return self.complete_qwen4(&request, max_tokens, session_key, &mut |_| Ok(()));
         }
@@ -528,6 +539,7 @@ impl ServeState {
     ) -> ServeResult<ServedCompletion> {
         let max_tokens_cap = self.max_tokens_cap();
         let max_tokens = request.validate(max_tokens_cap)?;
+        let _active = self.begin_request(&request.model);
         if self.validate_qwen4(&request)? {
             return self.complete_qwen4(&request, max_tokens, session_key, &mut on_event);
         }
@@ -662,6 +674,7 @@ impl ServeState {
                 .map(|(_, sink)| sink)
                 .collect();
             let (outcomes, steps) = loaded.complete_lightbatch(&streams, &mut chunk_sinks);
+            self.publish_cache(index);
             multi_steps += steps;
             for (slot, outcome) in slots.into_iter().zip(outcomes) {
                 results[slot] = Some(outcome);
@@ -753,8 +766,12 @@ impl ServeState {
                 saragossa::InferError::MemoryGuard(error) => ServeError::memory(error.to_string()),
                 other => ServeError::from(other),
             })?;
+            let kv = chat.kv_bytes();
+            // The Olala admission estimate already includes the KV ring.
+            self.models[index]
+                .status
+                .publish(additional.saturating_sub(kv), kv);
             self.models[index].olala = Some(Box::new(chat));
-            self.models[index].status.set_loaded(true);
             serve_log!(
                 "saragossa serve loaded model={} family=olala in_ms={}",
                 self.models[index].id,
@@ -847,10 +864,22 @@ impl ServeState {
         if !start_sent {
             on_event(CompletionStreamEvent::Start(&start(&model)))?;
         }
-        self.models[index]
-            .status
-            .metrics
-            .record(prompt_tokens, out.tokens.len(), Some("ar"), None);
+        let timings = GenerationTimings {
+            prefill: out.prefill,
+            decode: out.decode,
+            decode_tokens: out.tokens.len(),
+        };
+        self.models[index].status.metrics.record(
+            prompt_tokens,
+            out.tokens.len(),
+            Some("ar"),
+            None,
+            Observation {
+                timings,
+                reused: 0,
+                first_token: Some(out.prefill),
+            },
+        );
         Ok(ServedCompletion {
             model,
             finish_reason: if out.stopped { "stop" } else { "length" },
@@ -858,11 +887,7 @@ impl ServeState {
             usage: Usage::new(prompt_tokens, out.tokens.len()),
             prompt_tokens,
             reused_prefix_tokens: 0,
-            timings: GenerationTimings {
-                prefill: out.prefill,
-                decode: out.decode,
-                decode_tokens: out.tokens.len(),
-            },
+            timings,
             total: started.elapsed(),
             logprobs: None,
             content: out.text,
@@ -994,6 +1019,22 @@ impl ServeState {
         Ok(())
     }
 
+    fn publish_cache(&mut self, index: usize) {
+        // Avoid walking retained prompt state when no admin listener exists.
+        if self.args.admin || self.args.admin_socket.is_some() {
+            let slot = &mut self.models[index];
+            #[cfg(gpu_metal)]
+            if let Some(qwen4::Session::Metal(loaded)) = &slot.qwen4 {
+                slot.status.set_kv(loaded.kv_bytes());
+            }
+            if let Some(loaded) = &slot.loaded {
+                let bytes = (loaded.prefix_cache_bytes() as u64)
+                    .saturating_add(loaded.llm.decoder.cached_prefix_bytes());
+                slot.status.set_kv(bytes);
+            }
+        }
+    }
+
     fn loaded_count(&self) -> usize {
         self.models
             .iter()
@@ -1019,6 +1060,7 @@ impl ServeState {
             .min_by_key(|(_, model)| model.last_used)
             .map(|(index, _)| index)?;
         let bytes = self.models[index].evict_prefix_block()?;
+        self.publish_cache(index);
         serve_log!(
             "saragossa serve evicted prefix block model={} bytes={}",
             self.models[index].id,
@@ -1190,7 +1232,8 @@ impl ModelSlot {
             schema_token_catalog: OnceLock::new(),
             prefix_cache: BlockAwarePrefixCache::from_runtime_flags()?,
         });
-        self.status.set_loaded(true);
+        let weights = self.estimated_model_bytes();
+        self.status.publish(weights, 0);
         Ok(())
     }
 }
@@ -1321,6 +1364,7 @@ fn fitting_streams<T>(
 
 /// Labels of the completion log.
 struct CompletionPath {
+    first_token: Option<Duration>,
     prefix_cache: &'static str,
     decode_path: &'static str,
     streaming: bool,
@@ -1394,6 +1438,12 @@ impl LoadedModel {
         } = &prepared;
         let token_constraint = options.token_constraint.clone();
         let started = Instant::now();
+        let mut first_token = None;
+        let _kv = self.metrics.working_kv(
+            self.llm
+                .decoder
+                .cold_prefill_kv_bytes(prompt_tokens_ids.len()),
+        );
         let mut logprobs = None;
         let (output, reused_prefix_tokens, prefix_cache, speculative) = if use_mtp {
             // NOTE: v1 MTP does its own prefill through the decoder's prefix cache
@@ -1407,7 +1457,10 @@ impl LoadedModel {
                 options,
                 mtp::max_draft_tokens(),
                 request.allows_dflash(),
-                |token| text_stop.push(token),
+                |token| {
+                    first_token.get_or_insert_with(|| started.elapsed());
+                    text_stop.push(token)
+                },
             )?;
             text_stop.finish()?;
             let reused = output.stats.reused_prefix_tokens;
@@ -1436,20 +1489,23 @@ impl LoadedModel {
                     max_tokens,
                     options,
                     top,
-                    |entry| text_stop.push(entry.token),
+                    |entry| {
+                        first_token.get_or_insert_with(|| started.elapsed());
+                        text_stop.push(entry.token)
+                    },
                 )?;
                 text_stop.finish()?;
                 logprobs = Some(self.logprob_entries(&entries)?);
                 output
             } else if stop_texts.is_empty() {
-                self.llm
-                    .decoder
-                    .generate_greedy_timed_from_prompt_state_with_options(
-                        prompt_state,
-                        prefill,
-                        max_tokens,
-                        options,
-                    )?
+                let (output, first) = self.llm.decoder.generate_from_prompt_state_observed(
+                    prompt_state,
+                    prefill,
+                    max_tokens,
+                    options,
+                )?;
+                first_token = first.map(|time| time.duration_since(started));
+                output
             } else {
                 let mut text_stop = TextStop::new(&self.llm.assets, stop_texts, max_tokens);
                 let output = self
@@ -1460,7 +1516,10 @@ impl LoadedModel {
                         prefill,
                         max_tokens,
                         options,
-                        |token| text_stop.push(token),
+                        |token| {
+                            first_token.get_or_insert_with(|| started.elapsed());
+                            text_stop.push(token)
+                        },
                     )?;
                 text_stop.finish()?;
                 output
@@ -1474,6 +1533,7 @@ impl LoadedModel {
             reused_prefix_tokens,
             started.elapsed(),
             CompletionPath {
+                first_token,
                 prefix_cache,
                 decode_path: speculative_decode_path(speculative.as_ref()),
                 streaming: false,
@@ -1504,6 +1564,12 @@ impl LoadedModel {
         let prompt_tokens = prompt_tokens_ids.len();
         let token_constraint = options.token_constraint.clone();
         let started = Instant::now();
+        let mut first_token = None;
+        let _kv = self.metrics.working_kv(
+            self.llm
+                .decoder
+                .cold_prefill_kv_bytes(prompt_tokens_ids.len()),
+        );
         let (prompt_state, mut reused_prefix_tokens, prefill) = if use_mtp {
             (None, 0, Duration::ZERO)
         } else {
@@ -1546,6 +1612,7 @@ impl LoadedModel {
                     if stream_error.is_some() {
                         return false;
                     }
+                    first_token.get_or_insert_with(|| started.elapsed());
                     if !stream_started {
                         let start = StreamingCompletionStart {
                             model: self.id.clone(),
@@ -1591,6 +1658,7 @@ impl LoadedModel {
                     if stream_error.is_some() {
                         return false;
                     }
+                    first_token.get_or_insert_with(|| started.elapsed());
                     let sent = self.logprob_entry(raw).and_then(|entry| {
                         on_event(CompletionStreamEvent::Logprob(&entry))?;
                         entries.push(entry);
@@ -1620,6 +1688,7 @@ impl LoadedModel {
                         if stream_error.is_some() {
                             return false;
                         }
+                        first_token.get_or_insert_with(|| started.elapsed());
                         match detokenizer.push_token(token, on_event) {
                             Ok(()) => !detokenizer.stopped(),
                             Err(error) => {
@@ -1655,6 +1724,7 @@ impl LoadedModel {
             reused_prefix_tokens,
             started.elapsed(),
             CompletionPath {
+                first_token,
                 prefix_cache: if use_mtp {
                     "decoder-longest-prefix"
                 } else {
@@ -1741,6 +1811,11 @@ impl LoadedModel {
             output.tokens.len(),
             Some(speculative_decode_path(path.speculative.as_ref())),
             path.speculative.as_ref(),
+            Observation {
+                timings: output.timings,
+                reused: reused_prefix_tokens,
+                first_token: path.first_token,
+            },
         );
         Ok(ServedCompletion {
             model: self.id.clone(),
@@ -1767,6 +1842,12 @@ impl LoadedModel {
         streams: &[&PreparedRequest],
         sinks: &mut [&mut Box<dyn CompletionSink + '_>],
     ) -> (Vec<ServeResult<()>>, usize) {
+        let _active = self.metrics.begin(streams.len());
+        let kv = streams
+            .iter()
+            .map(|stream| self.llm.decoder.cold_prefill_kv_bytes(stream.tokens.len()))
+            .fold(0, u64::saturating_add);
+        let _kv = self.metrics.working_kv(kv);
         let prompts: Vec<Vec<usize>> = streams.iter().map(|stream| stream.tokens.clone()).collect();
         let budgets: Vec<usize> = streams.iter().map(|stream| stream.max_tokens).collect();
         let stop_ids = streams[0].options.stop_token_ids.clone();
@@ -1950,6 +2031,7 @@ impl LoadedModel {
             0,
             batch_started.elapsed(),
             CompletionPath {
+                first_token: flux.first_token.map(|_| prefill),
                 prefix_cache: "decoder-longest-prefix",
                 decode_path: "batch",
                 streaming: true,
@@ -2763,7 +2845,7 @@ mod tests {
         busy.models[0].last_used = 7;
         busy.models[0].status.set_loaded(true);
         let metrics = Arc::clone(&busy.models[0].status.metrics);
-        metrics.record(2, 3, Some("ar"), None);
+        metrics.record(2, 3, Some("ar"), None, Default::default());
 
         // The busy engine skips B and retains its original slot when A returns.
         let replacement = [cfg("a", "/y/a")];
@@ -2779,7 +2861,10 @@ mod tests {
             &metrics,
             &state.status().metrics(&args.models[0])
         ));
-        busy.models[0].status.metrics.record(5, 7, Some("ar"), None);
+        busy.models[0]
+            .status
+            .metrics
+            .record(5, 7, Some("ar"), None, Default::default());
 
         let snapshot = state.status().snapshot();
         let model = &snapshot["models"][0];

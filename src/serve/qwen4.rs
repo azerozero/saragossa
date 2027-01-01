@@ -351,11 +351,23 @@ mod metal {
         tokenizer: Qwen4Tokenizer,
         checkpoint: Option<Qwen4ExpCheckpoint>,
         generator: Option<FlashNextGenerator>,
+        pub(in crate::serve) weight_bytes: u64,
+        kv_bytes_per_token: u64,
+        pub(in crate::serve) first_token: Option<std::time::Duration>,
         stop_token_ids: Vec<usize>,
         mode: GenerationMode,
     }
 
     impl LoadedQwen4 {
+        // Prefix reuse can grow the live session without reopening the model.
+        pub(in crate::serve) fn kv_bytes(&self) -> u64 {
+            self.generator.as_ref().map_or(0, |generator| {
+                self.kv_bytes_per_token
+                    .saturating_mul(generator.capacity() as u64)
+                    .saturating_add(generator.prefix_cache_bytes() as u64)
+            })
+        }
+
         pub(in crate::serve) fn has_evictable_cache(&self) -> bool {
             self.generator
                 .as_ref()
@@ -397,6 +409,9 @@ mod metal {
                 tokenizer,
                 checkpoint: Some(checkpoint),
                 generator: None,
+                weight_bytes: 0,
+                kv_bytes_per_token: 0,
+                first_token: None,
                 stop_token_ids,
                 mode,
             };
@@ -440,6 +455,14 @@ mod metal {
                     )?)
                     .map_err(saragossa::InferError::MemoryGuard)?;
             }
+            let c = &checkpoint.config;
+            let full = c
+                .layer_kinds
+                .iter()
+                .filter(|kind| **kind == saragossa::qwen_loader::qwen4_exp::Qwen4ExpLayerKind::Full)
+                .count();
+            self.kv_bytes_per_token = (full * c.kv_heads * c.head_dim * 8) as u64;
+            self.weight_bytes = FlashNextGenerator::resident_weight_bytes(&checkpoint);
             self.generator = Some(FlashNextGenerator::open(checkpoint, capacity)?);
             Ok(())
         }
@@ -479,6 +502,7 @@ mod metal {
                 .ok_or_else(|| ServeError::args("Qwen4 session missing after allocation"))?;
             let mut detokenizer =
                 StreamingTextDetokenizer::qwen4(&self.tokenizer, &stop_texts, max_tokens);
+            self.first_token = None;
             let mut stream_started = false;
             let mut failure = None;
             generator.configure_prefix_cache(prefix.0, prefix.1, prefix.2);
@@ -490,6 +514,7 @@ mod metal {
                 |token, reused| {
                     let result = (|| {
                         if !stream_started {
+                            self.first_token = Some(started.elapsed());
                             on_event(CompletionStreamEvent::Start(&StreamingCompletionStart {
                                 model: request.model.clone(),
                                 prompt_tokens: prompt.len(),

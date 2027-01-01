@@ -85,8 +85,14 @@ impl ServeState {
         if self.models[index].qwen4.is_none() {
             self.enforce_model_pool_limit(index);
             let loaded = load(self)?;
-            self.models[index].qwen4 = Some(loaded);
-            self.models[index].status.set_loaded(true);
+            let slot = &mut self.models[index];
+            match &loaded {
+                #[cfg(gpu_metal)]
+                Session::Metal(model) => slot.status.publish(model.weight_bytes, model.kv_bytes()),
+                #[cfg(test)]
+                Session::Fixture(_) => slot.status.set_loaded(true),
+            }
+            slot.qwen4 = Some(loaded);
         }
         Ok(())
     }
@@ -152,9 +158,13 @@ impl ServeState {
         self.clock = self.clock.saturating_add(1);
         self.models[index].last_used = self.clock;
         let prefix = super::super::qwen4::prefix_settings(request, &self.args, session_key);
+        let mut first_token = None;
         let result = self.models[index].with_qwen4(|session| match session {
             Session::Metal(loaded) => {
-                loaded.complete(request, max_tokens, prefix, &self.memory_guard, on_event)
+                let result =
+                    loaded.complete(request, max_tokens, prefix, &self.memory_guard, on_event);
+                first_token = loaded.first_token;
+                result
             }
             #[cfg(test)]
             Session::Fixture(_) => Err(ServeError::args("Qwen4 fixture cannot generate")),
@@ -165,6 +175,11 @@ impl ServeState {
                 completion.usage.completion_tokens(),
                 (max_tokens > 0).then_some(*path),
                 None,
+                Observation {
+                    timings: completion.timings,
+                    reused: completion.reused_prefix_tokens,
+                    first_token,
+                },
             );
         }
         self.finish_generation(index, result.map(|(completion, _)| completion))

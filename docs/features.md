@@ -22,10 +22,14 @@ their entry points and their dependencies.
 `ws` also enables `serve` and `denoise`. The Qwen4 tokenizer uses `base64`
 even in a minimal build, so it is an unconditional dependency.
 
-Two features stay out of `default`, for the streaming denoising described in
-[voice-isolation.md](voice-isolation.md): `h2` (HTTP/2 h2c listener) and
-`webtransport` (HTTP/3 WebTransport, Rust 1.88 or later). `/v1/realtime` also
-requires `stt` and `tts`.
+Four features stay out of `default`. The [MCP command](mcp.md) uses
+`mcp`, which enables `serve` and adds `toml_edit` and `rustix` on macOS.
+The [macOS menu](menubar.md) uses `menubar` to enable `mcp` and build
+the separate `saragossa-menu` binary with `objc2`,
+`objc2-app-kit` and `objc2-foundation` on macOS. The server's opt-in Unix
+administration routes only require `serve`. For [streaming denoising](voice-isolation.md),
+`h2` adds an HTTP/2 h2c listener and `webtransport` adds HTTP/3 WebTransport
+(Rust 1.88 or later). `/v1/realtime` also requires `stt` and `tts`.
 
 The speculative embedding classifier requires `decision` **and** `embed`.
 Without it, the LLM core's heuristic routing stays available. `serve` enables

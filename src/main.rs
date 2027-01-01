@@ -16,6 +16,8 @@ mod decide_cli;
 mod diarize_cli;
 mod hf_cache;
 mod hf_resolve;
+#[cfg(all(feature = "mcp", target_os = "macos"))]
+mod mcp;
 mod power_mode;
 mod profile_args;
 #[cfg(feature = "devtools")]
@@ -178,6 +180,10 @@ fn run() -> CliResult<()> {
                 ));
             }
             "config" => return config_cmd::run(raw_args.into_iter().skip(1)),
+            #[cfg(all(feature = "mcp", target_os = "macos"))]
+            "mcp" => return mcp::run(raw_args.into_iter().skip(1)),
+            #[cfg(not(all(feature = "mcp", target_os = "macos")))]
+            "mcp" => return Err(cli_error("mcp requires macOS and --features mcp")),
             "bench" => return doctor_bench::run_bench(raw_args.into_iter().skip(1)),
             #[cfg(feature = "serve")]
             "bench-serve" => return bench_serve::run(raw_args.into_iter().skip(1)),
@@ -1039,6 +1045,7 @@ fn help_text() -> String {
         cfg!(feature = "denoise").then_some("enhance"),
         cfg!(feature = "serve").then_some("serve"),
         cfg!(feature = "serve").then_some("bench-serve"),
+        cfg!(all(feature = "mcp", target_os = "macos")).then_some("mcp"),
         cfg!(feature = "decision").then_some("decide"),
     ]
     .into_iter()
@@ -1224,6 +1231,7 @@ mod tests {
         let help = help_text();
         for (command, available) in [
             ("bench-serve", cfg!(feature = "serve")),
+            ("mcp", cfg!(all(feature = "mcp", target_os = "macos"))),
             ("decide", cfg!(feature = "decision")),
             ("enhance", cfg!(feature = "denoise")),
             ("diarize", cfg!(feature = "diar")),
