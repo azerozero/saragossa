@@ -6,7 +6,7 @@ use crate::metal_backend::{
     install_dispatch_barrier_scope, post_dispatch_barrier, read_u32_buffer, EncoderEndGuard,
 };
 use crate::qwen4_exp::attention::{select_for_query, QsaDims};
-use crate::runtime_flags::with_qwen4_qsa_batch;
+use crate::runtime_flags::{with_qwen4_qsa_score_tile, QsaScoreTile};
 use metal::{ComputeCommandEncoderRef, MTLSize};
 
 const IDX: IndexerDims = IndexerDims {
@@ -27,6 +27,8 @@ enum Scorer {
 /// CPU only. Exercise the real dispatch dimensions without a device.
 #[test]
 fn qsa_score_grid_cpu() -> Result<()> {
+    let standard = Some(QsaScoreTile::Simd4x4);
+    let wide = Some(QsaScoreTile::Simd4x8);
     let mut index = IndexRows {
         idx: IDX,
         first_visible: 2052,
@@ -35,18 +37,22 @@ fn qsa_score_grid_cpu() -> Result<()> {
     };
     assert!(index.supports_batch(false));
     assert!(!index.supports_batch(true));
-    assert_eq!(index.score_grid(false)?, (128, 2045));
-    assert_eq!(index.score_grid(true)?, (32, 512));
+    assert_eq!(index.score_grid(None)?, (128, 2045));
+    assert_eq!(index.score_grid(standard)?, (32, 512));
+    assert_eq!(index.score_grid(wide)?, (16, 512));
     index.stride -= 1;
-    assert!(index.score_grid(true).is_err());
+    assert!(index.score_grid(standard).is_err());
+    assert!(index.score_grid(wide).is_err());
     index.rows = 2;
-    assert_eq!(index.score_grid(true)?, (17, 1));
+    assert_eq!(index.score_grid(standard)?, (17, 1));
+    assert_eq!(index.score_grid(wide)?, (9, 1));
     index.rows = 1;
     assert!(!index.supports_batch(false));
     index.rows = 2048;
     index.first_visible = 30721;
     index.stride = 8192;
-    assert_eq!(index.score_grid(true)?, (256, 512));
+    assert_eq!(index.score_grid(standard)?, (256, 512));
+    assert_eq!(index.score_grid(wide)?, (128, 512));
     index.idx.head_dim = 256;
     assert!(!index.supports_batch(false));
     Ok(())
@@ -88,9 +94,28 @@ fn per_row(
 #[test]
 #[ignore = "Metal score and selection identity; run under gpulock"]
 fn qwen4_qsa_batch_selection_bitwise() -> Result<()> {
+    check_selection(QsaScoreTile::Simd4x4)
+}
+
+#[test]
+#[ignore = "Synthetic Metal 4x8 score and selection identity; run under gpulock"]
+fn qwen4_qsa_score_tile_4x8_bitwise() -> Result<()> {
+    check_selection(QsaScoreTile::Simd4x8)
+}
+
+fn check_selection(tile: QsaScoreTile) -> Result<()> {
     let executor = MetalExecutor::new()?;
-    let kernels = with_qwen4_qsa_batch(true, || FlashNextKernels::new(executor.device()))?;
-    assert!(kernels.index_scores_batch.is_some());
+    let build = |tile| -> Result<FlashNextKernels> {
+        let kernels = with_qwen4_qsa_score_tile(tile, || FlashNextKernels::new(executor.device()))?;
+        assert_eq!(kernels.index_scores_batch.as_ref().map(|p| p.0), Some(tile));
+        Ok(kernels)
+    };
+    let kernels = build(tile)?;
+    // Compare 4x8 directly with the default tile. The 4x4 test in turn
+    // checks the single-query kernels, which share no row-grid arithmetic.
+    let baseline = (tile == QsaScoreTile::Simd4x8)
+        .then(|| build(QsaScoreTile::Simd4x4))
+        .transpose()?;
     let queue = executor.device().new_command_queue();
     let _barriers = install_dispatch_barrier_scope();
     let mut rng = DeterministicF32::new(0x0512_ba7c);
@@ -110,6 +135,7 @@ fn qwen4_qsa_batch_selection_bitwise() -> Result<()> {
     // sparse suffix, unaligned causal edges, and a full chunk ending at 32k.
     for (first_visible, rows) in [
         (2051, 2),
+        (2076, 6),
         (2052, 2045),
         (4093, 7),
         (32761, 11),
@@ -125,34 +151,44 @@ fn qwen4_qsa_batch_selection_bitwise() -> Result<()> {
         assert!(index.supports_batch(false));
         assert!(!index.supports_batch(true));
         let mut queries = rng.fill(rows * IDX.heads * IDX.head_dim, -2.0, 2.0);
-        // Force a zero threshold and, near 32k, two groups of tied keys
-        // separated by one ULP in the only component read by query 1.
+        // Force a zero threshold. Near 32k, query 1 reads two groups
+        // separated by one ULP, and query 2 ties blocks 511 and 512
+        // across a SIMD tile and threadgroup boundary for the last slot.
         queries[..IDX.heads * IDX.head_dim].fill(-0.0);
         let mut keys = rng.fill(blocks * IDX.head_dim, -2.0, 2.0);
         if rows == 11 {
-            queries[IDX.heads * IDX.head_dim..2 * IDX.heads * IDX.head_dim].fill(0.0);
-            queries[IDX.heads * IDX.head_dim] = 1.0;
+            let width = IDX.heads * IDX.head_dim;
+            queries[width..3 * width].fill(0.0);
+            queries[width] = 1.0;
+            queries[2 * width + 1] = 1.0;
             for (b, key) in keys.chunks_exact_mut(IDX.head_dim).enumerate() {
                 key[0] = f32::from_bits(1.0_f32.to_bits() + u32::from(b % 19 == 0));
+                key[1] = if b < IDX.keep - 1 {
+                    2.0
+                } else if b <= IDX.keep {
+                    1.0
+                } else {
+                    0.0
+                };
             }
         }
         let q = buffer(&executor, &queries);
         let pooled = buffer(&executor, &keys);
         let score_len = rows * index.stride + 32;
         let selected_len = rows * IDX.keep + 32;
-        let run = |scorer: Scorer| -> Result<(Vec<u32>, Vec<u32>)> {
+        let run = |scorer: Scorer, kernels: &FlashNextKernels| -> Result<(Vec<u32>, Vec<u32>)> {
             let scores = buffer(&executor, &vec![f32::from_bits(GUARD); score_len]);
             let selected = buffer(&executor, &vec![f32::from_bits(GUARD); selected_len]);
             let command = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(command.new_compute_command_encoder());
             let encoder = guard.encoder();
             if matches!(scorer, Scorer::Single) {
-                per_row(&index, &kernels, encoder, [&q, &pooled, &scores, &selected]);
+                per_row(&index, kernels, encoder, [&q, &pooled, &scores, &selected]);
             } else {
                 // Verification forces the ordinary row grid. Prefill takes the tile.
                 let is_verify = matches!(scorer, Scorer::Rows);
-                index.encode_scores(&kernels, encoder, [&q, &pooled, &scores], is_verify)?;
-                index.encode_topk(&kernels, encoder, &scores, &selected)?;
+                index.encode_scores(kernels, encoder, [&q, &pooled, &scores], is_verify)?;
+                index.encode_topk(kernels, encoder, &scores, &selected)?;
             }
             guard.end();
             commit_and_wait(command)?;
@@ -161,7 +197,10 @@ fn qwen4_qsa_batch_selection_bitwise() -> Result<()> {
                 read_u32_buffer(&selected, selected_len)?,
             ))
         };
-        let (scores, selected) = run(Scorer::Single)?;
+        let (scores, selected) = match &baseline {
+            Some(reference) => run(Scorer::Batch, reference)?,
+            None => run(Scorer::Single, &kernels)?,
+        };
         assert!(scores[rows * index.stride..].iter().all(|&x| x == GUARD));
         assert!(selected[rows * IDX.keep..].iter().all(|&x| x == GUARD));
         for row in 0..rows {
@@ -174,8 +213,12 @@ fn qwen4_qsa_batch_selection_bitwise() -> Result<()> {
             let chosen = &selected[row * IDX.keep..(row + 1) * IDX.keep];
             assert!(chosen.windows(2).all(|pair| pair[0] < pair[1]));
             assert!(chosen[IDX.keep - 1] < count as u32);
-            // Cross-check the scalar GPU oracle against CPU tie-breaking.
-            if row < 2 || row + 1 == rows {
+            if rows == 11 && row == 2 {
+                assert_eq!(valid[IDX.keep - 1], valid[IDX.keep]);
+                assert_eq!(chosen[IDX.keep - 1], (IDX.keep - 1) as u32);
+            }
+            // Cross-check the GPU reference against CPU tie-breaking.
+            if row < 3 || row + 1 == rows {
                 let values: Vec<_> = valid.iter().copied().map(f32::from_bits).collect();
                 let tokens = select_for_query(&values, visible, dims);
                 let want: Vec<_> = tokens
@@ -186,14 +229,14 @@ fn qwen4_qsa_batch_selection_bitwise() -> Result<()> {
             }
         }
         for scorer in [Scorer::Rows, Scorer::Batch] {
-            let (got_scores, got_selected) = run(scorer)?;
+            let (got_scores, got_selected) = run(scorer, &kernels)?;
             for (label, got, want, stride) in [
                 ("selected", &got_selected, &selected, IDX.keep),
                 ("score bits", &got_scores, &scores, index.stride),
             ] {
                 if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
                     return Err(InferError::Metal(format!(
-                        "{scorer:?} {label} differ at visible={}, column={}: {:#x} vs {:#x}",
+                        "{tile:?} {scorer:?} {label} differ at visible={}, column={}: {:#x} vs {:#x}",
                         first_visible + i / stride,
                         i % stride,
                         got[i],
