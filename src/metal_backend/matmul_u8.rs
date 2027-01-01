@@ -123,6 +123,12 @@ impl MetalExecutor {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_hc_down_wide_pipelines(&mut self) {
+        self.qwen4_u8_tiled[U8_HC_DOWN_BASE] = None;
+        self.qwen4_u8_tiled[U8_HC_DOWN_BASE + 1] = None;
+    }
+
     /// Widen only the checked gs64 32x32 scalar/vector pair. Keep the
     /// original split-K partitions, reduction order and scratch allocation.
     pub(super) fn hc_down_plan(&self, plan: U8TiledPlan) -> U8TiledPlan {

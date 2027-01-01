@@ -274,7 +274,7 @@ fn hc_down_flags_g0() -> Result<()> {
 #[test]
 #[ignore = "synthetic FAST HC down tiles and masked row tails"]
 fn hc_down_tile_bitwise() -> Result<()> {
-    let executor = MetalExecutor::new()?;
+    let mut executor = MetalExecutor::new()?;
     let mut kernels = FlashNextKernels::new(executor.device())?;
     kernels.prepare_fast_prefill(executor.device())?;
     let mut rng = DeterministicF32::new(0x4843_0064);
@@ -289,6 +289,7 @@ fn hc_down_tile_bitwise() -> Result<()> {
             (63, true),
             (64, true),
             (65, true),
+            (1024, false),
             (1024, true),
             (1025, false),
             (2047, true),
@@ -298,13 +299,13 @@ fn hc_down_tile_bitwise() -> Result<()> {
         &[(32, true)]
     };
     with_qwen4_prefill_fast(true, || -> Result<()> {
-        for &(rows, vector) in cases {
+        let mut check = |executor: &MetalExecutor, rows, vector, wide_tile| -> Result<()> {
             let tiled = nax && rows >= 32;
             let count = rows * DIMS.lowrank * if tiled { 1 } else { DOWN_CHUNKS };
-            let h = buffer(&executor, &rng.fill(rows * DIMS.width(), -2.0, 2.0));
-            let x = zeros(&executor, rows * DIMS.hidden);
-            let work = scratch(&executor, rows, true);
-            let run = |tile| -> Result<Vec<f32>> {
+            let h = buffer(executor, &rng.fill(rows * DIMS.width(), -2.0, 2.0));
+            let x = zeros(executor, rows * DIMS.hidden);
+            let work = scratch(executor, rows, true);
+            let run = |requested, expected| -> Result<Vec<f32>> {
                 // Poison the destination before each run so missed rows cannot
                 // inherit reference bits. SiLU reads down_partial without writing it.
                 let guard = if tiled { 32 } else { 0 };
@@ -314,13 +315,13 @@ fn hc_down_tile_bitwise() -> Result<()> {
                 )?;
                 let paths = capture_dispatch_paths(|| {
                     with_qwen4_u8_flags([true, true, vector, true, true], || {
-                        with_qwen4_hc_down_tile(tile, || {
-                            run_site(&executor, &kernels, &weights, &work, rows, &h, &x)
+                        with_qwen4_hc_down_tile(requested, || {
+                            run_site(executor, &kernels, &weights, &work, rows, &h, &x)
                         })
                     })
                 })?;
                 let suffix = if vector { "_vec" } else { "" };
-                let path = format!("gemm_nax_u8_gs64_m{tile}n32{suffix} M={rows} N=256 K=8192");
+                let path = format!("gemm_nax_u8_gs64_m{expected}n32{suffix} M={rows} N=256 K=8192");
                 assert_eq!(paths.contains(&path), tiled, "{paths:?}");
                 let reduce = format!("gemm_nax_u8_reduce M={rows} N=256 K=2");
                 assert_eq!(paths.contains(&reduce), tiled && rows <= 1024, "{paths:?}");
@@ -330,13 +331,23 @@ fn hc_down_tile_bitwise() -> Result<()> {
                 assert!(down.iter().all(|v| v.is_finite()), "{path}");
                 Ok(down)
             };
-            let reference = run(32)?;
-            let wide = run(64)?;
+            let reference = run(32, 32)?;
+            let candidate = run(64, wide_tile)?;
             assert_bits(
-                &wide,
+                &candidate,
                 &reference,
-                &format!("HC down rows={rows} vector={vector}"),
+                &format!("HC down rows={rows} vector={vector} tile={wide_tile}"),
             );
+            Ok(())
+        };
+        for &(rows, vector) in cases {
+            check(&executor, rows, vector, 64)?;
+        }
+        if nax {
+            // Both loaders must retain the checked 32x32 plan, including split-K.
+            executor.clear_hc_down_wide_pipelines();
+            check(&executor, 1024, false, 32)?;
+            check(&executor, 2048, true, 32)?;
         }
         Ok(())
     })
