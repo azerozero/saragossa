@@ -1078,8 +1078,8 @@ fn qwen4_hc_flag(index: usize, name: &str, cached: &'static OnceLock<bool>) -> b
     qwen4_prefill_fast() && *cached.get_or_init(|| env_flag(name, true))
 }
 
-/// Rows per narrow HC down tile. Only an explicit 64 opts into sharing
-/// dequantized weights across two SIMD groups in FAST prefill.
+/// FAST prefill shares dequantized HC down weights across two SIMD groups
+/// by default. Set SARAGOSSA_QWEN4_HC_DOWN_TILE=32 for the single-group tile.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_down_tile() -> usize {
     if !qwen4_prefill_fast() {
@@ -1098,8 +1098,8 @@ pub(crate) fn qwen4_hc_down_tile() -> usize {
 #[cfg(any(test, gpu_metal))]
 fn qwen4_hc_down_tile_value(value: Option<&str>) -> usize {
     match value.map(str::trim) {
-        Some("64") => 64,
-        Some("32") | None => 32,
+        None | Some("64") => 64,
+        Some("32") => 32,
         Some(_) => {
             stderrln!("saragossa: invalid HC_DOWN_TILE setting, expected 32 or 64. Using 32");
             32
@@ -1108,19 +1108,13 @@ fn qwen4_hc_down_tile_value(value: Option<&str>) -> usize {
 }
 
 #[test]
-fn qwen4_hc_down_tile_requires_explicit_64() {
-    for value in [
-        None,
-        Some("32"),
-        Some(""),
-        Some("1"),
-        Some("on"),
-        Some("128"),
-    ] {
-        assert_eq!(qwen4_hc_down_tile_value(value), 32, "{value:?}");
-    }
+fn qwen4_hc_down_tile_defaults_to_64() {
+    assert_eq!(qwen4_hc_down_tile_value(None), 64);
     for value in ["64", " 64 "] {
         assert_eq!(qwen4_hc_down_tile_value(Some(value)), 64);
+    }
+    for value in ["32", " 32 ", "", "1", "on", "128"] {
+        assert_eq!(qwen4_hc_down_tile_value(Some(value)), 32, "{value:?}");
     }
 }
 

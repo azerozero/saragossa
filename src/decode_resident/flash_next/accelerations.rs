@@ -420,7 +420,7 @@ mod tests {
                 .env("SARAGOSSA_QWEN4_OPS_SCAN", "0")
                 .env("SARAGOSSA_OPS_SCAN", "1")
                 .env("SARAGOSSA_QWEN4_MOE_DECODE", "1")
-                .env("SARAGOSSA_QWEN4_HC_DOWN_TILE", "64")
+                .env("SARAGOSSA_QWEN4_HC_DOWN_TILE", "32")
                 .env("SARAGOSSA_QWEN4_HC_BOUNDARY", "invalid");
             check_child(&mut command, CHILD, "1");
             return Ok(());
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(args["SARAGOSSA_QWEN4_HC_BOUNDARY"]["source"], "default");
         assert_eq!(
             args["SARAGOSSA_QWEN4_HC_DOWN_TILE"],
-            json!({"value":64,"source":"env"})
+            json!({"value":32,"source":"env"})
         );
         assert_eq!(args["SARAGOSSA_QWEN4_OPS_SCAN"]["value"], false);
         assert_eq!(args["SARAGOSSA_OPS_SCAN"]["value"], true);
