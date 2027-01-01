@@ -92,6 +92,12 @@ fn flag(s: &str) -> Result<(String, String)> {
             && !value.contains(['\n', '\r']),
         "invalid or reserved engine setting: {key}"
     );
+    // Keep the off/on arm checks numeric. For DN u8, "on" still means 4x1.
+    let value = match key {
+        GEMM if value.eq_ignore_ascii_case("off") => "0",
+        GEMM if value.eq_ignore_ascii_case("on") => "1",
+        _ => value,
+    };
     Ok((key.into(), value.into()))
 }
 
@@ -316,7 +322,7 @@ impl Options {
                         value.to_ascii_lowercase().as_str(),
                         "0" | "1" | "4x1" | "2x2"
                     ),
-                    "use 0, 1, 4x1 or 2x2 for {GEMM}"
+                    "use 0/off, 1/on, 4x1 or 2x2 for {GEMM}"
                 );
             }
             for key in [
@@ -368,6 +374,8 @@ impl Options {
                             .all(|flags| flags.get(GEMM).is_none_or(|v| v == "0")),
                         "use qwen4_dn_u8_abba to compare {GEMM}"
                     );
+                    // Record the probe's fixed reference in the run manifest too.
+                    o.flags.insert(GEMM.into(), "0".into());
                     &[SCAN, PREWORK]
                 }
                 "ar-dn-u8" => &[GEMM],
@@ -502,7 +510,11 @@ mod tests {
             assert_eq!(options.endpoint(), "ar-dn-u8");
             assert!(!options.single());
         }
-        assert!(parse(&format!("{scan} --env {GEMM}=0")).is_ok());
+        assert_eq!(parse(&scan)?.flags[GEMM], "0");
+        assert_eq!(parse(&format!("{scan} --env {GEMM}=off"))?.flags[GEMM], "0");
+        let aliases = parse(&gemm.replace("=0 ", "=off ").replace("4x1", "on"))?;
+        assert_eq!(aliases.arms[0][GEMM], "0");
+        assert_eq!(aliases.arms[1][GEMM], "1");
         assert!(parse(&scan.replace(SCAN, &format!("{SCAN}=0,{PREWORK}"))).is_ok());
         for invalid in [
             format!("{scan} --env {GEMM}=4x1"),

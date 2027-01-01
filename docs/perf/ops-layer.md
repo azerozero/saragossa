@@ -151,10 +151,11 @@ F comparison.
 | `SARAGOSSA_QWEN4_MOE_DECODE` | Three-dispatch eligible AR, depth-one draft and two-row verification | Original seven launches |
 | `SARAGOSSA_QWEN4_ENCODE_AHEAD` | Record one eligible AR step or depth-one cycle ahead | Serial recording |
 | `SARAGOSSA_QWEN4_HC_UP_MIX` | Fused HC up and stream mix in eligible FAST prefill | Separate projection and mix |
+| `SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM` | [Packed `2x2` DeltaNet projections](flashnext-deltanet-prefill.md#packed-u8-projections) in eligible FAST prefill with native NAX | Original projection selector |
 
-For one-pass QSA, pipelined DeltaNet, HC boundaries and three-dispatch
-MoE, a build failure warns once and disables the inherited default.
-An explicit `1` makes the build error fatal.
+For one-pass QSA, pipelined DeltaNet, packed DeltaNet u8 GEMM, HC boundaries
+and three-dispatch MoE, a build failure warns once and disables the
+inherited default. An explicit request makes the build error fatal.
 
 `SARAGOSSA_QWEN4_PREFILL_FAST=0` starts at 1,024 rows and leaves decode
 accelerations eligible. For replay use `--profile exact` without overrides.

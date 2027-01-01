@@ -88,10 +88,12 @@ fn projection(
             }
         }
         routes.push(("dn_m128n64", Route::Tile(large, 128, 64)));
-        if crate::runtime_flags::qwen4_dn_u8_gemm().is_some() {
+        if ex.native_nax && crate::runtime_flags::qwen4_dn_u8_gemm().is_some() {
             use crate::runtime_flags::DnU8Gemm;
             for mode in [DnU8Gemm::Simd4x1, DnU8Gemm::Simd2x2] {
-                let (name, pso) = ex.dn_u8_pipeline(mode)?;
+                let (name, pso) = ex.dn_u8_pipeline(mode)?.ok_or_else(|| {
+                    InferError::Metal(format!("DeltaNet u8 {mode:?} unavailable for tile probe"))
+                })?;
                 routes.push((name, Route::Tile(pso, 64, 64)));
             }
         }

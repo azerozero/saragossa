@@ -306,6 +306,27 @@ measured a median TTFT speedup over grouped MoE of 1.0586× at 4k and
 preserved the bits of the earlier two-pass BM32 implementation, which
 measured 1.043× and 1.042× in separate runs.
 
+For [packed DeltaNet u8 projections](../perf/flashnext-deltanet-prefill.md#packed-u8-projections),
+`SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM` defaults to `2x2`. Set `0` or `off`
+to restore the usual FAST tile. The alternative `4x1` also accepts the
+legacy values `1` and `on`. Both schedules require native NAX and at least
+32 rows of batched FAST prefill. Rollback captures, DFlash taps and strict
+verification keep the original path. Without native NAX or a usable
+unrolled gs64 tile, the engine uses the existing projection selector.
+
+The [bitwise checks in #593](https://github.com/azerozero/saragossa/pull/593)
+compared the packed schedules with the unrolled FAST tile. With real-text
+token IDs, 12 [xtask ABBA](../perf/methodology.md) blocks per length gave
+the following TTFT speedups for `2x2` relative to `0`.
+
+| Prompt | Speedup | 95% interval | `p` |
+| --- | ---: | ---: | ---: |
+| 4k | 1.0071× | [1.0027, 1.0115] | 0.007 |
+| 32k | 1.0091× | [1.0075, 1.0107] | 0.0005 |
+
+The 4k interval for `4x1` included 1 (1.008×, [0.988, 1.029]), so that
+schedule remains an explicit choice.
+
 Eligible FAST prefill fuses the hyper-connection up projection and stream
 mix by default. Set `SARAGOSSA_QWEN4_HC_UP_MIX=0` before startup to restore
 the separate operations and avoid the extra weight copies. The stream-aligned

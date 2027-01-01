@@ -140,7 +140,13 @@ pub(crate) fn declined(switch: &str) {
                 if args.get(switch).is_none() {
                     return false;
                 }
-                args[switch] = json!({"value":false,"source":"declined build"});
+                // Schedule selectors report "off", boolean switches report false.
+                let off = if args[switch]["value"].is_string() {
+                    json!("off")
+                } else {
+                    json!(false)
+                };
+                args[switch] = json!({"value":off,"source":"declined build"});
                 if switch == "SARAGOSSA_QWEN4_QSA_ONEPASS" {
                     args["SARAGOSSA_QWEN4_QSA_BF16_KV"] = args[switch].clone();
                 }
@@ -181,8 +187,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("trace.json");
         let mut writer = Writer::create(&path)?;
-        writer.start_snapshot(json!({"nax_selected":false, "SARAGOSSA_QWEN4_QSA_ONEPASS":
-            {"value":true,"source":"default"}}))?;
+        writer.start_snapshot(json!({
+            "nax_selected": false,
+            "SARAGOSSA_QWEN4_QSA_ONEPASS": {"value":true,"source":"default"},
+            "SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM": {"value":"2x2","source":"default"}
+        }))?;
         writer.gpu("AR step", 1.0, 1.001)?;
         let sink = Box::leak(Box::new(Sink::new(writer)));
         let tracing = Tracing::with_sink(sink);
@@ -193,6 +202,7 @@ mod tests {
             let _scope = tracing.observe();
             super::super::paths::Choice::Nax.record();
             declined("SARAGOSSA_QWEN4_QSA_ONEPASS");
+            declined("SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM");
         }
         declined("SARAGOSSA_QWEN4_QSA_BF16_KV");
         sink.write(|w| w.gpu("AR step", 1.1, 1.101));
@@ -204,6 +214,11 @@ mod tests {
         assert_eq!(args["mtp_depth"]["value"], 3);
         assert_eq!(args["prompt_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(args["nax_selected"], true);
+        assert_eq!(args["SARAGOSSA_QWEN4_QSA_ONEPASS"]["value"], false);
+        assert_eq!(
+            args["SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM"],
+            json!({"value":"off","source":"declined build"})
+        );
         assert_eq!(
             args["SARAGOSSA_QWEN4_QSA_BF16_KV"]["source"],
             "declined build"

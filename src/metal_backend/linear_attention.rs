@@ -2858,7 +2858,7 @@ impl MetalExecutor {
         // with the bits of the single-row sequence.
         let batched = spec.batched_rows();
         let capturing = captures.is_some() || capture_taps;
-        let dn_u8 = dn_prefill::u8_gemm(spec, rows, batched, capturing);
+        let dn_u8 = dn_prefill::u8_gemm(spec, rows, batched, capturing, self.native_nax);
         let project = |encoder,
                        input: &mut LinearNaxInput<'_>,
                        weight: &MetalLinearWeightBuffers,

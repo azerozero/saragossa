@@ -115,11 +115,8 @@ fn ba_dispatch_count_rejects_resident_fallback() {
 #[test]
 #[ignore = "real weights and diagnostic IDs, cold-prefix TTFT or per-block profile"]
 fn qwen4_dn_abba() -> DiagResult {
-    assert!(
-        runtime_flags::qwen4_dn_u8_gemm().is_none(),
-        "use qwen4_dn_u8_abba for GEMM"
-    );
-    dn_abba(None)
+    // Keep the scan/prework comparison on the original projections from session open.
+    runtime_flags::with_dn_u8_gemm(None, || dn_abba(None))
 }
 
 #[test]

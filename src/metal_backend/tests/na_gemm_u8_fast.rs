@@ -191,8 +191,10 @@ fn run_plan(
 #[test]
 #[ignore = "synthetic DeltaNet u8 projections require Metal 4 NAX"]
 fn dn_u8_gemm_matches_fast_and_cpu() -> Result<()> {
-    use crate::runtime_flags::DnU8Gemm;
-    let ex = executor()?.ok_or_else(|| InferError::Metal("DeltaNet u8 requires NAX".into()))?;
+    use crate::runtime_flags::{with_dn_u8_gemm, DnU8Gemm};
+    let ex = executor()?
+        .filter(|ex| ex.native_nax)
+        .ok_or_else(|| InferError::Metal("DeltaNet u8 requires native NAX".into()))?;
     let run = |case: &Case, m: usize, mode, label: &str| -> Result<Vec<f32>> {
         let input = case.input(&ex, m)?;
         let len = m * case.n;
@@ -253,7 +255,7 @@ fn dn_u8_gemm_matches_fast_and_cpu() -> Result<()> {
                     (DnU8Gemm::Simd4x1, "dn_u8_gemm_4x1 "),
                     (DnU8Gemm::Simd2x2, "dn_u8_gemm_2x2 "),
                 ] {
-                    let values = run(&case, m, Some(mode), label)?;
+                    let values = with_dn_u8_gemm(Some(mode), || run(&case, m, Some(mode), label))?;
                     let name = format!("{} {label}M={m}", shape.0);
                     for (i, (&a, &b)) in reference.iter().zip(&values).enumerate() {
                         assert_eq!(a.to_bits(), b.to_bits(), "{name} output[{i}]");

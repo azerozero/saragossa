@@ -126,20 +126,17 @@ fn fast_projection(
 }
 
 /// NOTE: QSA has the same output projection dimensions. Only the batched
-/// Flash-Next DeltaNet caller can opt in, before it resolves individual weights.
+/// Flash-Next DeltaNet caller selects a schedule. NaxFrag assumes native
+/// cooperative tensor lanes even if an older device compiles the NA library.
 pub(super) fn u8_gemm(
     spec: LinearAttentionStepSpec,
     rows: usize,
     batched: bool,
     captures: bool,
+    native_nax: bool,
 ) -> Option<DnU8Gemm> {
     let mode = crate::runtime_flags::qwen4_dn_u8_gemm()?;
-    if !crate::runtime_flags::qwen4_prefill_fast() {
-        static WARNED: Once = Once::new();
-        WARNED.call_once(|| stderrln!("saragossa: DN_U8_GEMM ignored because FAST is off"));
-        return None;
-    }
-    fast_projection(spec, rows, batched, captures).then_some(mode)
+    (native_nax && fast_projection(spec, rows, batched, captures)).then_some(mode)
 }
 
 impl MetalLinearWeightBuffers {
@@ -184,7 +181,7 @@ impl MetalExecutor {
     pub(super) fn dn_u8_pipeline(
         &self,
         mode: DnU8Gemm,
-    ) -> Result<(&'static str, &ComputePipelineState)> {
+    ) -> Result<Option<(&'static str, &ComputePipelineState)>> {
         let (index, name) = match mode {
             DnU8Gemm::Simd4x1 => (0, "dn_u8_gemm_4x1"),
             DnU8Gemm::Simd2x2 => (1, "dn_u8_gemm_2x2"),
@@ -192,18 +189,26 @@ impl MetalExecutor {
         // NOTE: Keep the shared NA library byte-for-byte unchanged, even
         // when comparing these schedules against the current FAST pipeline.
         let pso = cached_pipeline(&self.dn_u8_gemm[index], || {
-            let library = cached_pipeline(&self.dn_u8_library, || {
-                let source = format!(
-                    "{}{}\n{}",
-                    flags::nax_source_prelude(),
-                    self.na_source,
-                    include_str!("dn_u8.metal")
-                );
-                compile_library(&self.device, &source, true, "DeltaNet u8")
-            })?;
-            self.checked_dn_pipeline(library, name, 128)
+            static WARNED: Once = Once::new();
+            crate::runtime_flags::build_default_kernel(
+                crate::runtime_flags::DN_U8_GEMM,
+                crate::runtime_flags::qwen4_dn_u8_gemm_override(),
+                &WARNED,
+                || {
+                    let library = cached_pipeline(&self.dn_u8_library, || {
+                        let source = format!(
+                            "{}{}\n{}",
+                            flags::nax_source_prelude(),
+                            self.na_source,
+                            include_str!("dn_u8.metal")
+                        );
+                        compile_library(&self.device, &source, true, "DeltaNet u8")
+                    })?;
+                    self.checked_dn_pipeline(library, name, 128)
+                },
+            )
         })?;
-        Ok((name, pso))
+        Ok(pso.as_ref().map(|pso| (name, pso)))
     }
 
     fn compile_dn_pipeline(

@@ -65,10 +65,11 @@ Mean KL from the MLX f32 target was 0.443 times the MLX bf16 baseline on
 the known panel and 0.509 times that baseline on the unseen panel. These
 are separate quality results for the full configuration.
 
-If Metal cannot build the HC boundary, one-pass QSA, pipelined DeltaNet or
-[three-dispatch MoE decode](#three-dispatch-moe-decode) kernel enabled by
-default, the engine warns once per switch and uses the same path as `=0`.
-With an explicit `=1`, the engine returns the build error.
+If Metal cannot build a default kernel, the engine warns once per switch
+and uses the same path as `=0`. This applies to HC boundary, one-pass QSA,
+pipelined DeltaNet, packed DeltaNet u8 GEMM and
+[three-dispatch MoE decode](#three-dispatch-moe-decode). An explicit
+request for one of these kernels propagates the build error.
 
 To restore the previous FAST defaults (control A), start a new process
 with these settings in an otherwise clean environment.
@@ -76,6 +77,7 @@ with these settings in an otherwise clean environment.
 ```sh
 export SARAGOSSA_QWEN4_QSA_ONEPASS=0
 export SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=0
+export SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=0
 export SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0
 export SARAGOSSA_QWEN4_QSA_INDEXED_AR=0
 export SARAGOSSA_RUST_MOE_SHARED_U8=0
@@ -138,7 +140,7 @@ replay comparisons.
 | Qwen4 row prefill | On. Chunks start at 2048 rows with FAST (default) or 1024 without it and can halve down to 16 under memory pressure. | `SARAGOSSA_QWEN4_PREFILL_ROWS=N` (`0` or `1` for token-by-token replay). See [profiles](#profiles) for reference arithmetic. | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | [DeltaNet pipelined scan](perf/flashnext-deltanet-prefill.md) | On under FAST | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=0` | Qwen4 FAST prefill, f32 state, no captures, sequence scan enabled, at least two rows | Eight-lane reductions and fused updates can change bits. |
 | [DeltaNet vector prework](perf/flashnext-deltanet-prefill.md) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=1` | Qwen4 FAST prefill, f32 state, no captures, at least three aligned rows | Neutral alone (0.998× at 4k, 1.017× at 32k). Fuses the history update into convolution and changes the normalization reduction order. |
-| [DeltaNet packed u8 projections](perf/flashnext-deltanet-prefill.md#packed-u8-projections) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=4x1` or `2x2` | Qwen4 FAST prefill, aligned gs64 QKV, Z and output, at least 32 rows, no captures or taps | Both schedules target bitwise identity with the unrolled FAST tile. |
+| [DeltaNet packed u8 projections](perf/flashnext-deltanet-prefill.md#packed-u8-projections) | `2x2` under FAST with native NAX | `SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=0` or `off` disables it. `4x1`, `1` and `on` select the alternative. | Aligned gs64 QKV, Z and output, at least 32 rows, no rollback captures, DFlash taps or strict verification | Bit-identical to the unrolled FAST tile. [TTFT measurements](design/configuration.md#flash-next-kernel-defaults) |
 | [DeltaNet dense B+A](perf/flashnext-deltanet-prefill.md#dense-ba-projection) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX=1` | Qwen4 FAST prefill, joined 64 × 2048 f32 gate, at least 32 rows, no captures or taps | Rounding both operands to bf16 can change logits. The held-out KL gate is required before enabling this by default. |
 | HC Down 4x4 output rows in the Qwen4 row prefill (bit-identical) | On | `SARAGOSSA_QWEN4_HC_DOWN_OB=0` disables and restores rows8 | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md#hc-down-with-four-output-rows-per-simdgroup) |
 | Fused HC up projection and stream mix (bit-identical) | On under FAST | `SARAGOSSA_QWEN4_HC_UP_MIX=0` restores separate operations. | Qwen4 Flash-Next, eligible four-stream prefill chunks of at least 32 rows | [Memory cost and measurements](design/configuration.md#flash-next-kernel-defaults) |

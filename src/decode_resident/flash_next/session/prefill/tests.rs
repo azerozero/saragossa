@@ -26,10 +26,17 @@ fn qwen4_default_kernels_and_controls() {
         );
         assert_eq!(flags::with_dn_ba_nax(true, flags::qwen4_dn_ba_nax), fast);
         assert_eq!(flags::qwen4_dn_ba_nax(), mode == "ba");
-        assert_eq!(
-            flags::qwen4_dn_u8_gemm(),
-            (mode == "gemm").then_some(flags::DnU8Gemm::Simd2x2)
-        );
+        let (gemm, explicit) = match mode.as_str() {
+            "A" => (None, Some(false)),
+            "on" => (Some(flags::DnU8Gemm::Simd4x1), Some(true)),
+            "2X2" => (Some(flags::DnU8Gemm::Simd2x2), Some(true)),
+            "E" | "exact" => (None, None),
+            _ => (Some(flags::DnU8Gemm::Simd2x2), None),
+        };
+        assert_eq!(flags::qwen4_dn_u8_gemm(), gemm);
+        assert_eq!(flags::qwen4_dn_u8_gemm_override(), explicit);
+        flags::with_dn_u8_gemm(None, || assert_eq!(flags::qwen4_dn_u8_gemm(), None));
+        assert_eq!(flags::qwen4_dn_u8_gemm(), gemm);
         assert_eq!(prefill_rows(), if fast { 2048 } else { 1024 });
         assert_eq!(prefill_coop_enabled(fast), fast);
         assert_eq!(flags::qwen4_moe_seg_variant(), flags::MoeSegVariant::Bm32);
@@ -70,7 +77,7 @@ fn qwen4_default_kernels_and_controls() {
         return;
     }
     let arms = [
-        "default", "F", "A", "E", "exact", "mirror", "nomirror", "ba", "gemm",
+        "default", "F", "A", "E", "exact", "mirror", "nomirror", "ba", "on", "2X2",
     ];
     for mode in arms.into_iter().chain(SWITCHES) {
         let mut command = flag_child(module_path!(), "qwen4_default_kernels_and_controls");
@@ -83,8 +90,10 @@ fn qwen4_default_kernels_and_controls() {
         if matches!(mode, "ba" | "E" | "exact") {
             command.env("SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX", "1");
         }
-        if mode == "gemm" {
-            command.env("SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM", "2X2");
+        if matches!(mode, "on" | "2X2") {
+            command.env(flags::DN_U8_GEMM, mode);
+        } else if mode == "A" {
+            command.env(flags::DN_U8_GEMM, "0");
         }
         if matches!(mode, "F" | "A" | "E") {
             for name in SWITCHES {

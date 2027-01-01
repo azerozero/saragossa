@@ -683,7 +683,8 @@ pub(crate) enum DnU8Gemm {
 
 #[cfg(any(test, gpu_metal))]
 fn dn_u8_gemm_value(value: Option<&str>) -> Option<DnU8Gemm> {
-    let value = value?.trim();
+    // Keep the original 4x1 meaning of boolean opt-ins.
+    let value = value.unwrap_or("2x2").trim();
     if value.eq_ignore_ascii_case("2x2") {
         return Some(DnU8Gemm::Simd2x2);
     }
@@ -693,7 +694,7 @@ fn dn_u8_gemm_value(value: Option<&str>) -> Option<DnU8Gemm> {
         None if value.eq_ignore_ascii_case("4x1") => Some(DnU8Gemm::Simd4x1),
         None => {
             stderrln!(
-                "saragossa: invalid DN_U8_GEMM setting, expected 0, 1, 4x1 or 2x2. Leaving it off"
+                "saragossa: invalid DN_U8_GEMM setting, expected 0/off, 1/on, 4x1 or 2x2. Leaving it off"
             );
             None
         }
@@ -701,13 +702,39 @@ fn dn_u8_gemm_value(value: Option<&str>) -> Option<DnU8Gemm> {
 }
 
 #[cfg(gpu_metal)]
-pub(crate) fn qwen4_dn_u8_gemm() -> Option<DnU8Gemm> {
+pub(crate) const DN_U8_GEMM: &str = "SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM";
+
+/// Cache the setting and whether it was explicit, independently of FAST.
+#[cfg(gpu_metal)]
+fn dn_u8_gemm_setting() -> (Option<DnU8Gemm>, bool) {
     #[cfg(test)]
     if let Some(mode) = DN_U8_TEST_OVERRIDE.with(Cell::get) {
+        return (mode, true);
+    }
+    static MODE: OnceLock<(Option<DnU8Gemm>, bool)> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = env_var(DN_U8_GEMM);
+        (dn_u8_gemm_value(value.as_deref()), value.is_some())
+    })
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_u8_gemm_override() -> Option<bool> {
+    let (mode, explicit) = dn_u8_gemm_setting();
+    explicit.then_some(mode.is_some())
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_u8_gemm() -> Option<DnU8Gemm> {
+    let (mode, explicit) = dn_u8_gemm_setting();
+    if qwen4_prefill_fast() {
         return mode;
     }
-    static MODE: OnceLock<Option<DnU8Gemm>> = OnceLock::new();
-    *MODE.get_or_init(|| dn_u8_gemm_value(env_var("SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM").as_deref()))
+    if explicit && mode.is_some() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| stderrln!("saragossa: DN_U8_GEMM ignored because FAST is off"));
+    }
+    None
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -716,16 +743,10 @@ pub(crate) fn with_dn_u8_gemm<R>(mode: Option<DnU8Gemm>, run: impl FnOnce() -> R
 }
 
 #[test]
-fn dn_u8_gemm_requires_explicit_opt_in() {
-    for value in [
-        None,
-        Some("0"),
-        Some("OFF"),
-        Some("false"),
-        Some(""),
-        Some("4x2"),
-    ] {
-        assert_eq!(dn_u8_gemm_value(value), None);
+fn dn_u8_gemm_defaults_to_2x2_and_preserves_boolean_aliases() {
+    assert_eq!(dn_u8_gemm_value(None), Some(DnU8Gemm::Simd2x2));
+    for value in ["0", "off", " OFF ", "false", "", "4x2"] {
+        assert_eq!(dn_u8_gemm_value(Some(value)), None);
     }
     for value in ["1", "on", "true", "4x1", " 4X1 "] {
         assert_eq!(dn_u8_gemm_value(Some(value)), Some(DnU8Gemm::Simd4x1));

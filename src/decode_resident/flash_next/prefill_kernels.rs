@@ -43,7 +43,7 @@ impl FastPrefillKernels {
         };
         let kernels = Self {
             qsa_onepass: if crate::runtime_flags::qwen4_qsa_onepass_enabled()
-                && supports_qsa_nax(device)
+                && crate::metal_backend::supports_native_nax(device)
             {
                 static WARNED: std::sync::Once = std::sync::Once::new();
                 crate::runtime_flags::build_default_kernel(
@@ -115,20 +115,4 @@ fn compile_qsa_onepass(device: &Device, source: &str, name: &str) -> Result<Comp
         ));
     }
     Ok(pso)
-}
-
-/// The cooperative tensor lane layout requires Apple family 10. Metal 4
-/// alone also admits older GPUs that emulate the matrix operations.
-#[expect(unsafe_code, reason = "metal-rs 0.33 lacks MTLGPUFamilyApple10")]
-pub(super) fn supports_qsa_nax(device: &Device) -> bool {
-    use metal::objc::runtime::{Sel, BOOL, YES};
-    use metal::objc::Message;
-
-    if !device.supports_family(metal::MTLGPUFamily::Metal4) {
-        return false;
-    }
-    // SAFETY: The borrowed MTLDevice lives through this synchronous call.
-    // supportsFamily: takes an NSInteger (Apple10 = 1010) and returns BOOL.
-    unsafe { device.send_message::<_, BOOL>(Sel::register("supportsFamily:"), (1010_isize,)) }
-        .is_ok_and(|supported| supported == YES)
 }
