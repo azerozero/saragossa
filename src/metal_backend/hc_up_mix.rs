@@ -237,7 +237,7 @@ fn check_up_mix_budget(forced: bool) -> Result<()> {
 fn hc_up_mix_budget_cpu() -> std::result::Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "SARAGOSSA_TEST_HC_UP_MIX_BUDGET";
     const FLAG: &str = "SARAGOSSA_QWEN4_HC_UP_MIX";
-    if let Ok(mode) = std::env::var(CHILD) {
+    if let Some(mode) = crate::runtime_flags::env_var(CHILD) {
         check_up_mix_budget(mode == "forced")?;
         return Ok(());
     }
