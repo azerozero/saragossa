@@ -442,6 +442,59 @@ fn synthetic(run: impl FnOnce() -> Result<()>) -> Result<()> {
 }
 
 #[test]
+#[ignore = "synthetic Metal Q staging, compares context bits on Apple family 10"]
+fn qwen4_qsa_q_hoist_bitwise() -> Result<()> {
+    use crate::runtime_flags::with_qwen4_qsa_q_hoist;
+
+    let executor = MetalExecutor::new()?;
+    let _barriers = crate::metal_backend::install_dispatch_barrier_scope();
+    let run = || {
+        // The first four sparse rows see 2052..=2055 tokens (tails 0..=3).
+        let mut case = Fixture::exact(2051, 3, INDEX.compress)?;
+        if !executor.native_nax {
+            // Hosted Metal without Apple family 10 must keep the fallback.
+            let device = case.arena.device();
+            let fast = case.kernels.prepare_fast_prefill(device)?;
+            assert!(!with_qwen4_qsa_q_hoist(true, || fast.prepare_qsa_bf16_kv(device))?);
+            return Ok(());
+        }
+        case.randomize(false)?;
+        let mirrors = MirrorPlan {
+            tokens: case.position + case.rows,
+            layers: 1,
+        }
+        .allocate(executor.device())?;
+        let mut read = |hoist| -> Result<_> {
+            // Rebuild only the lazy reader. Both runs share Q, KV and block IDs.
+            let device = case.arena.device();
+            let fast = case.kernels.prepare_fast_prefill(device)?;
+            fast.qsa_onepass_bf16_kv = None;
+            assert!(with_qwen4_qsa_q_hoist(hoist, || fast.prepare_qsa_bf16_kv(device))?);
+            let bytes = fast
+                .qsa_onepass_bf16_kv
+                .as_ref()
+                .expect("invariant: prepared bf16 KV reader")
+                .static_threadgroup_memory_length();
+            Ok((bytes, case.output(true, Some((&executor, &mirrors[0])))?))
+        };
+        let (base_bytes, reference) = read(false)?;
+        let (staged_bytes, staged) = read(true)?;
+        assert!(staged_bytes > base_bytes, "expected a separate Q tile");
+        for (i, (a, b)) in reference.iter().zip(&staged).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "tail={} component={}",
+                i / Q,
+                i % Q
+            );
+        }
+        Ok(())
+    };
+    synthetic(|| with_qwen4_qsa_bf16_kv(true, run))
+}
+
+#[test]
 #[ignore = "synthetic Metal oracle, requires Apple family 10 and the GPU lock"]
 fn qwen4_qsa_onepass_oracle() -> Result<()> {
     let executor = MetalExecutor::new()?;
