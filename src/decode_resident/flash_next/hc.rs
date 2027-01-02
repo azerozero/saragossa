@@ -16,7 +16,8 @@ use super::kernels::{FlashNextKernels, HcDecodeKernels};
 use super::ple::encode_rms_norm_1p;
 use super::{dispatch_1d, set_value};
 use crate::metal_backend::{
-    post_dispatch_barrier, HcUpMix, LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers,
+    post_dispatch_barrier, HcMixInput, HcUpMix, LinearNaxInput, MetalExecutor,
+    MetalLinearWeightBuffers,
 };
 use crate::runtime_flags::TiledPrecision;
 use crate::Result;
@@ -152,7 +153,7 @@ impl<'a> HcDecode<'a> {
                 h,
                 f,
                 out,
-                Some(norm),
+                Some((norm, HcNorm::Full)),
                 None,
             )?;
             self.pending_norm = Some(norm);
@@ -545,7 +546,7 @@ pub(crate) fn encode_hc_combine_rows(
 /// Hyper-connection scratch of contiguous rows (`[rows, ...]`), for
 /// [`encode_hc_mix_rows_contig`] and [`encode_hc_combine_rows_contig`].
 pub(crate) struct HcRowsScratch {
-    /// `[rows, width]`.
+    /// `[rows, width]` or its `[rows, hc]` prefix for a compact FAST boundary.
     pub(crate) normed: Buffer,
     /// Optional bf16 mirror, owned by the row batch through down and injection.
     pub(crate) normed_bf16: Option<Buffer>,
@@ -674,14 +675,22 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     )
 }
 
-/// FAST prefill consumes the preceding combine's norm when `norm_ready`.
+/// Layout written by combine for the next site. Standalone norms always
+/// materialize the full row, including the first mix after PLE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HcNorm {
+    Full = 1,
+    Inverse = 2,
+}
+
+/// FAST prefill consumes the preceding combine's norm when available.
 /// Down/injection/Up retain the shared FAST GEMM routing and exact fallbacks.
 #[expect(
     clippy::too_many_arguments,
     reason = "Metal encoding: explicit row buffers"
 )]
 #[allow(clippy::needless_lifetimes)]
-pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder>(
+pub(super) fn encode_hc_mix_rows_contig_fast<'encoder>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
     encoder: &'encoder ComputeCommandEncoderRef,
@@ -691,7 +700,7 @@ pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder>(
     rows: usize,
     h: &BufferRef,
     x: &BufferRef,
-    norm_ready: bool,
+    norm: Option<HcNorm>,
     projection: Option<ProjectionRows>,
     #[cfg(feature = "devtools")] stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
@@ -705,7 +714,7 @@ pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder>(
         rows,
         h,
         x,
-        HcRowMode::Fused { norm_ready },
+        HcRowMode::Fused { norm },
         projection,
         #[cfg(feature = "devtools")]
         stages,
@@ -745,7 +754,7 @@ pub(super) fn encode_hc_seed_rows(
 
 enum HcRowMode {
     Standard { fast: bool },
-    Fused { norm_ready: bool },
+    Fused { norm: Option<HcNorm> },
     Seed,
 }
 
@@ -768,24 +777,42 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     projection: Option<ProjectionRows>,
     #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
-    let (fast, fast_norm_ready, seed) = match mode {
-        HcRowMode::Standard { fast } => (fast, None, false),
-        HcRowMode::Fused { norm_ready } => (true, Some(norm_ready), false),
-        HcRowMode::Seed => (false, None, true),
+    let (fast, fused, norm, seed) = match mode {
+        HcRowMode::Standard { fast } => (fast, false, None, false),
+        HcRowMode::Fused { norm } => (true, true, norm, false),
+        HcRowMode::Seed => (false, false, None, true),
     };
-    let mix = if fast_norm_ready.is_some() {
+    let mix = if fused {
         &kernels.fast_prefill()?.hc_mix_rows_local
     } else {
         &kernels.hc_mix_rows
     };
     let width = dims.width();
     let grid = |x: usize, y: usize, z: usize| MTLSize::new(x as u64, y as u64, z as u64);
-    let mirror = if fast_norm_ready.is_some() {
+    let mirror = if fused {
         scratch.bf16_mirror(kernels, dims, rows)
     } else {
         None
     };
-    let encoder = if fast_norm_ready != Some(true) {
+    let inv_kernels = if norm == Some(HcNorm::Inverse) {
+        Some(
+            kernels
+                .fast_prefill()?
+                .hc_inv
+                .as_ref()
+                .filter(|_| mirror.is_some())
+                .ok_or_else(|| {
+                    crate::InferError::Config(
+                        "missing HC inverse norm pipelines or bf16 mirror".into(),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let inverse = inv_kernels.is_some();
+    let values = if inverse { h } else { &scratch.normed };
+    let encoder = if norm.is_none() {
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
         encode_hc_norm_rows(
@@ -807,7 +834,9 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     // one barrier; keep that dispatch group intact when profiling.
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
-    let mut normed = LinearNaxInput::for_hc(&scratch.normed, rows, width, mirror);
+    // With inverses the checked mirror is the only GEMM operand. The f32
+    // readers below take the residual and reconstruct each value locally.
+    let mut normed = LinearNaxInput::for_hc(values, rows, width, mirror);
     let mut project_normed = |weight: &MetalLinearWeightBuffers, output: &BufferRef| {
         if let Some(plan) = projection {
             #[cfg(test)]
@@ -835,7 +864,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     } else {
         if fast {
             executor.validate_linear_fallback_buffers(
-                &scratch.normed,
+                values,
                 rows,
                 width,
                 &weights.down,
@@ -860,7 +889,8 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
                 && *packed_cols % DOWN_CHUNKS == 0
                 && *packed_cols * 4 == *in_dim =>
             {
-                let (pipeline, down_grid) = if hc_down_ob_enabled() {
+                let ob = hc_down_ob_enabled();
+                let (pipeline, down_grid) = if ob {
                     (
                         &kernels.qmv_u8_splitk_rows_ob,
                         grid(DOWN_CHUNKS, out_dim.div_ceil(32), rows.div_ceil(4)),
@@ -871,8 +901,8 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
                         grid(DOWN_CHUNKS, out_dim.div_ceil(8), rows.div_ceil(8)),
                     )
                 };
-                encoder.bind_pipeline(pipeline)?;
-                encoder.set_buffer(0, Some(&scratch.normed), 0);
+                encoder.bind_pipeline(inv_kernels.map_or(pipeline, |k| &k.down))?;
+                encoder.set_buffer(0, Some(values), 0);
                 encoder.set_buffer(1, Some(packed), *packed_offset);
                 encoder.set_buffer(2, Some(scales), *scales_offset);
                 encoder.set_buffer(3, Some(biases), *biases_offset);
@@ -888,7 +918,13 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
                     ],
                 );
                 set_value(&encoder, 6, &(DOWN_CHUNKS as u32));
-                set_value(&encoder, 7, &(rows as u32));
+                if inverse {
+                    set_value(&encoder, 7, &[rows as u32, u32::from(ob)]);
+                    encoder.set_buffer(8, Some(&scratch.normed), 0);
+                    encoder.set_buffer(9, Some(&weights.norm), 0);
+                } else {
+                    set_value(&encoder, 7, &(rows as u32));
+                }
                 encoder.profile_dispatch();
                 encoder.dispatch_thread_groups(down_grid, MTLSize::new(256, 1, 1));
                 DOWN_CHUNKS
@@ -941,12 +977,18 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
             );
             dispatch_1d(encoder, rows * dims.hc * INJECT_CHUNKS);
         } else {
-            encoder.bind_pipeline(&kernels.hc_inject_partial_rows)?;
-            encoder.set_buffer(0, Some(&scratch.normed), 0);
+            encoder.bind_pipeline(
+                inv_kernels.map_or(&kernels.hc_inject_partial_rows, |k| &k.inject),
+            )?;
+            encoder.set_buffer(0, Some(values), 0);
             encoder.set_buffer(1, Some(inject), 0);
             encoder.set_buffer(2, Some(&scratch.inject), 0);
             set_value(&encoder, 3, &[width as u32, INJECT_CHUNKS as u32]);
             set_value(&encoder, 4, &(dims.hc as u32));
+            if inverse {
+                encoder.set_buffer(5, Some(&scratch.normed), 0);
+                encoder.set_buffer(6, Some(&weights.norm), 0);
+            }
             encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 grid(INJECT_CHUNKS, dims.hc, rows),
@@ -987,7 +1029,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     // Only the ordinary FAST row site may bypass the canonical up buffer.
     // Seed, strict verification and the shared projection oracle retain it.
     if let Some(up_mix) = weights.up_mix.as_ref().filter(|_| {
-        fast_norm_ready.is_some()
+        fused
             && projection.is_none()
             && rows >= HcUpMix::MIN_ROWS
             && HcUpMix::requested(dims.hc, dims.hidden, dims.lowrank)
@@ -997,7 +1039,16 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
         // NOTE: Fusion writes only f32 x. Any future consumer of mix side
         // outputs (such as a bf16 copy of x) must disable fusion here or
         // have the fused kernel emit those outputs too.
-        return up_mix.encode(executor, encoder, &scratch.low, &scratch.normed, x, rows);
+        let input = if inverse {
+            HcMixInput::Inverse {
+                residual: h,
+                inv: &scratch.normed,
+                gain: &weights.norm,
+            }
+        } else {
+            HcMixInput::Normalized(&scratch.normed)
+        };
+        return up_mix.encode(executor, encoder, &scratch.low, input, x, rows);
     }
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "up")?;
@@ -1064,10 +1115,20 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "mix")?;
     encoder.bind_pipeline(mix)?;
-    encoder.set_buffer(0, Some(&scratch.normed), 0);
+    encoder.set_buffer(0, Some(values), 0);
     encoder.set_buffer(1, Some(&scratch.up), 0);
     encoder.set_buffer(2, Some(x), 0);
-    set_value(&encoder, 3, &[dims.hidden as u32, dims.hc as u32]);
+    if fused {
+        set_value(
+            &encoder,
+            3,
+            &[dims.hidden as u32, dims.hc as u32, u32::from(inverse), 0],
+        );
+        encoder.set_buffer(4, Some(&scratch.normed), 0);
+        encoder.set_buffer(5, Some(&weights.norm), 0);
+    } else {
+        set_value(&encoder, 3, &[dims.hidden as u32, dims.hc as u32]);
+    }
     encoder.profile_dispatch();
     encoder.dispatch_thread_groups(
         grid(dims.hidden.div_ceil(256), rows, 1),
@@ -1124,7 +1185,7 @@ pub(crate) fn hc_combine_norm_supported(dims: HcDims) -> bool {
     clippy::too_many_arguments,
     reason = "Metal encoding: explicit row buffers"
 )]
-pub(crate) fn encode_hc_combine_norm_rows(
+pub(super) fn encode_hc_combine_norm_rows(
     kernels: &FlashNextKernels,
     encoder: impl DispatchEncoder,
     scratch: &HcRowsScratch,
@@ -1133,11 +1194,37 @@ pub(crate) fn encode_hc_combine_norm_rows(
     h: &BufferRef,
     f: &BufferRef,
     out: &BufferRef,
-    next_norm: Option<&BufferRef>,
-) -> Result<()> {
-    let mirror = next_norm.and_then(|_| scratch.bf16_mirror(kernels, dims, rows));
+    next: Option<&HcWeights>,
+) -> Result<Option<HcNorm>> {
+    let fast = kernels.fast_prefill()?;
+    let mirror = next.and_then(|_| scratch.bf16_mirror(kernels, dims, rows));
+    let next_norm = next.map(|weights| {
+        // The mirror guarantees four 2048-wide streams. Only compact a site
+        // whose exact down fallback also knows how to read that layout.
+        let inverse = mirror.is_some()
+            && fast.hc_inv.is_some()
+            && crate::runtime_flags::qwen4_hc_inv_norm()
+            && matches!(
+                &weights.down,
+                MetalLinearWeightBuffers::AffineQuantized {
+                    bits: 8,
+                    group_size: 64,
+                    in_dim: 8192,
+                    packed_cols: 2048,
+                    ..
+                }
+            );
+        (
+            &*weights.norm,
+            if inverse {
+                HcNorm::Inverse
+            } else {
+                HcNorm::Full
+            },
+        )
+    });
     encode_combine_norm(
-        &kernels.fast_prefill()?.hc_combine_norm_rows,
+        &fast.hc_combine_norm_rows,
         encoder,
         &scratch.inject,
         &scratch.normed,
@@ -1149,7 +1236,7 @@ pub(crate) fn encode_hc_combine_norm_rows(
         next_norm,
         mirror.map(|buffer| &**buffer),
     )?;
-    Ok(())
+    Ok(next_norm.map(|(_, layout)| layout))
 }
 
 /// Shared binding layout. Decode never requests the optional bf16 copy.
@@ -1167,7 +1254,7 @@ fn encode_combine_norm(
     h: &BufferRef,
     f: &BufferRef,
     out: &BufferRef,
-    next_norm: Option<&BufferRef>,
+    next_norm: Option<(&BufferRef, HcNorm)>,
     mirror: Option<&BufferRef>,
 ) -> crate::Result<()> {
     debug_assert!(hc_combine_norm_supported(dims));
@@ -1183,10 +1270,10 @@ fn encode_combine_norm(
             dims.hidden as u32,
             dims.hc as u32,
             INJECT_CHUNKS as u32,
-            u32::from(next_norm.is_some()),
+            next_norm.map_or(0, |(_, layout)| layout as u32),
         ],
     );
-    encoder.set_buffer(5, Some(next_norm.unwrap_or(h)), 0);
+    encoder.set_buffer(5, Some(next_norm.map_or(h, |(norm, _)| norm)), 0);
     encoder.set_buffer(6, Some(normed), 0);
     set_value(&encoder, 7, &dims.eps);
     encoder.set_buffer(8, Some(mirror.unwrap_or(normed)), 0);

@@ -70,7 +70,7 @@ pub(crate) use encoder_stage::{at_encoder_stage, EncoderStageHook};
 pub(crate) use encoder_stage::{capture_dispatch_paths, time_encoder_stages};
 mod flags;
 mod hc_up_mix;
-pub(crate) use hc_up_mix::HcUpMix;
+pub(crate) use hc_up_mix::{HcMixInput, HcUpMix};
 mod kernel_timing;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use kernel_timing::device_counter_sets;

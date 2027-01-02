@@ -4,8 +4,9 @@ using namespace metal;
 
 // Injection, partial sums: `partial[s, c] = Σ_{d ∈ slice c} W[s, d]·n[d]`,
 // one contiguous slice of about `width / chunks` values per threadgroup (256).
+template <typename Input>
 static inline void hc_inject_partial(
-    device const float* normed, device const float* w, device float* partial, uint2 dims,
+    Input normed, device const float* w, device float* partial, uint2 dims,
     uint tid, uint lane, uint simd, uint2 tg, threadgroup float* shared
 ) {
     const uint width = dims.x;

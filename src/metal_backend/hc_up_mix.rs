@@ -14,6 +14,16 @@ const SLICE: usize = 16;
 const THREADS: u64 = 128;
 const KERNEL: &str = "flash_next_hc_up_mix";
 
+/// The fused epilogue needs the original f32 values, even with a bf16 mirror.
+pub(crate) enum HcMixInput<'a> {
+    Normalized(&'a BufferRef),
+    Inverse {
+        residual: &'a BufferRef,
+        inv: &'a BufferRef,
+        gain: &'a BufferRef,
+    },
+}
+
 /// The three planes have the same output permutation and unchanged K order.
 pub(crate) struct HcUpMix {
     pso: ComputePipelineState,
@@ -121,7 +131,10 @@ impl HcUpMix {
                 "{}{}\n{}",
                 flags::nax_source_prelude(),
                 executor.na_source,
-                include_str!("hc_up_mix.metal")
+                concat!(
+                    include_str!("hc_inv_norm.metal"),
+                    include_str!("hc_up_mix.metal")
+                )
             );
             let library = compile_library(&executor.device, &source, false, KERNEL)?;
             pipeline(&library, &executor.device, KERNEL)
@@ -160,14 +173,24 @@ impl HcUpMix {
         executor: &MetalExecutor,
         encoder: impl DispatchEncoder,
         low: &BufferRef,
-        normed: &BufferRef,
+        norm: HcMixInput<'_>,
         x: &BufferRef,
         rows: usize,
     ) -> Result<()> {
+        let (values, inv, gain, reconstruct) = match norm {
+            HcMixInput::Normalized(n) => (n, n, n, false),
+            HcMixInput::Inverse {
+                residual,
+                inv,
+                gain,
+            } => (residual, inv, gain, true),
+        };
         if rows == 0
             || rows > u32::MAX as usize / WIDTH
             || low.length() < (rows * RANK * 4) as u64
-            || normed.length() < (rows * WIDTH * 4) as u64
+            || values.length() < (rows * WIDTH * 4) as u64
+            || inv.length() < (rows * STREAMS * 4) as u64
+            || gain.length() < (WIDTH * 4) as u64
             || x.length() < (rows * HIDDEN * 4) as u64
         {
             return Err(InferError::Dimension("HC up/mix row span".into()));
@@ -175,13 +198,20 @@ impl HcUpMix {
         let mut input = LinearNaxInput::new(low, rows, RANK);
         let lhs = input.bf16_input(executor, encoder)?;
         encoder.bind_pipeline(&self.pso)?;
-        for (index, buffer) in [&**lhs, &self.packed, &self.scales, &self.biases, normed, x]
+        for (index, buffer) in [&**lhs, &self.packed, &self.scales, &self.biases, values, x]
             .into_iter()
             .enumerate()
         {
             encoder.set_buffer(index as u64, Some(buffer), 0);
         }
-        byte_helpers::set_u32_bytes(&encoder, 6, &[rows as u32], "HC up/mix rows")?;
+        byte_helpers::set_u32_bytes(
+            &encoder,
+            6,
+            &[rows as u32, u32::from(reconstruct)],
+            "HC up/mix rows",
+        )?;
+        encoder.set_buffer(7, Some(inv), 0);
+        encoder.set_buffer(8, Some(gain), 0);
         encoder.observe(|| {
             profile_dispatch_shape(DispatchProfileShape::matmul(
                 KERNEL, rows, RANK, WIDTH, 64, 8,

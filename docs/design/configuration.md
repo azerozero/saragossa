@@ -374,6 +374,15 @@ bitwise equal digests with fusion on and off.
 | 4k (real-text token IDs) | 1.054× | [1.015, 1.095] | 0.014 |
 | 32k (33 distinct token IDs) | 1.039× | [1.038, 1.041] | 0.0005 |
 
+Set `SARAGOSSA_QWEN4_HC_INV_NORM=1` before startup to try compact HC
+normalization during FAST prefill. It defaults off. At eligible boundaries
+with four 2048-wide streams, a bf16 mirror and u8 gs64 down weights, combine
+writes four f32 inverse RMS values per token in place of 8192 normalized
+values. It keeps the f32 residual and bf16 mirror. Tiled down and injection
+read the mirror. Their f32 fallbacks and the stream mix reconstruct
+`(h * inv) * (1 + w)` from the residual. The first site and the site after
+PLE still need full norm scratch, so the allocation size is unchanged.
+
 ### Flash-Next decode scheduling
 
 The `exact` preset disables both encode-ahead and three-dispatch MoE decode.

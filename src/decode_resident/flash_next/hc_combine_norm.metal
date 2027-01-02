@@ -2,7 +2,7 @@
 // its injection reduction/sigmoid is evaluated once. Up to 4096 columns stay
 // local (four values per thread), with the original 1024-thread RMS tree.
 // Always materialize the residual: the next branch still needs it.
-// dims = (hidden, hc, injection chunks, has next norm).
+// dims.w = 0 for no next norm, 1 for full f32, 2 for per-stream inverses.
 kernel void flash_next_hc_combine_norm_rows_f32(
     device const float* h [[buffer(0)]],
     device const float* partial [[buffer(1)]],
@@ -44,9 +44,10 @@ kernel void flash_next_hc_combine_norm_rows_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float total = simd_sum(lane < 32u ? sums[lane] : 0.0f);
     const float inv = 1.0f / sqrt(total / float(hidden) + eps);
+    if (dims.w == 2u && tid == 0u) normed[tg.y * dims.y + tg.x] = inv;
     for (uint col = tid; col < hidden; col += 1024u) {
         const float v = (values[col / 1024u] * inv) * (1.0f + norm[tg.x * hidden + col]);
-        normed[base + col] = v;
+        if (dims.w == 1u) normed[base + col] = v;
         // Same native bfloat cast as f32_to_bf16, with no residual rounding.
         if (write_mirror != 0u) mirror[base + col] = bfloat(v);
     }

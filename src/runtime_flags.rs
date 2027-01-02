@@ -1252,6 +1252,46 @@ pub(crate) fn with_qwen4_hc_up_mix<R>(enabled: bool, run: impl FnOnce() -> R) ->
     with_test_override(&QWEN4_HC_UP_MIX_TEST_OVERRIDE, enabled, run)
 }
 
+/// Store per-stream RMS inverses at eligible FAST HC boundaries.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_inv_norm() -> bool {
+    if !qwen4_prefill_fast() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_HC_INV_NORM_TEST_OVERRIDE.get() {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| qwen4_hc_inv_norm_value(env_var("SARAGOSSA_QWEN4_HC_INV_NORM").as_deref()))
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_hc_inv_norm_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value).unwrap_or(false)
+}
+
+#[test]
+fn qwen4_hc_inv_norm_requires_opt_in() {
+    for value in [None, Some(""), Some("0"), Some("off"), Some("invalid")] {
+        assert!(!qwen4_hc_inv_norm_value(value), "{value:?}");
+    }
+    for value in ["1", "on", " true "] {
+        assert!(qwen4_hc_inv_norm_value(Some(value)), "{value:?}");
+    }
+    #[cfg(gpu_metal)]
+    with_qwen4_hc_inv_norm(true, || {
+        with_qwen4_prefill_fast(false, || assert!(!qwen4_hc_inv_norm()));
+        with_qwen4_prefill_fast(true, || assert!(qwen4_hc_inv_norm()));
+    });
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_hc_inv_norm<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_HC_INV_NORM_TEST_OVERRIDE, enabled, run)
+}
+
 /// Emit the shared bf16 input in the HC normalization epilogue.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_bf16_mirror() -> bool {
@@ -1263,6 +1303,7 @@ pub(crate) fn qwen4_hc_bf16_mirror() -> bool {
 thread_local! {
     static QWEN4_HC_DOWN_TILE_TEST_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
     static QWEN4_HC_UP_MIX_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_HC_INV_NORM_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_TEST_OVERRIDE: Cell<Option<[bool; 1]>> = const { Cell::new(None) };
 }
 

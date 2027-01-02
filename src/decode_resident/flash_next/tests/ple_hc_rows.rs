@@ -343,7 +343,7 @@ fn hc_combine_norm_and_local_mix_match_reference_bits() -> Result<()> {
             let command = queue.new_command_buffer();
             let encoder = command.new_compute_command_encoder();
             encode_hc_combine_rows_contig(&kernels, encoder, &old, dims, rows, &h, &f, &old_out)?;
-            encode_hc_combine_norm_rows(
+            let norm = encode_hc_combine_norm_rows(
                 &kernels,
                 encoder,
                 &new,
@@ -352,7 +352,7 @@ fn hc_combine_norm_and_local_mix_match_reference_bits() -> Result<()> {
                 &h,
                 &f,
                 &new_out,
-                fuse_norm.then_some(&*weights.norm),
+                fuse_norm.then_some(&weights),
             )?;
             with_row_exact_matmuls(|| -> Result<()> {
                 encode_hc_mix_rows_contig(
@@ -380,7 +380,7 @@ fn hc_combine_norm_and_local_mix_match_reference_bits() -> Result<()> {
                     rows,
                     &new_out,
                     &new_x,
-                    fuse_norm,
+                    norm,
                     None,
                     #[cfg(feature = "devtools")]
                     None,
