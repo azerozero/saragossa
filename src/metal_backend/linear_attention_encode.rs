@@ -27,6 +27,23 @@ pub(crate) fn linear_nax_hv32_calls() -> usize {
 
 const LINEAR_ATTN_TG_WIDTH: u64 = 32;
 
+impl LinearAttentionStepSpec {
+    pub(super) fn rms_gate_batch_dims(self, batch: usize, bf16: bool) -> Result<[u32; 3]> {
+        // A direct projection is already expecting packed input. Writing f32
+        // here would leave it reading the wrong layout.
+        if bf16 && !self.l2_qk_sigmoid_gate {
+            return Err(InferError::Config(
+                "bf16 linear-attention RMS output requires the sigmoid gate".into(),
+            ));
+        }
+        Ok([
+            checked_u32(self.num_value_heads, "linear-attn value heads")?,
+            checked_u32(self.value_head_dim, "linear-attn value head dim")?,
+            checked_u32(batch, "linear-attn rms batch")?,
+        ])
+    }
+}
+
 /// One nonempty chunk of a stateful f32 scan. The caller supplies the initial
 /// SSM `[heads, values, keys]` and receives the final SSM in the same buffer.
 /// Each workgroup owns disjoint state rows until writeback. Only the valid
@@ -1617,13 +1634,8 @@ impl MetalExecutor {
         spec: LinearAttentionStepSpec,
         bf16: bool,
     ) -> Result<()> {
-        let dims = [
-            checked_u32(spec.num_value_heads, "linear-attn value heads")?,
-            checked_u32(spec.value_head_dim, "linear-attn value head dim")?,
-            checked_u32(batch, "linear-attn rms batch")?,
-        ];
+        let dims = spec.rms_gate_batch_dims(batch, bf16)?;
         encoder.bind_pipeline(if bf16 {
-            debug_assert!(spec.l2_qk_sigmoid_gate);
             let name = "linear_attn_rms_gate_sigmoid_batch_dv128_bf16";
             encoder.observe(|| trace_dispatch_path(name, batch, spec.num_value_heads, 128));
             cached_pipeline(&self.dn_rms_gate_bf16, || {
