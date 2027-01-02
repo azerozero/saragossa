@@ -23,6 +23,24 @@ fn production_spec() -> LinearAttentionStepSpec {
 }
 
 #[test]
+fn dn_rms_gate_bf16_requires_sigmoid_cpu() -> Result<()> {
+    let sigmoid = production_spec();
+    let silu = LinearAttentionStepSpec {
+        l2_qk_sigmoid_gate: false,
+        ..sigmoid
+    };
+    assert_eq!(sigmoid.rms_gate_batch_dims(65, true)?, [32, 128, 65]);
+    for spec in [sigmoid, silu] {
+        assert_eq!(spec.rms_gate_batch_dims(65, false)?, [32, 128, 65]);
+    }
+    assert!(matches!(
+        silu.rms_gate_batch_dims(65, true),
+        Err(InferError::Config(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn dn_u8_gemm_scope_cpu() {
     use crate::metal_backend::dn_prefill::u8_gemm;
     use crate::runtime_flags::{with_dn_u8_gemm, with_qwen4_prefill_fast, DnU8Gemm};

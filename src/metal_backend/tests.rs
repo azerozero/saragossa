@@ -16,6 +16,7 @@ mod long_prefill_bench;
 mod micro;
 mod moe_decode_fast;
 mod moe_segments;
+mod no_cast;
 mod qwen_ops;
 
 #[cfg(feature = "tts")]

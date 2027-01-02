@@ -15,6 +15,26 @@ static inline void hc_mix(
     x[d] = acc / float(hc);
 }
 
+// Same reduction and SiLU as hc_silu_scale, followed by the native
+// f32_to_bf16 conversion. Only fused HC up/mix consumes this low rank.
+kernel void flash_next_hc_silu_scale_rows_bf16(
+    device const float* partial [[buffer(0)]],
+    device bfloat* low [[buffer(1)]],
+    constant uint& n [[buffer(2)]],
+    constant float& hc [[buffer(3)]],
+    constant uint& chunks [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= n) return;
+    const uint i = gid.y * n + gid.x;
+    float sum = 0.0f;
+    for (uint c = 0u; c < chunks; ++c) {
+        sum += partial[i * chunks + c];
+    }
+    const float v = sum / hc;
+    low[i] = bfloat(v * (1.0f / (1.0f + exp(-v))));
+}
+
 // FAST row mix: keep the four streams in registers, retaining the scalar
 // sigmoid and left-to-right accumulation of hc_mix. Other stream counts
 // use the original body. Decode and the non-FAST row twin stay unchanged.

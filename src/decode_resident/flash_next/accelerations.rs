@@ -66,6 +66,7 @@ fn settings(skinny: bool, moe_available: bool) -> Value {
     let ops = flags::qwen4_ops();
     let [pipelined, prework] = flags::qwen4_dn_requested();
     setting!("QWEN4_PREFILL_FAST", fast);
+    setting!("QWEN4_PREFILL_NO_CAST", flags::qwen4_prefill_no_cast());
     setting!(
         "QWEN4_NGRAM_PREFETCH",
         Qwen4ExpCheckpoint::ngram_prefetch_enabled()
@@ -429,6 +430,7 @@ mod tests {
             );
             command
                 .env("SARAGOSSA_QWEN4_PREFILL_FAST", "1")
+                .env("SARAGOSSA_QWEN4_PREFILL_NO_CAST", "1")
                 .env("SARAGOSSA_QWEN4_QSA_SCORE_TILE", "4x8")
                 .env("SARAGOSSA_QWEN4_OPS_SCAN", "0")
                 .env("SARAGOSSA_OPS_SCAN", "1")
@@ -474,6 +476,10 @@ mod tests {
         }
         assert_eq!(
             args["SARAGOSSA_QWEN4_PREFILL_FAST"],
+            json!({"value":true,"source":"env"})
+        );
+        assert_eq!(
+            args["SARAGOSSA_QWEN4_PREFILL_NO_CAST"],
             json!({"value":true,"source":"env"})
         );
         assert_eq!(

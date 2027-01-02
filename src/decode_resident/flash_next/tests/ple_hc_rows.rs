@@ -385,6 +385,7 @@ fn hc_combine_norm_and_local_mix_match_reference_bits() -> Result<()> {
                     #[cfg(feature = "devtools")]
                     None,
                 )
+                .map(|_| ())
             })?;
             encoder.end_encoding();
             commit_and_wait(command)?;

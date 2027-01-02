@@ -93,7 +93,19 @@ impl MetalExecutor {
         in_dim: usize,
         projections: impl Iterator<Item = (&'a MetalLinearWeightBuffers, &'a BufferRef)>,
     ) -> Result<()> {
-        let mut converted = None;
+        self.encode_shared_projections_with_mirror(encoder, input, rows, in_dim, None, projections)
+    }
+
+    pub(crate) fn encode_shared_projections_with_mirror<'a>(
+        &self,
+        encoder: impl DispatchEncoder,
+        input: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        mirror: Option<&Buffer>,
+        projections: impl Iterator<Item = (&'a MetalLinearWeightBuffers, &'a BufferRef)>,
+    ) -> Result<()> {
+        let mut prepared = LinearNaxInput::with_mirror(input, rows, in_dim, mirror);
         for (weight, output) in projections {
             match (weight, self.na_gemm_coop_qb_tiled.as_ref()) {
                 (
@@ -114,15 +126,7 @@ impl MetalExecutor {
                     && self.affine_projection_kernel(weight, rows, true)
                         == Some(AffineMatmulKernel::QmmNaFusedTiledU8) =>
                 {
-                    let lhs = match &mut converted {
-                        Some(lhs) => lhs,
-                        slot @ None => {
-                            let len = checked_len(rows, in_dim, "shared projection lhs")?;
-                            let buffer = self.private_bf16_buffer(len, TILED_U8_LHS)?;
-                            self.encode_f32_to_bf16(encoder, input, &buffer, len)?;
-                            slot.insert(buffer)
-                        }
-                    };
+                    let lhs = prepared.bf16_input(self, encoder)?;
                     self.dispatch_affine_qmm_na_tiled_gs64(
                         encoder,
                         pso,
@@ -2403,14 +2407,37 @@ impl MetalExecutor {
         output_buffer: &BufferRef,
         len: usize,
     ) -> Result<()> {
+        self.encode_swiglu_rows(encoder, gate_buffer, up_buffer, output_buffer, len, false)
+    }
+
+    pub(super) fn encode_swiglu_rows(
+        &self,
+        encoder: impl DispatchEncoder,
+        gate_buffer: &BufferRef,
+        up_buffer: &BufferRef,
+        output_buffer: &BufferRef,
+        len: usize,
+        bf16: bool,
+    ) -> Result<()> {
         let len_u32 = checked_u32(len, "swiglu len")?;
-        encoder.bind_pipeline(&self.swiglu_f32)?;
+        let (pso, name) = if bf16 {
+            let name = "swiglu_bf16";
+            (
+                cached_pipeline(&self.swiglu_bf16, || {
+                    pipelines::pipeline(&self.library, &self.device, name)
+                })?,
+                name,
+            )
+        } else {
+            (&self.swiglu_f32, "swiglu_f32")
+        };
+        encoder.bind_pipeline(pso)?;
         encoder.set_buffer(0, Some(gate_buffer), 0);
         encoder.set_buffer(1, Some(up_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
         set_u32_bytes(&encoder, 3, &[len_u32], "swiglu_len")?;
-        encoder.observe(|| trace_dispatch_path("swiglu_f32", len, 1, 0));
-        self.dispatch_1d(encoder, &self.swiglu_f32, len)
+        encoder.observe(|| trace_dispatch_path(name, len, 1, 0));
+        self.dispatch_1d(encoder, pso, len)
     }
 
     /// Encodes `out = gelu_tanh(gate) * up` element by element.

@@ -672,6 +672,7 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
         #[cfg(feature = "devtools")]
         stages,
     )
+    .map(|_| ())
 }
 
 /// FAST prefill consumes the preceding combine's norm when `norm_ready`.
@@ -681,12 +682,12 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     reason = "Metal encoding: explicit row buffers"
 )]
 #[allow(clippy::needless_lifetimes)]
-pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder>(
+pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder, 'scratch>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
     encoder: &'encoder ComputeCommandEncoderRef,
     weights: &HcWeights,
-    scratch: &HcRowsScratch,
+    scratch: &'scratch HcRowsScratch,
     dims: HcDims,
     rows: usize,
     h: &BufferRef,
@@ -694,7 +695,7 @@ pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder>(
     norm_ready: bool,
     projection: Option<ProjectionRows>,
     #[cfg(feature = "devtools")] stages: Option<&mut EncoderStageHook<'encoder, '_>>,
-) -> Result<()> {
+) -> Result<Option<&'scratch Buffer>> {
     encode_hc_mix_rows_contig_impl(
         kernels,
         executor,
@@ -741,6 +742,7 @@ pub(super) fn encode_hc_seed_rows(
         #[cfg(feature = "devtools")]
         None,
     )
+    .map(|_| ())
 }
 
 enum HcRowMode {
@@ -754,12 +756,12 @@ enum HcRowMode {
     reason = "Metal encoding: explicit row buffers"
 )]
 #[allow(clippy::needless_lifetimes)]
-fn encode_hc_mix_rows_contig_impl<'encoder>(
+fn encode_hc_mix_rows_contig_impl<'encoder, 'scratch>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
     encoder: impl StageEncoder<'encoder>,
     weights: &HcWeights,
-    scratch: &HcRowsScratch,
+    scratch: &'scratch HcRowsScratch,
     dims: HcDims,
     rows: usize,
     h: &BufferRef,
@@ -767,7 +769,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     mode: HcRowMode,
     projection: Option<ProjectionRows>,
     #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
-) -> Result<()> {
+) -> Result<Option<&'scratch Buffer>> {
     let (fast, fast_norm_ready, seed) = match mode {
         HcRowMode::Standard { fast } => (fast, None, false),
         HcRowMode::Fused { norm_ready } => (true, Some(norm_ready), false),
@@ -972,7 +974,24 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     post_dispatch_barrier(&encoder);
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "silu/scale")?;
-    encoder.bind_pipeline(&kernels.hc_silu_scale_rows)?;
+    // Down and injection have finished reading the norm mirror. Reuse its
+    // prefix for contiguous [rows, hidden] until the next HC combine.
+    // No mirror escapes an unfused site.
+    let up_mix = weights.up_mix.as_ref().filter(|_| {
+        fast_norm_ready.is_some()
+            && projection.is_none()
+            && rows >= HcUpMix::MIN_ROWS
+            && HcUpMix::requested(dims.hc, dims.hidden, dims.lowrank)
+    });
+    let (branch, silu) = if up_mix.is_some_and(HcUpMix::can_mirror) {
+        match (mirror, &kernels.fast_prefill()?.hc_silu_scale_rows_bf16) {
+            (Some(buffer), Some(pso)) => (Some(buffer), pso),
+            _ => (None, &kernels.hc_silu_scale_rows),
+        }
+    } else {
+        (None, &kernels.hc_silu_scale_rows)
+    };
+    encoder.bind_pipeline(silu)?;
     encoder.set_buffer(0, Some(&scratch.down_partial), 0);
     encoder.set_buffer(1, Some(&scratch.low), 0);
     set_value(&encoder, 2, &(dims.lowrank as u32));
@@ -984,20 +1003,18 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
         MTLSize::new(256, 1, 1),
     );
     post_dispatch_barrier(&encoder);
-    // Only the ordinary FAST row site may bypass the canonical up buffer.
-    // Seed, strict verification and the shared projection oracle retain it.
-    if let Some(up_mix) = weights.up_mix.as_ref().filter(|_| {
-        fast_norm_ready.is_some()
-            && projection.is_none()
-            && rows >= HcUpMix::MIN_ROWS
-            && HcUpMix::requested(dims.hc, dims.hidden, dims.lowrank)
-    }) {
+    if let Some(up_mix) = up_mix {
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "up/mix")?;
-        // NOTE: Fusion writes only f32 x. Any future consumer of mix side
-        // outputs (such as a bf16 copy of x) must disable fusion here or
-        // have the fused kernel emit those outputs too.
-        return up_mix.encode(executor, encoder, &scratch.low, &scratch.normed, x, rows);
+        up_mix.encode(
+            executor,
+            encoder,
+            &scratch.low,
+            [&scratch.normed, x],
+            rows,
+            branch.map(|b| &**b),
+        )?;
+        return Ok(branch);
     }
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "up")?;
@@ -1074,7 +1091,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
         MTLSize::new(256, 1, 1),
     );
     post_dispatch_barrier(&encoder);
-    Ok(())
+    Ok(None)
 }
 
 /// [`encode_hc_combine_rows`] on contiguous rows: `out = combine(h, f)` with

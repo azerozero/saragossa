@@ -34,6 +34,35 @@ pub(super) struct U8TiledPlan {
     pub(super) pipeline: usize,
 }
 
+/// Pin the consumer before its producer repurposes an f32 scratch slot as
+/// packed bf16. Once produced, this input must never reach an f32 fallback.
+pub(super) struct Bf16Projection<'a> {
+    view: U8TiledWeight<'a>,
+    plan: U8TiledPlan,
+    rows: usize,
+    kernel: Option<(&'static str, &'a ComputePipelineState)>,
+}
+
+impl Bf16Projection<'_> {
+    pub(super) fn encode(
+        self,
+        executor: &MetalExecutor,
+        encoder: impl DispatchEncoder,
+        input: &BufferRef,
+        output: &BufferRef,
+    ) -> Result<()> {
+        executor.dispatch_u8_kernel(
+            encoder,
+            input,
+            &self.view,
+            output,
+            self.rows.into(),
+            self.plan,
+            self.kernel,
+        )
+    }
+}
+
 /// A checked affine buffer view, shared by the linear and prepared QSA paths.
 pub(super) struct U8TiledWeight<'a> {
     pub(super) packed: &'a BufferRef,
@@ -228,9 +257,54 @@ impl MetalExecutor {
         self.u8_tiled_plan(&view, rows, narrow, vector, qwen4_u8_split_k())
     }
 
+    /// Reuse the same FAST plan and, for DeltaNet, the same optional
+    /// schedule as the ordinary f32-input dispatcher.
+    pub(super) fn bf16_projection<'a>(
+        &'a self,
+        weight: &'a MetalLinearWeightBuffers,
+        rows: usize,
+        k: usize,
+        mode: Option<DnU8Gemm>,
+    ) -> Result<Option<Bf16Projection<'a>>> {
+        if verify_strict_active() || !crate::runtime_flags::qwen4_prefill_no_cast() {
+            return Ok(None);
+        }
+        let Some(plan) = self.fast_u8_linear_plan(weight, rows) else {
+            return Ok(None);
+        };
+        let Some(view) = U8TiledWeight::from_weight(weight).filter(|v| v.k == k) else {
+            return Ok(None);
+        };
+        let kernel = self.dn_kernel(mode, plan, &view)?;
+        Ok(Some(Bf16Projection {
+            view,
+            plan,
+            rows,
+            kernel,
+        }))
+    }
+
     /// NOTE: Only substitute the aligned, unsplit gs64 vector kernel. This
     /// keeps the existing loader and unroll switches, view checks and scratch
     /// budget authoritative for both joined and separate QKV and Z weights.
+    fn dn_kernel(
+        &self,
+        mode: Option<DnU8Gemm>,
+        plan: U8TiledPlan,
+        view: &U8TiledWeight<'_>,
+    ) -> Result<Option<(&'static str, &ComputePipelineState)>> {
+        match mode {
+            Some(mode)
+                if plan.pipeline == U8_UNROLL_BASE
+                    && plan.split_k == 1
+                    && matches!((view.n, view.k), (12288 | 8192 | 4096, 2048) | (2048, 4096)) =>
+            {
+                self.dn_u8_pipeline(mode)
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn encode_dn_projection(
         &self,
         encoder: impl DispatchEncoder,
@@ -240,17 +314,14 @@ impl MetalExecutor {
         mode: Option<DnU8Gemm>,
     ) -> Result<()> {
         let (input, [rows, k]) = prepared.source();
-        let candidate = mode.and_then(|mode| {
-            let plan = self.fast_u8_linear_plan(weight, rows)?;
-            let view = U8TiledWeight::from_weight(weight)?;
-            (plan.pipeline == U8_UNROLL_BASE
-                && plan.split_k == 1
-                && matches!((view.n, view.k), (12288 | 8192 | 4096, 2048) | (2048, 4096)))
-            .then_some((mode, plan, view))
-        });
-        if let Some((mode, plan, view)) = candidate {
-            self.validate_linear_fallback_buffers(input, rows, k, weight, output)?;
-            if let Some(kernel) = self.dn_u8_pipeline(mode)? {
+        if let Some((plan, view)) = mode.and_then(|_| {
+            Some((
+                self.fast_u8_linear_plan(weight, rows)?,
+                U8TiledWeight::from_weight(weight)?,
+            ))
+        }) {
+            if let Some(kernel) = self.dn_kernel(mode, plan, &view)? {
+                self.validate_linear_fallback_buffers(input, rows, k, weight, output)?;
                 let lhs = prepared.bf16_input(self, encoder)?;
                 return self.dispatch_u8_kernel(
                     encoder,

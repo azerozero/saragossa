@@ -27,6 +27,23 @@ pub(crate) fn linear_nax_hv32_calls() -> usize {
 
 const LINEAR_ATTN_TG_WIDTH: u64 = 32;
 
+impl LinearAttentionStepSpec {
+    pub(super) fn rms_gate_batch_dims(self, batch: usize, bf16: bool) -> Result<[u32; 3]> {
+        // A direct projection is already expecting packed input. Writing f32
+        // here would leave it reading the wrong layout.
+        if bf16 && !self.l2_qk_sigmoid_gate {
+            return Err(InferError::Config(
+                "bf16 linear-attention RMS output requires the sigmoid gate".into(),
+            ));
+        }
+        Ok([
+            checked_u32(self.num_value_heads, "linear-attn value heads")?,
+            checked_u32(self.value_head_dim, "linear-attn value head dim")?,
+            checked_u32(batch, "linear-attn rms batch")?,
+        ])
+    }
+}
+
 /// One nonempty chunk of a stateful f32 scan. The caller supplies the initial
 /// SSM `[heads, values, keys]` and receives the final SSM in the same buffer.
 /// Each workgroup owns disjoint state rows until writeback. Only the valid
@@ -1598,12 +1615,33 @@ impl MetalExecutor {
         batch: usize,
         spec: LinearAttentionStepSpec,
     ) -> Result<()> {
-        let dims = [
-            checked_u32(spec.num_value_heads, "linear-attn value heads")?,
-            checked_u32(spec.value_head_dim, "linear-attn value head dim")?,
-            checked_u32(batch, "linear-attn rms batch")?,
-        ];
-        encoder.bind_pipeline(if spec.l2_qk_sigmoid_gate {
+        self.encode_rms_gate_rows(
+            encoder,
+            [y_buffer, z_buffer, norm_weight_buffer, gated_buffer],
+            (z_offset, z_stride),
+            batch,
+            spec,
+            false,
+        )
+    }
+
+    pub(super) fn encode_rms_gate_rows(
+        &self,
+        encoder: impl DispatchEncoder,
+        [y_buffer, z_buffer, norm_weight_buffer, gated_buffer]: [&BufferRef; 4],
+        (z_offset, z_stride): (u64, usize),
+        batch: usize,
+        spec: LinearAttentionStepSpec,
+        bf16: bool,
+    ) -> Result<()> {
+        let dims = spec.rms_gate_batch_dims(batch, bf16)?;
+        encoder.bind_pipeline(if bf16 {
+            let name = "linear_attn_rms_gate_sigmoid_batch_dv128_bf16";
+            encoder.observe(|| trace_dispatch_path(name, batch, spec.num_value_heads, 128));
+            cached_pipeline(&self.dn_rms_gate_bf16, || {
+                pipelines::pipeline(&self.library, &self.device, name)
+            })?
+        } else if spec.l2_qk_sigmoid_gate {
             &self.linear_attn_rms_gate_sigmoid_batch_dv128_f32
         } else {
             &self.linear_attn_rms_gate_batch_dv128_f32

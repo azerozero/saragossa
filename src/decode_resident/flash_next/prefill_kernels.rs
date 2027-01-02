@@ -11,6 +11,7 @@ pub(crate) struct FastPrefillKernels {
     pub(super) qsa_onepass_bf16_kv: Option<ComputePipelineState>,
     /// The implicit default declined a failed build; keep the f32 reader.
     qsa_bf16_kv_declined: bool,
+    pub(super) hc_silu_scale_rows_bf16: Option<ComputePipelineState>,
     pub(super) hc_mix_rows_local: ComputePipelineState,
     pub(super) hc_combine_norm_rows: ComputePipelineState,
     pub(super) hc_norm_mirror_rows: ComputePipelineState,
@@ -20,19 +21,24 @@ pub(crate) struct FastPrefillKernels {
 
 impl FastPrefillKernels {
     pub(super) fn new(device: &Device) -> Result<Self> {
+        let no_cast = crate::runtime_flags::qwen4_prefill_no_cast();
+        let mut names = vec![
+            "flash_next_hc_mix_rows_local_f32",
+            "flash_next_hc_combine_norm_rows_f32",
+            "flash_next_hc_norm_mirror_rows_f32",
+            "flash_next_ple_gate_rows_f32",
+            "flash_next_ple_conv_add_rows_f32",
+        ];
+        if no_cast {
+            names.push("flash_next_hc_silu_scale_rows_bf16");
+        }
         let mut pipelines = compile_kernels(
             device,
             concat!(
                 include_str!("prefill_kernels.metal"),
                 include_str!("hc_combine_norm.metal")
             ),
-            &[
-                "flash_next_hc_mix_rows_local_f32",
-                "flash_next_hc_combine_norm_rows_f32",
-                "flash_next_hc_norm_mirror_rows_f32",
-                "flash_next_ple_gate_rows_f32",
-                "flash_next_ple_conv_add_rows_f32",
-            ],
+            &names,
             false,
         )?
         .into_iter();
@@ -68,6 +74,7 @@ impl FastPrefillKernels {
             hc_norm_mirror_rows: next()?,
             ple_gate_rows: next()?,
             ple_conv_add_rows: next()?,
+            hc_silu_scale_rows_bf16: no_cast.then(next).transpose()?,
         };
         if kernels
             .hc_combine_norm_rows

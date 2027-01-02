@@ -1268,6 +1268,8 @@ impl MetalExecutor {
             embed_gather_bf16_from_u32_f32,
             embed_gather_affine_from_u32_f32,
             swiglu_f32,
+            swiglu_bf16: OnceLock::new(),
+            dn_rms_gate_bf16: OnceLock::new(),
             geglu_tanh_f32,
             split_q_gate_rows_f32,
             attn_gate_rows_f32,

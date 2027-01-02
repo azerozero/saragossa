@@ -546,6 +546,52 @@ pub(crate) fn with_qwen4_prefill_fast<R>(enabled: bool, run: impl FnOnce() -> R)
     with_test_override(&QWEN4_PREFILL_FAST_TEST_OVERRIDE, enabled, run)
 }
 
+/// Only FAST Flash-Next prefill may request producer-side bf16 outputs.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_prefill_no_cast() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_PREFILL_NO_CAST_TEST_OVERRIDE.get() {
+        return enabled && qwen4_prefill_fast();
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_prefill_fast()
+        && *ENABLED.get_or_init(|| {
+            qwen4_prefill_no_cast_value(env_var("SARAGOSSA_QWEN4_PREFILL_NO_CAST").as_deref())
+        })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_prefill_no_cast_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value) == Some(true)
+}
+
+#[test]
+fn qwen4_prefill_no_cast_is_opt_in() {
+    for value in [
+        None,
+        Some(""),
+        Some("invalid"),
+        Some("0"),
+        Some("off"),
+        Some("false"),
+    ] {
+        assert!(!qwen4_prefill_no_cast_value(value), "{value:?}");
+    }
+    for value in ["1", "on", " TRUE "] {
+        assert!(qwen4_prefill_no_cast_value(Some(value)), "{value}");
+    }
+    #[cfg(gpu_metal)]
+    with_qwen4_prefill_no_cast(true, || {
+        with_qwen4_prefill_fast(false, || assert!(!qwen4_prefill_no_cast()));
+        with_qwen4_prefill_fast(true, || assert!(qwen4_prefill_no_cast()));
+    });
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_prefill_no_cast<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_PREFILL_NO_CAST_TEST_OVERRIDE, enabled, run)
+}
+
 /// Suppress both candidate kernels for the reference arm on this test thread.
 #[cfg(all(test, gpu_metal, feature = "devtools"))]
 pub(crate) fn with_dn_baseline<R>(baseline: bool, run: impl FnOnce() -> R) -> R {
@@ -2650,6 +2696,7 @@ thread_local! {
     static DN_BA_NAX_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static DN_U8_TEST_OVERRIDE: Cell<Option<Option<DnU8Gemm>>> = const { Cell::new(None) };
     static QWEN4_MOE_SEG_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_PREFILL_NO_CAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

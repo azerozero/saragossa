@@ -379,6 +379,8 @@ pub struct MetalExecutor {
     embed_gather_bf16_from_u32_f32: ComputePipelineState,
     embed_gather_affine_from_u32_f32: ComputePipelineState,
     swiglu_f32: ComputePipelineState,
+    swiglu_bf16: LazyPipeline,
+    dn_rms_gate_bf16: LazyPipeline,
     geglu_tanh_f32: ComputePipelineState,
     split_q_gate_rows_f32: ComputePipelineState,
     attn_gate_rows_f32: ComputePipelineState,
@@ -404,7 +406,7 @@ pub struct MetalExecutor {
     linear_attn_gated_delta_f32: ComputePipelineState,
     linear_attn_gated_delta_dk128_tg4_f32: ComputePipelineState,
     dn_pipelined: LazyPipeline<Option<ComputePipelineState>>,
-    hc_up_mix: LazyPipeline,
+    hc_up_mix: LazyPipeline<hc_up_mix::Pipelines>,
     na_source: std::borrow::Cow<'static, str>,
     dn_u8_library: LazyPipeline<metal::Library>,
     dn_u8_gemm: [LazyPipeline<Option<ComputePipelineState>>; 2],
@@ -809,6 +811,8 @@ pub(crate) struct MetalLinearAttnResidentDenseWeights {
 pub(crate) struct LinearAttnRowPrefill<'a> {
     pub pool: &'a mut ScratchPool,
     pub capture_taps: bool,
+    /// HC branch mirror, valid through this layer's input projections only.
+    pub input_bf16: Option<&'a Buffer>,
     pub projection: Option<ops::linear::ProjectionRows>,
     pub shared_scan: bool,
 }

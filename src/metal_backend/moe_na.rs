@@ -6,6 +6,37 @@
 use super::*;
 use crate::runtime_flags::TiledPrecision;
 
+impl MetalMoeSharedWeights {
+    /// The checkpoint router is immutable. Keep its f32 buffer for decode
+    /// and exact fallback, and round once for all FAST chunks.
+    pub(crate) fn prepare_router_bf16(
+        &mut self,
+        executor: &MetalExecutor,
+        router: &Linear,
+    ) -> Result<()> {
+        if let (
+            MetalLinearWeightBuffers::Dense {
+                rhs_bf16,
+                in_dim,
+                out_dim,
+                ..
+            },
+            LinearWeight::Dense(source),
+        ) = (&mut self.router, router.weight())
+        {
+            let data = source.data();
+            // The CPU RNE upload agrees with bfloat(float) for finite,
+            // normal checkpoint values. Leave exceptional inputs to Metal.
+            if source.shape() == [*out_dim, *in_dim]
+                && data.iter().all(|&x| x == 0.0 || x.is_normal())
+            {
+                *rhs_bf16 = Some(executor.weight_buffer_from_f32_as_bf16(data)?);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// N columns (and K step) of a tile of the tiled grouped kernels.
 const COOP_TILED_BN: usize = 64;
 
@@ -863,6 +894,7 @@ impl MetalExecutor {
         top_k: usize,
         use_verify_row_topk: bool,
         fast_router: bool,
+        input_bf16: Option<&Buffer>,
         pool: Option<&mut ScratchPool>,
         mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
@@ -916,7 +948,7 @@ impl MetalExecutor {
         // Router and row-major top-k.
         let encoder = at_encoder_stage(encoder, &mut stages, "router/top-k")?;
         // Keep the router's bf16 token mirror live through both gate/up sites.
-        let mut prepared = super::matmul_linear::LinearNaxInput::new(input_buffer, rows, in_dim);
+        let mut prepared = LinearNaxInput::with_mirror(input_buffer, rows, in_dim, input_bf16);
         let router_out = self.encode_linear_prepared_or_fallback(
             encoder,
             &mut prepared,
@@ -1123,25 +1155,37 @@ impl MetalExecutor {
                     "shared proj coop gate={sg} up={su}"
                 )));
             }
-            self.encode_swiglu(
+            let down = &weights.shared_down_proj;
+            let fast_down = fast_shared(down);
+            // NOTE: Shared down may read bf16 only when SwiGLU wrote bf16.
+            // A fused SwiGLU that writes f32 must decline the direct bf16 path.
+            let direct = if fast_down {
+                self.bf16_projection(down, rows, shared_inter, None)?
+            } else {
+                None
+            };
+            // Only down reads shared_hidden. Its f32 allocation also fits
+            // the packed output, including on a shorter final chunk.
+            self.encode_swiglu_rows(
                 encoder,
-                owned_buffers,
                 &scratch.shared_proj_gate,
                 &scratch.shared_up,
                 &scratch.shared_hidden,
                 checked_len(rows, shared_inter, "moe coop shared swiglu")?,
+                direct.is_some(),
             )?;
-            let sd = self.encode_linear_prepared_or_fallback(
-                encoder,
-                &mut super::matmul_linear::LinearNaxInput::new(
-                    &scratch.shared_hidden,
-                    rows,
-                    shared_inter,
-                ),
-                &weights.shared_down_proj,
-                &scratch.shared_down,
-                fast_shared(&weights.shared_down_proj),
-            )?;
+            let sd = if let Some(direct) = direct {
+                direct.encode(self, encoder, &scratch.shared_hidden, &scratch.shared_down)?;
+                self.linear_weight_out_dim(down)
+            } else {
+                self.encode_linear_prepared_or_fallback(
+                    encoder,
+                    &mut LinearNaxInput::new(&scratch.shared_hidden, rows, shared_inter),
+                    down,
+                    &scratch.shared_down,
+                    fast_down,
+                )?
+            };
             if sd != out_dim {
                 return Err(InferError::Dimension(format!("shared down coop sort {sd}")));
             }
@@ -1252,6 +1296,7 @@ impl MetalExecutor {
             top_k,
             false,
             false,
+            None,
             None,
             None,
         )?;

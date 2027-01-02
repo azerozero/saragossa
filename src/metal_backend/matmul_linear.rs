@@ -93,8 +93,20 @@ impl<'a> LinearNaxInput<'a> {
         in_dim: usize,
         mirror: Option<&Buffer>,
     ) -> Self {
-        let mut prepared = Self::new(input, rows, in_dim);
+        let mut prepared = Self::with_mirror(input, rows, in_dim, mirror);
         prepared.hc_normed = true;
+        prepared
+    }
+
+    /// The producer has already rounded these exact rows. Keep this view
+    /// local to the consumer group, independent of the HC down tile policy.
+    pub(crate) fn with_mirror(
+        input: &'a BufferRef,
+        rows: usize,
+        in_dim: usize,
+        mirror: Option<&Buffer>,
+    ) -> Self {
+        let mut prepared = Self::new(input, rows, in_dim);
         if let Some(mirror) = mirror {
             if rows
                 .checked_mul(in_dim)
@@ -135,6 +147,23 @@ enum LinearNaxKind {
     U8Tiled(U8TiledPlan),
     Bf16,
     F32,
+}
+
+/// Only FAST products consume a resident mirror. A missing or short
+/// mirror must retain both the scratch budget and the original conversion.
+fn fast_rhs_mirror(weight: &MetalLinearWeightBuffers) -> Option<&Buffer> {
+    let MetalLinearWeightBuffers::Dense {
+        rhs_bf16: Some(rhs),
+        in_dim,
+        out_dim,
+        ..
+    } = weight
+    else {
+        return None;
+    };
+    (crate::runtime_flags::qwen4_prefill_no_cast()
+        && in_dim.checked_mul(*out_dim)?.checked_mul(2)? as u64 <= rhs.length())
+    .then_some(rhs)
 }
 
 fn linear_nax_shape(policy: LinearPolicy, layout: LinearLayout, kind: LinearNaxKind) -> bool {
@@ -428,7 +457,7 @@ impl MetalExecutor {
                 keys.insert(key);
             }
         }
-        if kind == LinearNaxKind::F32 {
+        if kind == LinearNaxKind::F32 && fast_rhs_mirror(weight).is_none() {
             keys.insert(ScratchBufferKey::current(
                 DENSE_RHS,
                 input * self.linear_weight_out_dim(weight),
@@ -628,7 +657,9 @@ impl MetalExecutor {
                     }
                 };
                 let converted;
-                let rhs = if kind == LinearNaxKind::F32 {
+                let rhs = if let Some(mirror) = fast_rhs_mirror(weight) {
+                    mirror
+                } else if kind == LinearNaxKind::F32 {
                     let len = checked_len(out_dim, in_dim, "linear NAX rhs")?;
                     converted = self.private_bf16_buffer(len, DENSE_RHS)?;
                     self.encode_f32_to_bf16(encoder, rhs, &converted, len)?;

@@ -374,6 +374,21 @@ bitwise equal digests with fusion on and off.
 | 4k (real-text token IDs) | 1.054× | [1.015, 1.095] | 0.014 |
 | 32k (33 distinct token IDs) | 1.039× | [1.038, 1.041] | 0.0005 |
 
+### Flash-Next prefill casts
+
+Set `SARAGOSSA_QWEN4_PREFILL_NO_CAST=1` before loading the model to let
+eligible FAST prefill kernels produce bf16 activations directly. The
+switch defaults off and requires FAST. It accepts `1`, `on` and `true`.
+Unset, empty or unrecognized values leave it off.
+
+The shared expert and DeltaNet retain their original f32 arithmetic up to
+the bf16 store. Fused HC up/mix keeps its f32 output and reuses the HC
+normalization buffer for a bf16 copy. The loader also keeps a bf16 copy
+of each trunk router, adding 40 MiB on Qwen4-35B-A3B. The load guard
+includes these copies and the temporary upload vector. See the
+[cast inventory](../perf/flashnext-prefill-casts.md) for eligibility and
+the conversions that remain.
+
 ### Flash-Next decode scheduling
 
 The `exact` preset disables both encode-ahead and three-dispatch MoE decode.

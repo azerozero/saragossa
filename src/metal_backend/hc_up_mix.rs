@@ -13,10 +13,17 @@ const RANK: usize = 256;
 const SLICE: usize = 16;
 const THREADS: u64 = 128;
 const KERNEL: &str = "flash_next_hc_up_mix";
+const KERNEL_BF16: &str = "flash_next_hc_up_mix_bf16";
+
+#[derive(Clone, Debug)]
+pub(super) struct Pipelines {
+    f32: ComputePipelineState,
+    bf16: Option<ComputePipelineState>,
+}
 
 /// The three planes have the same output permutation and unchanged K order.
 pub(crate) struct HcUpMix {
-    pso: ComputePipelineState,
+    pipelines: Pipelines,
     packed: Buffer,
     scales: Buffer,
     biases: Buffer,
@@ -24,6 +31,40 @@ pub(crate) struct HcUpMix {
 
 fn supports_threadgroup(simd_width: u64, max_threads: u64) -> bool {
     simd_width == 32 && max_threads >= THREADS
+}
+
+impl Pipelines {
+    fn new(executor: &MetalExecutor) -> Result<Self> {
+        let mut source = format!(
+            "{}{}\n{}",
+            flags::nax_source_prelude(),
+            executor.na_source,
+            include_str!("hc_up_mix.metal")
+        );
+        let no_cast = crate::runtime_flags::qwen4_prefill_no_cast();
+        if no_cast {
+            source.push_str(include_str!("hc_up_mix_bf16.metal"));
+        }
+        let library = compile_library(&executor.device, &source, false, KERNEL)?;
+        let build = |name| {
+            let pso = pipeline(&library, &executor.device, name)?;
+            if !supports_threadgroup(
+                pso.thread_execution_width(),
+                pso.max_total_threads_per_threadgroup(),
+            ) {
+                return Err(InferError::Metal(format!("unsupported {name} threadgroup")));
+            }
+            Ok(pso)
+        };
+        Ok(Self {
+            f32: build(KERNEL)?,
+            bf16: if no_cast {
+                build(KERNEL_BF16).ok()
+            } else {
+                None
+            },
+        })
+    }
 }
 
 /// `[stream, tile, column, K] -> [tile, stream, column, K]`. Copy whole
@@ -56,6 +97,11 @@ impl HcUpMix {
 
     pub(crate) fn requested(streams: usize, hidden: usize, rank: usize) -> bool {
         (streams, hidden, rank) == (STREAMS, HIDDEN, RANK) && Self::enabled()
+    }
+
+    /// Decide before SiLU writes its low-rank output into the shared scratch.
+    pub(crate) fn can_mirror(&self) -> bool {
+        self.pipelines.bf16.is_some() && crate::runtime_flags::qwen4_prefill_no_cast()
     }
 
     fn admit_permutation(
@@ -116,24 +162,10 @@ impl HcUpMix {
         }
         // A prepared site lets prefill shrink the up scratch. Resolve the
         // pipeline now, while the unfused path is still available.
-        let Ok(pso) = cached_pipeline(&executor.hc_up_mix, || {
-            let source = format!(
-                "{}{}\n{}",
-                flags::nax_source_prelude(),
-                executor.na_source,
-                include_str!("hc_up_mix.metal")
-            );
-            let library = compile_library(&executor.device, &source, false, KERNEL)?;
-            pipeline(&library, &executor.device, KERNEL)
-        }) else {
+        let Ok(pipelines) = cached_pipeline(&executor.hc_up_mix, || Pipelines::new(executor))
+        else {
             return Ok(None);
         };
-        if !supports_threadgroup(
-            pso.thread_execution_width(),
-            pso.max_total_threads_per_threadgroup(),
-        ) {
-            return Ok(None);
-        }
         let (scales, biases) = {
             let scales = source.scales_f32();
             let biases = source.biases_f32();
@@ -148,7 +180,7 @@ impl HcUpMix {
         let packed =
             executor.weight_buffer_from_u32(&interleave(source.packed_data(), RANK / 4)?)?;
         Ok(Some(Self {
-            pso: pso.clone(),
+            pipelines: pipelines.clone(),
             packed,
             scales,
             biases,
@@ -160,33 +192,45 @@ impl HcUpMix {
         executor: &MetalExecutor,
         encoder: impl DispatchEncoder,
         low: &BufferRef,
-        normed: &BufferRef,
-        x: &BufferRef,
+        [normed, x]: [&BufferRef; 2],
         rows: usize,
+        mirror: Option<&BufferRef>,
     ) -> Result<()> {
         if rows == 0
             || rows > u32::MAX as usize / WIDTH
             || low.length() < (rows * RANK * 4) as u64
             || normed.length() < (rows * WIDTH * 4) as u64
             || x.length() < (rows * HIDDEN * 4) as u64
+            || mirror.is_some_and(|b| b.length() < (rows * HIDDEN * 2) as u64)
         {
             return Err(InferError::Dimension("HC up/mix row span".into()));
         }
         let mut input = LinearNaxInput::new(low, rows, RANK);
-        let lhs = input.bf16_input(executor, encoder)?;
-        encoder.bind_pipeline(&self.pso)?;
-        for (index, buffer) in [&**lhs, &self.packed, &self.scales, &self.biases, normed, x]
+        // The paired SiLU kernel has already packed low when emitting a
+        // branch mirror. Otherwise retain the original f32 scratch ABI.
+        let (lhs, pso, name) = if mirror.is_some() {
+            let pso = self.pipelines.bf16.as_ref().ok_or_else(|| {
+                InferError::Metal("HC up/mix bf16 mirror pipeline unavailable".into())
+            })?;
+            (low, pso, KERNEL_BF16)
+        } else {
+            let lhs = input.bf16_input(executor, encoder)?;
+            (&**lhs, &self.pipelines.f32, KERNEL)
+        };
+        encoder.bind_pipeline(pso)?;
+        for (index, buffer) in [lhs, &self.packed, &self.scales, &self.biases, normed, x]
             .into_iter()
             .enumerate()
         {
             encoder.set_buffer(index as u64, Some(buffer), 0);
         }
         byte_helpers::set_u32_bytes(&encoder, 6, &[rows as u32], "HC up/mix rows")?;
+        if let Some(mirror) = mirror {
+            encoder.set_buffer(7, Some(mirror), 0);
+        }
         encoder.observe(|| {
-            profile_dispatch_shape(DispatchProfileShape::matmul(
-                KERNEL, rows, RANK, WIDTH, 64, 8,
-            ));
-            trace_dispatch_path(KERNEL, rows, WIDTH, RANK);
+            profile_dispatch_shape(DispatchProfileShape::matmul(name, rows, RANK, WIDTH, 64, 8));
+            trace_dispatch_path(name, rows, WIDTH, RANK);
         });
         encoder.choice(crate::chrome_trace::paths::Choice::Nax);
         encoder.profile_dispatch();
