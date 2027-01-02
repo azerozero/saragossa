@@ -1157,6 +1157,8 @@ impl MetalExecutor {
             }
             let down = &weights.shared_down_proj;
             let fast_down = fast_shared(down);
+            // NOTE: Shared down may read bf16 only when SwiGLU wrote bf16.
+            // A fused SwiGLU that writes f32 must decline the direct bf16 path.
             let direct = if fast_down {
                 self.bf16_projection(down, rows, shared_inter, None)?
             } else {
