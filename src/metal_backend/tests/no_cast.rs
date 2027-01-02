@@ -11,6 +11,7 @@ const GUARD: u16 = 0x7fcd;
 fn check_producer(
     ex: &MetalExecutor,
     len: usize,
+    kernel: &str,
     mut encode: impl FnMut(&ComputeCommandEncoderRef, &BufferRef, bool) -> Result<()>,
 ) -> Result<()> {
     let f32 = ex.buffer_from_slice(&vec![f32::NAN; len], "producer f32")?;
@@ -22,7 +23,12 @@ fn check_producer(
     encode(enc, &f32, false)?;
     ex.encode_f32_to_bf16(enc, &f32, &reference, len)?;
     let paths = capture_dispatch_paths(|| encode(enc, &actual, true))?;
-    assert!(!paths.iter().any(|p| p.starts_with("f32_to_bf16 ")));
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(
+        paths[0].split_whitespace().next(),
+        Some(kernel),
+        "{paths:?}"
+    );
     guard.end();
     commit_and_wait(cb)?;
     let got = read_u16_buffer(&actual, len + 32)?;
@@ -65,7 +71,7 @@ fn swiglu_bf16_bitwise() -> Result<()> {
         }
         let gate = ex.buffer_from_slice(&gates, "gate")?;
         let up = ex.buffer_from_slice(&values, "up")?;
-        check_producer(&ex, len, |enc, out, direct| {
+        check_producer(&ex, len, "swiglu_bf16", |enc, out, direct| {
             ex.encode_swiglu_rows(enc, &gate, &up, out, len, direct)
         })?;
     }
@@ -91,7 +97,8 @@ fn dn_rms_gate_bf16_bitwise() -> Result<()> {
         let len = rows * 4096;
         let y = ex.buffer_from_slice(&rng.fill(len, -2.0, 2.0), "scan")?;
         let z = ex.buffer_from_slice(&rng.fill(rows * stride, -8.0, 8.0), "z")?;
-        check_producer(&ex, len, |enc, out, direct| {
+        let kernel = "linear_attn_rms_gate_sigmoid_batch_dv128_bf16";
+        check_producer(&ex, len, kernel, |enc, out, direct| {
             ex.encode_rms_gate_rows(
                 enc,
                 [&y, &z, &norm, out],

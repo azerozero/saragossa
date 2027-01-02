@@ -8,14 +8,12 @@ kernel void flash_next_hc_up_mix(
     device const bfloat* biases [[buffer(3)]],
     device const float* normed [[buffer(4)]],
     device float* x [[buffer(5)]],
-    constant uint2& shape [[buffer(6)]],
-    device bfloat* mirror [[buffer(7)]],
+    constant uint& rows [[buffer(6)]],
     uint2 tile [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
     constexpr uint K = 256u, H = 2048u, STRIDE = 72u;
-    const uint rows = shape.x;
     const uint m = tile.y * 64u + sg * 16u;
     threadgroup metal::vec<bfloat,8> storage[64u * STRIDE / 8u];
     threadgroup bfloat* weights = (threadgroup bfloat*)storage;
@@ -59,9 +57,7 @@ kernel void flash_next_hc_up_mix(
             acc += (1.0f / (1.0f + exp(-c1[index]))) * n[H];
             acc += (1.0f / (1.0f + exp(-c2[index]))) * n[2u * H];
             acc += (1.0f / (1.0f + exp(-c3[index]))) * n[3u * H];
-            const float value = acc / 4.0f;
-            x[row * H + d] = value;
-            if (shape.y != 0u) mirror[row * H + d] = bfloat(value);
+            x[row * H + d] = acc / 4.0f;
         }
     }
 }

@@ -1,7 +1,9 @@
 //! Replay one dense, seeded HC site. Compare the injection ABI before combine.
 use super::*;
 use crate::metal_backend::{capture_dispatch_paths, HcUpMix};
-use crate::runtime_flags::{with_qwen4_hc_up_mix, with_qwen4_ops, with_qwen4_u8_flags};
+use crate::runtime_flags::{
+    with_qwen4_hc_up_mix, with_qwen4_ops, with_qwen4_prefill_no_cast, with_qwen4_u8_flags,
+};
 
 #[cfg(feature = "devtools")]
 #[test]
@@ -31,7 +33,6 @@ fn hc_up_mix_load_plan_cpu() -> DiagResult {
                         .collect::<Vec<_>>()
                 })
             };
-            use crate::runtime_flags::with_qwen4_prefill_no_cast;
             let baseline = with_qwen4_prefill_no_cast(false, || plan(true));
             assert_eq!(baseline, with_qwen4_prefill_no_cast(false, || plan(false)));
             let cached = with_qwen4_prefill_no_cast(true, || plan(true));
@@ -55,6 +56,7 @@ fn hc_up_mix_load_plan_cpu() -> DiagResult {
 }
 
 fn fixture(
+    no_cast: bool,
     run: impl FnOnce(&MetalExecutor, &FlashNextKernels, &HcWeights) -> Result<()>,
 ) -> Result<()> {
     with_qwen4_prefill_fast(true, || {
@@ -62,9 +64,6 @@ fn fixture(
             with_qwen4_u8_flags([true; 5], || {
                 let executor = MetalExecutor::new()?;
                 let mut kernels = FlashNextKernels::new(executor.device())?;
-                crate::runtime_flags::with_qwen4_prefill_no_cast(true, || {
-                    kernels.prepare_fast_prefill(executor.device())
-                })?;
                 let mut rng = DeterministicF32::new(0x4843_5504);
                 let source = LinearWeight::AffineQuantized(affine_quantized(
                     &mut rng,
@@ -74,7 +73,10 @@ fn fixture(
                     8,
                 )?);
                 let up = executor.resolve_linear_weight_buffers(&source, "hc_up_test")?;
-                let up_mix = HcUpMix::prepare(&executor, &source, &up, None)?;
+                let up_mix = with_qwen4_prefill_no_cast(no_cast, || {
+                    kernels.prepare_fast_prefill(executor.device())?;
+                    HcUpMix::prepare(&executor, &source, &up, None)
+                })?;
                 assert_eq!(
                     up_mix.is_some(),
                     executor.linear_nax_test_pipelines_available()
@@ -137,6 +139,7 @@ fn site(
     let tiled = rows >= HcUpMix::MIN_ROWS && weights.up_mix.is_some();
     for (name, expected) in [
         ("flash_next_hc_up_mix", tiled && enabled),
+        ("flash_next_hc_up_mix_bf16", false),
         ("gemm_nax_u8_gs64_m64n64_vec_unroll", tiled && !enabled),
     ] {
         let path = format!("{name} M={rows} N=8192 K=256");
@@ -157,7 +160,7 @@ fn site(
 #[test]
 #[ignore = "synthetic FAST HC site with seeded affine weights"]
 fn hc_up_mix_site_bitwise() -> Result<()> {
-    fixture(|executor, kernels, weights| {
+    fixture(false, |executor, kernels, weights| {
         let mut rng = DeterministicF32::new(0x4843_0001);
         // Hosted Metal without NAX still checks the production fallback.
         let rows: &[usize] = if weights.up_mix.is_some() {
@@ -201,9 +204,7 @@ fn hc_silu_bf16_bitwise() -> Result<()> {
     let ex = MetalExecutor::new()?;
     let mut kernels = FlashNextKernels::new(ex.device())?;
     with_qwen4_prefill_fast(true, || {
-        crate::runtime_flags::with_qwen4_prefill_no_cast(true, || {
-            kernels.prepare_fast_prefill(ex.device())
-        })
+        with_qwen4_prefill_no_cast(true, || kernels.prepare_fast_prefill(ex.device()))
     })?;
     let direct = kernels
         .fast_prefill()?
@@ -246,8 +247,7 @@ fn hc_silu_bf16_bitwise() -> Result<()> {
 #[test]
 #[ignore = "synthetic Metal HC low and branch mirrors against both native casts"]
 fn hc_no_cast_bitwise() -> Result<()> {
-    use crate::runtime_flags::with_qwen4_prefill_no_cast;
-    fixture(|ex, kernels, weights| {
+    fixture(true, |ex, kernels, weights| {
         let mut rng = DeterministicF32::new(0x4843_0016);
         for rows in [31, 32, 65, 127] {
             let count = rows * DIMS.hidden;
@@ -288,6 +288,13 @@ fn hc_no_cast_bitwise() -> Result<()> {
                     })
                 })
             })?;
+            let path = format!("flash_next_hc_up_mix_bf16 M={rows} N=8192 K=256");
+            assert_eq!(
+                paths.iter().filter(|p| **p == path).count(),
+                usize::from(direct),
+                "{paths:?}"
+            );
+            assert!(!paths.iter().any(|p| p.starts_with("flash_next_hc_up_mix ")));
             if direct {
                 assert!(
                     !paths.iter().any(|p| p.starts_with("f32_to_bf16 ")),
@@ -339,7 +346,7 @@ fn hc_no_cast_bitwise() -> Result<()> {
 #[test]
 #[ignore = "synthetic FAST HC masked up fragments"]
 fn hc_up_mix_masked_bitwise() -> Result<()> {
-    fixture(|executor, kernels, weights| {
+    fixture(false, |executor, kernels, weights| {
         let Some(up_mix) = &weights.up_mix else {
             return Ok(());
         };

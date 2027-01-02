@@ -406,7 +406,7 @@ pub struct MetalExecutor {
     linear_attn_gated_delta_f32: ComputePipelineState,
     linear_attn_gated_delta_dk128_tg4_f32: ComputePipelineState,
     dn_pipelined: LazyPipeline<Option<ComputePipelineState>>,
-    hc_up_mix: LazyPipeline,
+    hc_up_mix: LazyPipeline<hc_up_mix::Pipelines>,
     na_source: std::borrow::Cow<'static, str>,
     dn_u8_library: LazyPipeline<metal::Library>,
     dn_u8_gemm: [LazyPipeline<Option<ComputePipelineState>>; 2],

@@ -983,7 +983,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder, 'scratch>(
             && rows >= HcUpMix::MIN_ROWS
             && HcUpMix::requested(dims.hc, dims.hidden, dims.lowrank)
     });
-    let (branch, silu) = if up_mix.is_some() && crate::runtime_flags::qwen4_prefill_no_cast() {
+    let (branch, silu) = if up_mix.is_some_and(HcUpMix::can_mirror) {
         match (mirror, &kernels.fast_prefill()?.hc_silu_scale_rows_bf16) {
             (Some(buffer), Some(pso)) => (Some(buffer), pso),
             _ => (None, &kernels.hc_silu_scale_rows),
